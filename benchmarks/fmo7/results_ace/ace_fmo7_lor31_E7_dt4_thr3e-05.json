@@ -1,0 +1,26 @@
+{
+  "tag": "ace_fmo7_lor31_E7_dt4_thr3e-05",
+  "solver": "ACE_CCTEMPO",
+  "bath": "lorenzoni31",
+  "init_mode": "E7",
+  "dt_fs": 4.0,
+  "thr": 3e-05,
+  "wall_s": 3915.670321373269,
+  "max_rss_mb": 2539.41015625,
+  "flops_T": 368.767016217128,
+  "flop_breakdown": {
+    "total_flops": 368767016217128,
+    "gemm_flops": 38668818974528,
+    "gemv_flops": 3462615688,
+    "trsm_flops": 0,
+    "svd_flops": 330094731515216,
+    "qr_flops": 0,
+    "lu_flops": 0,
+    "eig_flops": 3111696,
+    "n_gemm": 10784411,
+    "n_svd": 450874,
+    "n_qr": 0
+  },
+  "max_pop_err": 0.013999656550214845,
+  "tr_err": 0.04663847296686996
+}

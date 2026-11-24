@@ -1,0 +1,52 @@
+{
+  "tag": "hier_77K_E7_local_withW_r16",
+  "group": "bt_hierarchy",
+  "kind": "single_exciton",
+  "temp_k": 77,
+  "variant": "exciton6",
+  "propagator": "tdvp_cbe",
+  "kw": {
+    "basis": "bargmann",
+    "degree": 6,
+    "arm_rank": 16,
+    "back_rank": 16,
+    "step_fs": 8.0,
+    "metric": "local",
+    "backbone_bt": false,
+    "protect_trace": true,
+    "skip_whitening": false
+  },
+  "flops_T": 1.0433697460273372,
+  "wall_s": 190.09225007519126,
+  "max_rss_mb": 2745.625,
+  "lags_used": [
+    53,
+    52
+  ],
+  "info": {
+    "step_fs": 8.0,
+    "degree": 6,
+    "arm_rank": 16,
+    "back_rank": 16,
+    "shared_bath": true,
+    "protect_trace": true,
+    "metric": "local",
+    "basis": "bargmann",
+    "observables": 2,
+    "lags_used": [
+      53,
+      52
+    ],
+    "min_scaled_eigenvalue": 0.00010000000000000036,
+    "bundle_rank": null,
+    "backbone_bt": false,
+    "backbone_bundle_rank": null,
+    "bundle_terms_per_site": 0
+  },
+  "reach": 13.0,
+  "max_rho": 0.01691204445496776,
+  "max_pop": 0.008041660131152567,
+  "rms_rho": 0.0019421398772636908,
+  "tr_err": 4.907185768843192e-14,
+  "herm_err": 1.1102230246251565e-16
+}

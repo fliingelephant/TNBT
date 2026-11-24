@@ -1,0 +1,68 @@
+\documentclass[%
+  aps,
+  prx,
+  reprint,
+  twocolumn,
+  superscriptaddress,
+  amsmath,
+  amssymb,
+  longbibliography,
+  floatfix,
+]{revtex4-2}
+
+\usepackage{graphicx}
+\usepackage{bm}
+\usepackage{mathtools}
+\usepackage{physics}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+
+% Draft marker (remove before submission)
+\newcommand{\todo}[1]{\textcolor{red}{\textbf{[TODO: #1]}}}
+
+% Standard operator and norm shorthand
+\newcommand{\cE}{\mathcal{E}}
+\newcommand{\cF}{\mathcal{F}}
+\newcommand{\cL}{\mathcal{L}}
+\newcommand{\cO}{\mathcal{O}}
+\newcommand{\Exp}{\mathbb{E}}
+\newcommand{\kket}[1]{|#1\rangle\!\rangle}
+\newcommand{\bbra}[1]{\langle\!\langle #1|}
+\newcommand{\bbraket}[2]{\langle\!\langle #1 | #2 \rangle\!\rangle}
+
+\begin{document}
+
+\title{Tensor-Network Balanced Truncation for Open Quantum Dynamics}
+
+\author{Author One}
+\email{author@institution.edu}
+\affiliation{Department, Institution, City, Country}
+
+\date{\today}
+
+\begin{abstract}
+\todo{Abstract pending finalization of Sections~I--III.}
+\end{abstract}
+
+\maketitle
+
+\input{sections/01_intro}
+\input{sections/02_method}
+\input{sections/03_results}
+
+\begin{acknowledgments}
+% Placeholder acknowledgments.
+\end{acknowledgments}
+
+\section*{Data Availability}
+% Required by PRX Quantum / APS policy.
+The data and code supporting the findings of this study will be made publicly available upon publication.
+
+\appendix
+\input{sections/app_details}
+\input{sections/app_extended}
+
+\bibliography{references}
+
+\end{document}

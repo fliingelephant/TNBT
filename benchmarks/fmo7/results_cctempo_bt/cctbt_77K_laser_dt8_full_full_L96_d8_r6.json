@@ -1,0 +1,37 @@
+{
+  "tag": "cctbt_77K_laser_dt8_full_full_L96_d8_r6",
+  "group": "tune77",
+  "temp_k": 77,
+  "variant": "laser",
+  "dt_fs": 8.0,
+  "memory_lags": -1,
+  "rank": 6,
+  "metric": "full_bt",
+  "bt_kw": {
+    "head_mode": "full",
+    "max_lags": 96,
+    "dual_arm_cap": 8,
+    "dual_back_cap": 8,
+    "bundle_rank": 16,
+    "backbone_bundle_rank": 16,
+    "observables": 2
+  },
+  "reach": 1000.0,
+  "max_rho": 0.009147403646735348,
+  "max_pop": 0.008263040041090575,
+  "rms_rho": 0.002015854021466914,
+  "tr_err": 4.929390231672666e-14,
+  "herm_err": 8.355534721610418e-17,
+  "flops_T": 0.2620061167293583,
+  "flops_future_T": 0.1980437061583876,
+  "flops_fwd_T": 0.06396241057097071,
+  "wall_s": 757.0923522128724,
+  "wall_fut_s": 403.77577572804876,
+  "wall_fwd_s": 353.3165764848236,
+  "max_rss_mb": 2279.7734375,
+  "lags_used": [
+    96,
+    96
+  ],
+  "L_fut": 96
+}

@@ -1,0 +1,53 @@
+{
+  "tag": "pareto_dt4_300K_laser_full_noW_r8",
+  "group": "conv_dt_D_sens",
+  "kind": "single_exciton",
+  "temp_k": 300,
+  "variant": "laser",
+  "propagator": "tdvp_cbe",
+  "kw": {
+    "basis": "bargmann",
+    "degree": 6,
+    "arm_rank": 8,
+    "back_rank": 8,
+    "step_fs": 4.0,
+    "max_lags": 150,
+    "metric": "full",
+    "backbone_bt": true,
+    "protect_trace": true,
+    "skip_whitening": true
+  },
+  "flops_T": 0.2922707449769967,
+  "wall_s": 139.92394267953932,
+  "max_rss_mb": 3107.67578125,
+  "lags_used": [
+    67,
+    61
+  ],
+  "info": {
+    "step_fs": 4.0,
+    "degree": 6,
+    "arm_rank": 8,
+    "back_rank": 8,
+    "shared_bath": true,
+    "protect_trace": true,
+    "metric": "full",
+    "basis": "bargmann",
+    "observables": 2,
+    "lags_used": [
+      67,
+      61
+    ],
+    "min_scaled_eigenvalue": 1.0,
+    "bundle_rank": 16,
+    "backbone_bt": true,
+    "backbone_bundle_rank": 16,
+    "bundle_terms_per_site": 128
+  },
+  "reach": 603.0,
+  "max_rho": 0.012369261653053965,
+  "max_pop": 0.012361288617622576,
+  "rms_rho": 0.0019885882843112216,
+  "tr_err": 4.551914400963142e-14,
+  "herm_err": 1.1150912609939193e-16
+}

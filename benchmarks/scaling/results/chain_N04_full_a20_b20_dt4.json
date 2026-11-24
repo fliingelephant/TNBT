@@ -1,0 +1,39 @@
+{
+  "n_sites": 4,
+  "geometry": "chain",
+  "temp_k": 77,
+  "mpo_rank": 2,
+  "n_modes_per_site": 31,
+  "t_max": 1000.0,
+  "step_fs": 4.0,
+  "arm_rank": 20,
+  "back_rank": 20,
+  "metric": "full",
+  "backbone_bt": true,
+  "flops_T": 1.5236893777756808,
+  "flops_per_site_G": 380.9223444439202,
+  "wall": 468.00376041047275,
+  "max_rss_mb": 1886.0625,
+  "tr_err": 1.865174681370263e-14,
+  "herm_err": 8.441528768080323e-17,
+  "p_init_end": 0.4374311188343235,
+  "rms_spread_end": 1.2303321091094386,
+  "info": {
+    "step_fs": 4.0,
+    "degree": 6,
+    "arm_rank": 20,
+    "back_rank": 20,
+    "shared_bath": true,
+    "metric": "full",
+    "observables": 2,
+    "lags_used": [
+      150,
+      120
+    ],
+    "min_scaled_eigenvalue": 0.00010000000000000052,
+    "bundle_rank": 16,
+    "backbone_bt": true,
+    "backbone_bundle_rank": 16,
+    "bundle_terms_per_site": 270
+  }
+}

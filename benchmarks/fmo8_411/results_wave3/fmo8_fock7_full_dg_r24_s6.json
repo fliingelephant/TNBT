@@ -1,0 +1,60 @@
+{
+  "tag": "fmo8_fock7_full_dg_r24_s6",
+  "group": "fmo8",
+  "variant": "FMO-8S-R220",
+  "init_site": 6,
+  "kw": {
+    "basis": "fock",
+    "degree": 7,
+    "arm_rank": 24,
+    "back_rank": 24,
+    "step_fs": 4.0,
+    "max_lags": 75,
+    "stop_tol": 0.002,
+    "k_exp": 2,
+    "protect_trace": true,
+    "skip_whitening": true,
+    "dual_arm_rank": 10,
+    "dual_back_rank": 10,
+    "bundle_rank": 24,
+    "backbone_bundle_rank": 24,
+    "metric": "full",
+    "backbone_bt": true,
+    "dual_guide": true
+  },
+  "reach": 242.0,
+  "max_rho": 0.09247415821660693,
+  "max_pop": 0.09247415821660693,
+  "rms_rho": 0.014529966994846575,
+  "end_pop_err": 0.06405845665954568,
+  "tr_err": 1.4166334771914617e-11,
+  "herm_err": 1.7554167342883506e-16,
+  "min_eig": -0.004300482108717197,
+  "flops_T": 12.597059478795842,
+  "wall_s": 898.8994362410158,
+  "max_rss_mb": 3636.04296875,
+  "lags_used": [
+    3,
+    3
+  ],
+  "info": {
+    "step_fs": 4.0,
+    "degree": 7,
+    "arm_rank": 24,
+    "back_rank": 24,
+    "shared_bath": false,
+    "protect_trace": true,
+    "metric": "full",
+    "basis": "fock",
+    "observables": 2,
+    "lags_used": [
+      3,
+      3
+    ],
+    "min_scaled_eigenvalue": 1.0,
+    "bundle_rank": 24,
+    "backbone_bt": true,
+    "backbone_bundle_rank": 24,
+    "bundle_terms_per_site": 6
+  }
+}

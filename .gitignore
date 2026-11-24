@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.venv/
+
+# macOS
+.DS_Store
+
+# Large binary data, raw datasets & HPC logs
+benchmarks/external_data/
+benchmarks/fmo7_2des/data/
+*.npz
+*.npy
+*.mat
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.h5
+*.hdf5
+*.bin
+*.dat
+*.csv
+*.txt
+!paper/**/*.txt
+*.log
+*.out
+*.err
+
+# LaTeX build artifacts
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.fdb_latexmk
+paper/*.fls
+paper/*.log
+paper/*.out
+paper/*.synctex.gz
+paper/*.toc
+paper/*Notes.bib

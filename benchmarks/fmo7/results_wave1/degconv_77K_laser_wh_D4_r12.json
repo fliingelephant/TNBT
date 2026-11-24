@@ -1,0 +1,52 @@
+{
+  "tag": "degconv_77K_laser_wh_D4_r12",
+  "group": "conv_dt_D_sens",
+  "kind": "single_exciton",
+  "temp_k": 77,
+  "variant": "laser",
+  "propagator": "tdvp_cbe",
+  "kw": {
+    "basis": "wh",
+    "degree": 4,
+    "arm_rank": 12,
+    "back_rank": 12,
+    "step_fs": 8.0,
+    "metric": "full",
+    "backbone_bt": true,
+    "protect_trace": true,
+    "skip_whitening": true
+  },
+  "flops_T": 0.31563420030833356,
+  "wall_s": 124.9291955139488,
+  "max_rss_mb": 3778.6171875,
+  "lags_used": [
+    72,
+    48
+  ],
+  "info": {
+    "step_fs": 8.0,
+    "degree": 4,
+    "arm_rank": 12,
+    "back_rank": 12,
+    "shared_bath": true,
+    "protect_trace": true,
+    "metric": "full",
+    "basis": "wh",
+    "observables": 2,
+    "lags_used": [
+      72,
+      48
+    ],
+    "min_scaled_eigenvalue": 1.0,
+    "bundle_rank": 16,
+    "backbone_bt": true,
+    "backbone_bundle_rank": 16,
+    "bundle_terms_per_site": 120
+  },
+  "reach": 1000.0,
+  "max_rho": 0.008991157732160065,
+  "max_pop": 0.008990322551580276,
+  "rms_rho": 0.0013067728331206839,
+  "tr_err": 6.84230450076484e-12,
+  "herm_err": 1.388754219929333e-16
+}

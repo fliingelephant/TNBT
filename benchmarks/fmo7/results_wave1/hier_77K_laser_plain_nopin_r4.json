@@ -1,0 +1,39 @@
+{
+  "tag": "hier_77K_laser_plain_nopin_r4",
+  "group": "bt_hierarchy",
+  "kind": "single_exciton",
+  "temp_k": 77,
+  "variant": "laser",
+  "propagator": "tdvp_cbe",
+  "kw": {
+    "basis": "bargmann",
+    "degree": 6,
+    "arm_rank": 4,
+    "back_rank": 4,
+    "step_fs": 8.0,
+    "metric": "plain",
+    "backbone_bt": false,
+    "protect_trace": false,
+    "skip_whitening": true
+  },
+  "flops_T": 0.015543992474666667,
+  "wall_s": 105.41333334892988,
+  "max_rss_mb": 1001.1484375,
+  "lags_used": null,
+  "info": {
+    "step_fs": 8.0,
+    "degree": 6,
+    "arm_rank": 4,
+    "back_rank": 4,
+    "shared_bath": true,
+    "protect_trace": false,
+    "metric": "plain",
+    "basis": "bargmann"
+  },
+  "reach": 56.0,
+  "max_rho": 0.11539050120454876,
+  "max_pop": 0.11539044122584496,
+  "rms_rho": 0.016122534787617025,
+  "tr_err": 0.01909008546504709,
+  "herm_err": 1.1150912609939193e-16
+}

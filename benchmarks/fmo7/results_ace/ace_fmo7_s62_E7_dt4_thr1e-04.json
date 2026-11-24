@@ -1,0 +1,26 @@
+{
+  "tag": "ace_fmo7_s62_E7_dt4_thr1e-04",
+  "solver": "ACE_CCTEMPO",
+  "bath": "struct62",
+  "init_mode": "E7",
+  "dt_fs": 4.0,
+  "thr": 0.0001,
+  "wall_s": 592.5905380342156,
+  "max_rss_mb": 515.0234375,
+  "flops_T": 32.521627818968,
+  "flop_breakdown": {
+    "total_flops": 32521627818968,
+    "gemm_flops": 3132924306304,
+    "gemv_flops": 1458077912,
+    "trsm_flops": 0,
+    "svd_flops": 29387242323056,
+    "qr_flops": 0,
+    "lu_flops": 0,
+    "eig_flops": 3111696,
+    "n_gemm": 5188951,
+    "n_svd": 450874,
+    "n_qr": 0
+  },
+  "max_pop_err": 0.03282266577221493,
+  "tr_err": 0.09590064466207993
+}

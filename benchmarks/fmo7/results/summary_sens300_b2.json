@@ -1,0 +1,134 @@
+[
+  {
+    "tag": "sens300_seed2",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 10,
+      "back_rank": 10,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": true,
+      "seed": 2
+    },
+    "reach": 890.0,
+    "max_rho": 0.010241162526547299,
+    "max_pop": 0.010231415854566495,
+    "rms_rho": 0.001753229256310984,
+    "tr_err": 2.864375403532904e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.2375614319666632,
+    "wall": 555.783991413191,
+    "max_rss_mb": 1781.48828125,
+    "lags_used": [
+      27,
+      25
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 10,
+      "back_rank": 10,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        27,
+        25
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000009,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 52
+    }
+  },
+  {
+    "tag": "sens300_seed3",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 10,
+      "back_rank": 10,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": true,
+      "seed": 3
+    },
+    "reach": 886.0,
+    "max_rho": 0.010268879185500356,
+    "max_pop": 0.010259158845652039,
+    "rms_rho": 0.00174212866952904,
+    "tr_err": 1.2545520178264269e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.23702027983999652,
+    "wall": 553.793324727565,
+    "max_rss_mb": 1923.6328125,
+    "lags_used": [
+      25,
+      26
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 10,
+      "back_rank": 10,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        25,
+        26
+      ],
+      "min_scaled_eigenvalue": 0.0001000000000000002,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 51
+    }
+  },
+  {
+    "tag": "sens300_seed4",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 10,
+      "back_rank": 10,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": true,
+      "seed": 4
+    },
+    "reach": 906.0,
+    "max_rho": 0.010184297000941098,
+    "max_pop": 0.010174495854699428,
+    "rms_rho": 0.0017365972456408255,
+    "tr_err": 2.0872192862952943e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.23918488834666315,
+    "wall": 554.8769463915378,
+    "max_rss_mb": 1958.87109375,
+    "lags_used": [
+      26,
+      29
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 10,
+      "back_rank": 10,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        26,
+        29
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000009,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 55
+    }
+  }
+]

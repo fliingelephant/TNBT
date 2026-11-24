@@ -1,0 +1,986 @@
+[
+  {
+    "tag": "fmo7_300K_laser_plain_a4_b4_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 4,
+      "back_rank": 4,
+      "step_fs": 8.0,
+      "metric": "plain",
+      "backbone_bt": false
+    },
+    "reach": 63.0,
+    "max_rho": 0.06163223639732014,
+    "max_pop": 0.06163127152389694,
+    "rms_rho": 0.007990297818040065,
+    "tr_err": 4.285460875053104e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.016645648477000032,
+    "wall": 139.08490175940096,
+    "max_rss_mb": 1316.6953125,
+    "lags_used": null,
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 4,
+      "back_rank": 4,
+      "shared_bath": true,
+      "metric": "plain"
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_plain_a6_b6_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 6,
+      "back_rank": 6,
+      "step_fs": 8.0,
+      "metric": "plain",
+      "backbone_bt": false
+    },
+    "reach": 119.0,
+    "max_rho": 0.06568858393958676,
+    "max_pop": 0.06568729960468064,
+    "rms_rho": 0.009277051726751123,
+    "tr_err": 2.0539125955565396e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.051721065089333274,
+    "wall": 180.89276198111475,
+    "max_rss_mb": 1413.33984375,
+    "lags_used": null,
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 6,
+      "back_rank": 6,
+      "shared_bath": true,
+      "metric": "plain"
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_plain_a8_b8_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 8,
+      "back_rank": 8,
+      "step_fs": 8.0,
+      "metric": "plain",
+      "backbone_bt": false
+    },
+    "reach": 147.0,
+    "max_rho": 0.06233338333016598,
+    "max_pop": 0.0623298093842336,
+    "rms_rho": 0.00811724146848126,
+    "tr_err": 4.04121180963557e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.1197411016723347,
+    "wall": 217.18163082934916,
+    "max_rss_mb": 1591.8515625,
+    "lags_used": null,
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 8,
+      "back_rank": 8,
+      "shared_bath": true,
+      "metric": "plain"
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_plain_a10_b10_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 10,
+      "back_rank": 10,
+      "step_fs": 8.0,
+      "metric": "plain",
+      "backbone_bt": false
+    },
+    "reach": 278.0,
+    "max_rho": 0.03191666949915481,
+    "max_pop": 0.03191170271467425,
+    "rms_rho": 0.004950917755215605,
+    "tr_err": 2.2426505097428162e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.23423498271100335,
+    "wall": 292.6264681071043,
+    "max_rss_mb": 1662.015625,
+    "lags_used": null,
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 10,
+      "back_rank": 10,
+      "shared_bath": true,
+      "metric": "plain"
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_plain_a12_b12_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 12,
+      "back_rank": 12,
+      "step_fs": 8.0,
+      "metric": "plain",
+      "backbone_bt": false
+    },
+    "reach": 388.0,
+    "max_rho": 0.020986407073661825,
+    "max_pop": 0.020977993487158897,
+    "rms_rho": 0.003830952333066675,
+    "tr_err": 2.853273173286652e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.4103309618623319,
+    "wall": 353.76635062880814,
+    "max_rss_mb": 1748.23046875,
+    "lags_used": null,
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 12,
+      "back_rank": 12,
+      "shared_bath": true,
+      "metric": "plain"
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_plain_a16_b16_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 16,
+      "back_rank": 16,
+      "step_fs": 8.0,
+      "metric": "plain",
+      "backbone_bt": false
+    },
+    "reach": 1000.0,
+    "max_rho": 0.00966435686397226,
+    "max_pop": 0.009650401088174942,
+    "rms_rho": 0.002176148989903269,
+    "tr_err": 2.7533531010703882e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 1.014891808192349,
+    "wall": 520.958552673459,
+    "max_rss_mb": 1841.2890625,
+    "lags_used": null,
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 16,
+      "back_rank": 16,
+      "shared_bath": true,
+      "metric": "plain"
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_local_a4_b4_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 4,
+      "back_rank": 4,
+      "step_fs": 8.0,
+      "metric": "local",
+      "backbone_bt": false
+    },
+    "reach": 71.0,
+    "max_rho": 0.027587752911306402,
+    "max_pop": 0.02758487024469053,
+    "rms_rho": 0.004870308555560513,
+    "tr_err": 1.021405182655144e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.03632415047699989,
+    "wall": 339.85239305347204,
+    "max_rss_mb": 1919.765625,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 4,
+      "back_rank": 4,
+      "shared_bath": true,
+      "metric": "local",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": null,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 0
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_local_a6_b6_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 6,
+      "back_rank": 6,
+      "step_fs": 8.0,
+      "metric": "local",
+      "backbone_bt": false
+    },
+    "reach": 636.0,
+    "max_rho": 0.012231545663840227,
+    "max_pop": 0.012223386184708668,
+    "rms_rho": 0.002675326609116811,
+    "tr_err": 1.509903313490213e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.07139956708933319,
+    "wall": 395.6889398433268,
+    "max_rss_mb": 1919.765625,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 6,
+      "back_rank": 6,
+      "shared_bath": true,
+      "metric": "local",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": null,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 0
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_local_a8_b8_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 8,
+      "back_rank": 8,
+      "step_fs": 8.0,
+      "metric": "local",
+      "backbone_bt": false
+    },
+    "reach": 961.0,
+    "max_rho": 0.010194155180982566,
+    "max_pop": 0.01018436352198171,
+    "rms_rho": 0.002212182577529446,
+    "tr_err": 3.064215547965432e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.13941960367233522,
+    "wall": 427.6031875964254,
+    "max_rss_mb": 1919.765625,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 8,
+      "back_rank": 8,
+      "shared_bath": true,
+      "metric": "local",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": null,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 0
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_local_a10_b10_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 10,
+      "back_rank": 10,
+      "step_fs": 8.0,
+      "metric": "local",
+      "backbone_bt": false
+    },
+    "reach": 1000.0,
+    "max_rho": 0.009902446399282182,
+    "max_pop": 0.009892329078547202,
+    "rms_rho": 0.001866999438147592,
+    "tr_err": 3.3306690738754696e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.2539134847110043,
+    "wall": 504.52210770361125,
+    "max_rss_mb": 1919.765625,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 10,
+      "back_rank": 10,
+      "shared_bath": true,
+      "metric": "local",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": null,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 0
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_local_a12_b12_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 12,
+      "back_rank": 12,
+      "step_fs": 8.0,
+      "metric": "local",
+      "backbone_bt": false
+    },
+    "reach": 1000.0,
+    "max_rho": 0.009532721322687836,
+    "max_pop": 0.009522249540415612,
+    "rms_rho": 0.0017293397555076687,
+    "tr_err": 3.419486915845482e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.4300094638623315,
+    "wall": 565.6583259198815,
+    "max_rss_mb": 1919.765625,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 12,
+      "back_rank": 12,
+      "shared_bath": true,
+      "metric": "local",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": null,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 0
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_local_a16_b16_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 16,
+      "back_rank": 16,
+      "step_fs": 8.0,
+      "metric": "local",
+      "backbone_bt": false
+    },
+    "reach": 984.0,
+    "max_rho": 0.010034528985574675,
+    "max_pop": 0.010024581410525646,
+    "rms_rho": 0.001711902998781734,
+    "tr_err": 2.5979218776228663e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 1.0345703101923498,
+    "wall": 723.9258714150637,
+    "max_rss_mb": 1961.5859375,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 16,
+      "back_rank": 16,
+      "shared_bath": true,
+      "metric": "local",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": null,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 0
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_full_noback_a4_b4_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 4,
+      "back_rank": 4,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": false
+    },
+    "reach": 757.0,
+    "max_rho": 0.01291719284030007,
+    "max_pop": 0.012908555327583005,
+    "rms_rho": 0.002344773722614822,
+    "tr_err": 3.7414515929867775e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.04463387365299939,
+    "wall": 344.8412631917745,
+    "max_rss_mb": 1961.5859375,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 4,
+      "back_rank": 4,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": 16,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 50
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_full_noback_a6_b6_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 6,
+      "back_rank": 6,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": false
+    },
+    "reach": 668.0,
+    "max_rho": 0.011577581715044336,
+    "max_pop": 0.011569063091494622,
+    "rms_rho": 0.0020886908007728285,
+    "tr_err": 2.475797344914099e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.07645404599066657,
+    "wall": 390.4250445012003,
+    "max_rss_mb": 1961.5859375,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 6,
+      "back_rank": 6,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": 16,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 50
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_full_noback_a8_b8_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 8,
+      "back_rank": 8,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": false
+    },
+    "reach": 870.0,
+    "max_rho": 0.010426807131600673,
+    "max_pop": 0.010413873176106911,
+    "rms_rho": 0.001824535066058239,
+    "tr_err": 1.787459069646502e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.13540512234166668,
+    "wall": 416.0263493079692,
+    "max_rss_mb": 1961.5859375,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 8,
+      "back_rank": 8,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": 16,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 50
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_full_noback_a10_b10_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 10,
+      "back_rank": 10,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": false
+    },
+    "reach": 896.0,
+    "max_rho": 0.010263167010657171,
+    "max_pop": 0.010253405629168072,
+    "rms_rho": 0.0017736837709674512,
+    "tr_err": 1.2434497875801753e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.23272297526966748,
+    "wall": 486.69025491550565,
+    "max_rss_mb": 1961.5859375,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 10,
+      "back_rank": 10,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": 16,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 50
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_full_noback_a12_b12_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 12,
+      "back_rank": 12,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": false
+    },
+    "reach": 1000.0,
+    "max_rho": 0.009965344182291655,
+    "max_pop": 0.00995532747655506,
+    "rms_rho": 0.0017253361479556363,
+    "tr_err": 1.3322676295501878e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.38109735995566557,
+    "wall": 541.9470660313964,
+    "max_rss_mb": 1961.5859375,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 12,
+      "back_rank": 12,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": 16,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 50
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_full_noback_a16_b16_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 16,
+      "back_rank": 16,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": false
+    },
+    "reach": 1000.0,
+    "max_rho": 0.009837836991535237,
+    "max_pop": 0.009827690327128602,
+    "rms_rho": 0.0017059487126884088,
+    "tr_err": 2.531308496145357e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.8892717009630025,
+    "wall": 644.0631218403578,
+    "max_rss_mb": 1984.390625,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 16,
+      "back_rank": 16,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": 16,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 50
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_full_a4_b4_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 4,
+      "back_rank": 4,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": true
+    },
+    "reach": 1000.0,
+    "max_rho": 0.00869463639337144,
+    "max_pop": 0.008679121475205859,
+    "rms_rho": 0.0022504087364071095,
+    "tr_err": 3.3861802251067274e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.04628502094266559,
+    "wall": 359.17046619206667,
+    "max_rss_mb": 1984.87890625,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 4,
+      "back_rank": 4,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 50
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_full_a6_b6_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 6,
+      "back_rank": 6,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": true
+    },
+    "reach": 881.0,
+    "max_rho": 0.010380467389024978,
+    "max_pop": 0.010367475622496125,
+    "rms_rho": 0.001846215189695723,
+    "tr_err": 1.3433698597964394e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.07859653347966623,
+    "wall": 410.4092852640897,
+    "max_rss_mb": 1993.0390625,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 6,
+      "back_rank": 6,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 50
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_full_a8_b8_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 8,
+      "back_rank": 8,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": true
+    },
+    "reach": 884.0,
+    "max_rho": 0.010260055807512786,
+    "max_pop": 0.010250042035449589,
+    "rms_rho": 0.0017494395054651459,
+    "tr_err": 2.9531932455029164e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.13823350176000113,
+    "wall": 438.3322512563318,
+    "max_rss_mb": 1993.8203125,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 8,
+      "back_rank": 8,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 50
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_full_a10_b10_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 10,
+      "back_rank": 10,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": true
+    },
+    "reach": 890.0,
+    "max_rho": 0.010106668629162686,
+    "max_pop": 0.01009332444480715,
+    "rms_rho": 0.0017428476727675923,
+    "tr_err": 2.6756374893466273e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.23647912771332982,
+    "wall": 524.6358017772436,
+    "max_rss_mb": 2008.78125,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 10,
+      "back_rank": 10,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 50
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_full_a12_b12_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 12,
+      "back_rank": 12,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": true
+    },
+    "reach": 1000.0,
+    "max_rho": 0.009934431558864486,
+    "max_pop": 0.009924383652987256,
+    "rms_rho": 0.0017239813513135892,
+    "tr_err": 1.4654943925052066e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.38607699007466906,
+    "wall": 567.1146542709321,
+    "max_rss_mb": 2040.78125,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 12,
+      "back_rank": 12,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 50
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_full_a16_b16_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 16,
+      "back_rank": 16,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": true
+    },
+    "reach": 1000.0,
+    "max_rho": 0.009867844181185376,
+    "max_pop": 0.009856614796931007,
+    "rms_rho": 0.0017064199173000122,
+    "tr_err": 2.19824158875781e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.8978223129126559,
+    "wall": 668.208327839151,
+    "max_rss_mb": 2040.78125,
+    "lags_used": [
+      23,
+      27
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 16,
+      "back_rank": 16,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        23,
+        27
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000017,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 50
+    }
+  },
+  {
+    "tag": "fmo7_300K_laser_plain_a4_b16_dt8",
+    "temp_k": 300,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 4,
+      "back_rank": 16,
+      "step_fs": 8.0,
+      "metric": "plain",
+      "backbone_bt": false
+    },
+    "reach": 59.0,
+    "max_rho": 0.06435664552587786,
+    "max_pop": 0.06435556028429598,
+    "rms_rho": 0.00822762083168103,
+    "tr_err": 1.354472090042691e-14,
+    "herm_err": 8.33073745070314e-17,
+    "flops_T": 0.09285788941033325,
+    "wall": 346.9810900185257,
+    "max_rss_mb": 2085.765625,
+    "lags_used": null,
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 4,
+      "back_rank": 16,
+      "shared_bath": true,
+      "metric": "plain"
+    }
+  }
+]

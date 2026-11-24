@@ -1,0 +1,39 @@
+{
+  "tag": "cart77_wh_tdvp_nocbe_plain_pin_r6",
+  "group": "cartesian77",
+  "kind": "single_exciton",
+  "temp_k": 77,
+  "variant": "laser",
+  "propagator": "tdvp_nocbe",
+  "kw": {
+    "arm_rank": 6,
+    "back_rank": 6,
+    "step_fs": 8.0,
+    "basis": "wh",
+    "degree": 6,
+    "metric": "plain",
+    "backbone_bt": false,
+    "protect_trace": true,
+    "skip_whitening": true
+  },
+  "flops_T": 0.047071247091333326,
+  "wall_s": 38.03858697600663,
+  "max_rss_mb": 1040.98828125,
+  "lags_used": null,
+  "info": {
+    "step_fs": 8.0,
+    "degree": 6,
+    "arm_rank": 6,
+    "back_rank": 6,
+    "shared_bath": true,
+    "protect_trace": true,
+    "metric": "plain",
+    "basis": "wh"
+  },
+  "reach": 55.0,
+  "max_rho": 0.2239849526076324,
+  "max_pop": 0.22398487563094793,
+  "rms_rho": 0.032304436398002116,
+  "tr_err": 4.0749625895841746e-12,
+  "herm_err": 1.1123893155135927e-16
+}

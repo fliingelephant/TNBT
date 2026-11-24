@@ -1,0 +1,35 @@
+{
+  "tag": "opt_77K_laser_dt8_arm_o1_L32_d63_r12",
+  "group": "pareto_opt",
+  "temp_k": 77,
+  "variant": "laser",
+  "dt_fs": 8.0,
+  "memory_lags": -1,
+  "rank": 12,
+  "metric": "arm_bt",
+  "bt_kw": {
+    "head_mode": "full",
+    "max_lags": 32,
+    "dual_arm_cap": 6,
+    "dual_back_cap": 3,
+    "bundle_rank": 16,
+    "observables": 1
+  },
+  "reach": 1000.0,
+  "max_rho": 0.007679043791938714,
+  "max_pop": 0.006521239823108926,
+  "rms_rho": 0.0016117341805886962,
+  "tr_err": 6.039613431975591e-14,
+  "herm_err": 1.1102230246251565e-16,
+  "flops_T": 0.35383527725369096,
+  "flops_future_T": 0.0007395040246666645,
+  "flops_fwd_T": 0.3530957732290243,
+  "wall_s": 405.2884989082813,
+  "wall_fut_s": 70.27138742012903,
+  "wall_fwd_s": 335.0171114881523,
+  "max_rss_mb": 2147.0234375,
+  "lags_used": [
+    32
+  ],
+  "L_fut": 32
+}

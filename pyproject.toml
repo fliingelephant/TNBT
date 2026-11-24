@@ -1,0 +1,23 @@
+[project]
+name = "tnbt"
+version = "0.1.0"
+description = "Tensor Network Balanced Truncation for open quantum systems"
+requires-python = ">=3.12"
+dependencies = [
+    "jax>=0.10",
+    "numpy>=2.0",
+    "scipy>=1.14",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["tnbt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

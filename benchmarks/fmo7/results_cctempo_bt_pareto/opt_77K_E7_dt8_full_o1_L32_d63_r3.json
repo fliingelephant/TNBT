@@ -1,0 +1,36 @@
+{
+  "tag": "opt_77K_E7_dt8_full_o1_L32_d63_r3",
+  "group": "pareto_opt",
+  "temp_k": 77,
+  "variant": "exciton6",
+  "dt_fs": 8.0,
+  "memory_lags": -1,
+  "rank": 3,
+  "metric": "full_bt",
+  "bt_kw": {
+    "head_mode": "full",
+    "max_lags": 32,
+    "dual_arm_cap": 6,
+    "dual_back_cap": 3,
+    "bundle_rank": 16,
+    "backbone_bundle_rank": 16,
+    "observables": 1
+  },
+  "reach": 24.0,
+  "max_rho": 0.1364847267143353,
+  "max_pop": 0.13648400574274921,
+  "rms_rho": 0.014087211982415191,
+  "tr_err": 3.5305093932124725e-14,
+  "herm_err": 1.1102230246251565e-16,
+  "flops_T": 0.00402446140366836,
+  "flops_future_T": 0.0010640814026666645,
+  "flops_fwd_T": 0.0029603800010016956,
+  "wall_s": 256.81645038956776,
+  "wall_fut_s": 74.11518962075934,
+  "wall_fwd_s": 182.70126076880842,
+  "max_rss_mb": 1862.3203125,
+  "lags_used": [
+    32
+  ],
+  "L_fut": 32
+}

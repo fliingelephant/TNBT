@@ -1,0 +1,52 @@
+{
+  "tag": "cart77_bargmann_tdvp_nocbe_full_bt_r8",
+  "group": "cartesian77",
+  "kind": "single_exciton",
+  "temp_k": 77,
+  "variant": "laser",
+  "propagator": "tdvp_nocbe",
+  "kw": {
+    "arm_rank": 8,
+    "back_rank": 8,
+    "step_fs": 8.0,
+    "basis": "bargmann",
+    "degree": 6,
+    "metric": "full",
+    "backbone_bt": true,
+    "protect_trace": true,
+    "skip_whitening": true
+  },
+  "flops_T": 0.14823460654566908,
+  "wall_s": 94.85464250668883,
+  "max_rss_mb": 2268.69140625,
+  "lags_used": [
+    55,
+    51
+  ],
+  "info": {
+    "step_fs": 8.0,
+    "degree": 6,
+    "arm_rank": 8,
+    "back_rank": 8,
+    "shared_bath": true,
+    "protect_trace": true,
+    "metric": "full",
+    "basis": "bargmann",
+    "observables": 2,
+    "lags_used": [
+      55,
+      51
+    ],
+    "min_scaled_eigenvalue": 1.0,
+    "bundle_rank": 16,
+    "backbone_bt": true,
+    "backbone_bundle_rank": 16,
+    "bundle_terms_per_site": 106
+  },
+  "reach": 374.0,
+  "max_rho": 0.012458557234791126,
+  "max_pop": 0.012457954510650515,
+  "rms_rho": 0.00182554625676969,
+  "tr_err": 2.9753977059954195e-14,
+  "herm_err": 1.1107649934270853e-16
+}

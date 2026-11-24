@@ -1,0 +1,40 @@
+{
+  "tag": "pareto_dt4_300K_laser_plain_pin_r16",
+  "group": "conv_dt_D_sens",
+  "kind": "single_exciton",
+  "temp_k": 300,
+  "variant": "laser",
+  "propagator": "tdvp_cbe",
+  "kw": {
+    "basis": "bargmann",
+    "degree": 6,
+    "arm_rank": 16,
+    "back_rank": 16,
+    "step_fs": 4.0,
+    "max_lags": 150,
+    "metric": "plain",
+    "backbone_bt": false,
+    "protect_trace": true,
+    "skip_whitening": true
+  },
+  "flops_T": 2.065970798748934,
+  "wall_s": 254.21052097529173,
+  "max_rss_mb": 1969.77734375,
+  "lags_used": null,
+  "info": {
+    "step_fs": 4.0,
+    "degree": 6,
+    "arm_rank": 16,
+    "back_rank": 16,
+    "shared_bath": true,
+    "protect_trace": true,
+    "metric": "plain",
+    "basis": "bargmann"
+  },
+  "reach": 305.0,
+  "max_rho": 0.018604777813193262,
+  "max_pop": 0.018593116300370527,
+  "rms_rho": 0.003369639380217545,
+  "tr_err": 2.353672812205332e-14,
+  "herm_err": 8.355534721610418e-17
+}

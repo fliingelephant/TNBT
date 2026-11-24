@@ -1,0 +1,54 @@
+{
+  "tag": "sens_77K_E7_dual4",
+  "group": "conv_dt_D_sens",
+  "kind": "single_exciton",
+  "temp_k": 77,
+  "variant": "exciton6",
+  "propagator": "tdvp_cbe",
+  "kw": {
+    "basis": "bargmann",
+    "degree": 6,
+    "arm_rank": 8,
+    "back_rank": 8,
+    "step_fs": 8.0,
+    "metric": "full",
+    "backbone_bt": true,
+    "protect_trace": true,
+    "skip_whitening": true,
+    "dual_arm_rank": 4,
+    "dual_back_rank": 4
+  },
+  "flops_T": 0.13392639722200309,
+  "wall_s": 104.36717728897929,
+  "max_rss_mb": 1278.31640625,
+  "lags_used": [
+    75,
+    49
+  ],
+  "info": {
+    "step_fs": 8.0,
+    "degree": 6,
+    "arm_rank": 8,
+    "back_rank": 8,
+    "shared_bath": true,
+    "protect_trace": true,
+    "metric": "full",
+    "basis": "bargmann",
+    "observables": 2,
+    "lags_used": [
+      75,
+      49
+    ],
+    "min_scaled_eigenvalue": 1.0,
+    "bundle_rank": 16,
+    "backbone_bt": true,
+    "backbone_bundle_rank": 16,
+    "bundle_terms_per_site": 124
+  },
+  "reach": 13.0,
+  "max_rho": 0.016916708949329666,
+  "max_pop": 0.007009919361595118,
+  "rms_rho": 0.0018591704768160689,
+  "tr_err": 2.4646951146678475e-14,
+  "herm_err": 1.1168440202394181e-16
+}

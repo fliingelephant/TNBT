@@ -1,0 +1,97 @@
+\section{Methodology}
+\label{sec:method}
+
+\subsection{Tensor-Network Balanced Truncation}
+\label{sec:universal_bt}
+
+We formulate tensor-network balanced truncation (TNBT) for a composite system-plus-bath density operator $\rho(t)$ evolving under a linear propagator $T$:
+\begin{equation}
+  \rho(t_{k+1}) = T\rho(t_k), \qquad \rho_S(t_k) = \operatorname{Tr}_B \rho(t_k).
+  \label{eq:linear_eom}
+\end{equation}
+Here $\rho_S(t_k)$ is the reduced density matrix of an $N$-level system, and $\operatorname{Tr}_B$ traces out the bath.
+For clarity we use the notation of a density operator, but every equation below applies identically to any linear open-system TN representation with linear readout of $\rho_S$, including auxiliary operator hierarchies (HEOM) and path-integral contractions.
+We take $T$ to be time-independent below; for a time-dependent propagator $T_k$, one backward pass yields a step-dependent metric.
+
+\begin{figure}[tbp]
+  \centering
+  \fbox{\parbox{0.92\columnwidth}{\centering\vspace{1.2cm}
+    \todo{Fig.~1 schematic: single bond cut $A|B$ of a loop-free TN comparing standard SVD on $M$ against TNBT ($m_0$ pinned, weighted SVD on $Q_A^{1/2} M_\perp$ from backward Heisenberg evolution $T^\dagger$).}
+  \vspace{1.2cm}}}
+  \caption{Schematic of TNBT across a bond bipartitioning a loop-free tensor network into a truncated subsystem $A$ and an isometric complement $B$. Standard SVD truncates the bond matrix $M$ in the unweighted 2-norm. TNBT pins the trace row $m_0^\top$ and truncates the traceless block $M_\perp$ weighted by the local observability factor $Q_A^{1/2}$ obtained from backward Heisenberg evolution.}
+  \label{fig:tnbt}
+\end{figure}
+
+Suppose a bond truncation at step $k$ introduces an error $\delta\rho$.
+After $\tau$ subsequent steps, this error shifts the reduced system state by $\delta\rho_S(t_{k+\tau}) = \operatorname{Tr}_B[T^\tau \delta\rho]$.
+Instead of minimizing the current 2-norm error $\|\delta\rho\|_F^2$, we measure the cumulative squared Frobenius error induced on future reduced system states over a horizon $K$:
+\begin{equation}
+  \mathcal{E}(\delta\rho) = \sum_{\tau=1}^{K} \|\delta\rho_S(t_{k+\tau})\|_F^2,
+  \label{eq:future_error}
+\end{equation}
+where $\bbraket{A}{B} = \operatorname{Tr}(A^\dagger B)$ and $\|A\|_F^2 = \bbraket{A}{A}$.
+For a closed unitary evolution ($T = U$, no bath trace), $\|\delta\rho(t_{k+\tau})\|_F = \|\delta\rho\|_F$ for all $\tau$, so Eq.~\eqref{eq:future_error} reduces to standard SVD.
+
+To write Eq.~\eqref{eq:future_error} as a quadratic form in $\delta\rho$, we insert a resolution of the identity on the traceless system operators.
+Let $O$ be a random traceless Hermitian observable drawn from a traceless 2-design, satisfying $\operatorname{Tr} O = 0$ and
+\begin{equation}
+  \Exp_O\!\left[\kket{O}\bbra{O}\right] = \mathcal{I}_S - \frac{1}{N}\kket{I_S}\bbra{I_S},
+  \label{eq:2design}
+\end{equation}
+where $\mathcal{I}_S$ is the identity superoperator on the system and $I_S$ is the $N\times N$ identity matrix.
+For any traceless error $\delta\rho_S$ ($\bbraket{I_S}{\delta\rho_S} = 0$), inserting Eq.~\eqref{eq:2design} into $\|\delta\rho_S(t_{k+\tau})\|_F^2$ and switching to the Heisenberg picture gives
+\begin{align}
+  \|\delta\rho_S(t_{k+\tau})\|_F^2
+  &= \Exp_O\!\left[\left|\bbraket{O}{\delta\rho_S(t_{k+\tau})}\right|^2\right] \nonumber \\
+  &= \Exp_O\!\left[\left|\bbraket{Z_\tau(O)}{\delta\rho}\right|^2\right],
+  \label{eq:heisenberg}
+\end{align}
+where
+\begin{equation}
+  \kket{Z_\tau(O)} = (T^\dagger)^\tau \kket{O \otimes I_B}
+  \label{eq:backprop}
+\end{equation}
+evolves the system observable $O$ backward under the adjoint propagator $T^\dagger$.
+Summing Eq.~\eqref{eq:heisenberg} over $\tau = 1,\dots,K$ yields the future-error metric directly in factored form:
+\begin{equation}
+  \mathcal{E}(\delta\rho) = \bbra{\delta\rho}\,Q\,\kket{\delta\rho},
+  \qquad
+  Q = \sum_{\tau=1}^{K} \Exp_O\!\left[\kket{Z_\tau(O)}\bbra{Z_\tau(O)}\right],
+  \label{eq:gramian}
+\end{equation}
+where $Q$ is the observability Gramian~\cite{moore_1981_principal,antoulas_2005_approximation}.
+Because $T$ is time-independent, $Q$ does not depend on step $k$ and is computed once offline.
+For finite $K$, Eq.~\eqref{eq:gramian} is well defined even for undamped baths; when the traceless dynamics is dissipative, the $K\to\infty$ limit converges geometrically on the physical memory time and satisfies the discrete Lyapunov equation $T^\dagger Q T - Q = -\Exp_O[\kket{Z_1(O)}\bbra{Z_1(O)}]$.
+
+This derivation immediately shows why exact trace preservation is an integral part of balanced truncation.
+Any trace-preserving map has a non-decaying eigenvalue-$1$ trace mode, $T^\dagger\kket{I} = \kket{I}$, along which an infinite-horizon sum over $\tau$ diverges.
+To split off this mode across any bond partitioning a loop-free TN into a truncated side $A$ and an isometric complement $B$ (Fig.~\ref{fig:tnbt}), we rotate the local basis of $A$ so index $0$ carries the entire trace functional on $A$ and all remaining basis vectors ($a \ge 1$) are traceless.
+The bond matrix $M$ then splits into a trace row $m_0^\top$ and a traceless block $M_\perp$:
+\begin{equation}
+  M = \begin{pmatrix} m_0^\top \\ M_\perp \end{pmatrix}.
+  \label{eq:trace_pin}
+\end{equation}
+Keeping $m_0^\top$ untouched and truncating only $M_\perp$ to rank $\chi - 1$ accomplishes two goals at once: it confines $\delta\rho$ strictly to the traceless subspace where Eqs.~\eqref{eq:heisenberg}--\eqref{eq:gramian} hold and converge, and it preserves $\operatorname{Tr}\rho_S(t_k) = 1$ to machine precision without renormalization.
+
+To truncate $M_\perp$ at a given bond, we contract the complement $B$ of the backward trajectories $\kket{Z_\tau(O)}$ to form the local observability Gramian $Q_A$ on the traceless subspace of $A$ (stored directly in square-root factor form $Q_A^{1/2}$).
+Minimizing the local weighted error $\|Q_A^{1/2}(M_\perp - \tilde{M}_\perp)\|_F^2$ over rank-$(\chi-1)$ matrices $\tilde{M}_\perp$ reduces to a weighted SVD:
+\begin{equation}
+  Q_A^{1/2} M_\perp = U \Sigma V^\dagger,
+  \qquad
+  \tilde{M}_\perp = M_\perp V_{\chi-1} V_{\chi-1}^\dagger,
+  \label{eq:weighted_svd}
+\end{equation}
+where $V_{\chi-1}$ contains the leading $\chi - 1$ right singular vectors.
+Because $Q_A^{1/2}\tilde{M}_\perp = U_{\chi-1}\Sigma_{\chi-1}V_{\chi-1}^\dagger$, Eq.~\eqref{eq:weighted_svd} attains the global minimum $\sum_{j \ge \chi} \sigma_j^2$ of the $Q_A$-weighted error.
+Its singular values $\sigma_j = \sqrt{\lambda_j(P_A Q_A)}$, where $P_A = M_\perp M_\perp^\dagger$ is the state Gramian, are the Hankel singular values~\cite{moore_1981_principal,antoulas_2005_approximation}.
+Under any invertible basis change $S$ on $A$, $P_A \mapsto S P_A S^\dagger$ and $Q_A \mapsto (S^{-1})^\dagger Q_A S^{-1}$, leaving $P_A Q_A$ and the truncation completely invariant to non-normal basis scaling.
+
+Two practical remarks complete the framework.
+First, unlike offline oblique projections in control theory, applying $V_{\chi-1}V_{\chi-1}^\dagger$ on the isometric side is an orthogonal projection ($\|\tilde{M}_\perp\|_F \le \|M_\perp\|_F$) that preserves canonical form and never inverts $Q_A$; consequently, even a coarse or rank-deficient approximation to $Q_A$ remains numerically stable.
+Second, in weakly damped regimes where the backward evolution~\eqref{eq:backprop} itself requires accurate compression, we can alternate forward ($P$) and backward ($Q$) passes in a primal--dual loop, weighting backward truncations by the forward state Gramian.
+Finally, the same observability Gramian $Q$ can weight tangent-space projections in time-dependent variational principle (TDVP) integrators, and extends naturally to process-tensor contractions or linearized pure-state evolutions.
+
+\subsection{Example: Comb Tensor Network}
+\label{sec:instantiation}
+
+\todo{Draft Section~\ref{sec:instantiation} (Comb TN + exact thermal-equilibrium bath maps + coarse backward $Q$) after Section~\ref{sec:universal_bt} is aligned.}

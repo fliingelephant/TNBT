@@ -1,0 +1,60 @@
+{
+  "tag": "mb2n_77K_laser_full_dg_a4_b8_dt8",
+  "group": "fmo7_2n",
+  "kind": "manybody_2n",
+  "temp_k": 77,
+  "variant": "laser",
+  "propagator": "tdvp_cbe",
+  "kw": {
+    "step_fs": 8.0,
+    "degree": 6,
+    "arm_rank": 4,
+    "back_rank": 8,
+    "dual_arm_rank": 6,
+    "dual_back_rank": 12,
+    "bundle_rank": 16,
+    "backbone_bundle_rank": 16,
+    "k_exp": 2,
+    "krylov_dim": 8,
+    "n_substeps": 1,
+    "max_lags": 75,
+    "metric": "full",
+    "backbone_bt": true,
+    "protect_trace": true,
+    "skip_whitening": true,
+    "dual_guide": true
+  },
+  "flops_T": 0.21214818415766779,
+  "wall_s": 91.99243508465588,
+  "max_rss_mb": 1352.23046875,
+  "lags_used": [
+    42,
+    53
+  ],
+  "info": {
+    "n_sites": 7,
+    "step_fs": 8.0,
+    "degree": 6,
+    "arm_rank": 4,
+    "back_rank": 8,
+    "protect_trace": true,
+    "max_tr_err": 4.06197298019606e-12,
+    "metric": "full",
+    "basis": "bargmann",
+    "observables": 2,
+    "lags_used": [
+      42,
+      53
+    ],
+    "min_scaled_eigenvalue": null,
+    "bundle_rank": 16,
+    "backbone_bt": true,
+    "backbone_bundle_rank": 16
+  },
+  "reach": 0.0,
+  "max_rho": 0.20449977462666435,
+  "max_pop": 0.18144068537762323,
+  "rms_rho": 0.030247610874338922,
+  "tr_err": 0.33645271418089595,
+  "herm_err": 0.0
+}

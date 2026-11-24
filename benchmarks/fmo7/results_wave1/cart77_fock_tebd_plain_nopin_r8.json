@@ -1,0 +1,39 @@
+{
+  "tag": "cart77_fock_tebd_plain_nopin_r8",
+  "group": "cartesian77",
+  "kind": "single_exciton",
+  "temp_k": 77,
+  "variant": "laser",
+  "propagator": "tebd",
+  "kw": {
+    "arm_rank": 8,
+    "back_rank": 8,
+    "step_fs": 8.0,
+    "basis": "fock",
+    "degree": 6,
+    "metric": "plain",
+    "backbone_bt": false,
+    "protect_trace": false,
+    "skip_whitening": true
+  },
+  "flops_T": 0.960503583144378,
+  "wall_s": 128.44858951866627,
+  "max_rss_mb": 1230.375,
+  "lags_used": null,
+  "info": {
+    "step_fs": 8.0,
+    "degree": 6,
+    "arm_rank": 8,
+    "back_rank": 8,
+    "shared_bath": true,
+    "protect_trace": false,
+    "metric": "plain",
+    "basis": "fock"
+  },
+  "reach": 135.0,
+  "max_rho": 0.019495267431001762,
+  "max_pop": 0.019495196809463045,
+  "rms_rho": 0.0035072598720854147,
+  "tr_err": 0.006392703271407729,
+  "herm_err": 8.562314621180679e-17
+}

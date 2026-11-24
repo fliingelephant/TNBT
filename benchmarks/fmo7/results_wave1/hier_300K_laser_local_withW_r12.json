@@ -1,0 +1,52 @@
+{
+  "tag": "hier_300K_laser_local_withW_r12",
+  "group": "bt_hierarchy",
+  "kind": "single_exciton",
+  "temp_k": 300,
+  "variant": "laser",
+  "propagator": "tdvp_cbe",
+  "kw": {
+    "basis": "bargmann",
+    "degree": 6,
+    "arm_rank": 12,
+    "back_rank": 12,
+    "step_fs": 8.0,
+    "metric": "local",
+    "backbone_bt": false,
+    "protect_trace": true,
+    "skip_whitening": false
+  },
+  "flops_T": 0.4394776405833314,
+  "wall_s": 122.88616569526494,
+  "max_rss_mb": 1169.58203125,
+  "lags_used": [
+    24,
+    26
+  ],
+  "info": {
+    "step_fs": 8.0,
+    "degree": 6,
+    "arm_rank": 12,
+    "back_rank": 12,
+    "shared_bath": true,
+    "protect_trace": true,
+    "metric": "local",
+    "basis": "bargmann",
+    "observables": 2,
+    "lags_used": [
+      24,
+      26
+    ],
+    "min_scaled_eigenvalue": 0.00010000000000000015,
+    "bundle_rank": null,
+    "backbone_bt": false,
+    "backbone_bundle_rank": null,
+    "bundle_terms_per_site": 0
+  },
+  "reach": 1000.0,
+  "max_rho": 0.009524252090724784,
+  "max_pop": 0.009513770986396164,
+  "rms_rho": 0.0017293945563351116,
+  "tr_err": 2.2648549702353193e-14,
+  "herm_err": 8.33073745070314e-17
+}

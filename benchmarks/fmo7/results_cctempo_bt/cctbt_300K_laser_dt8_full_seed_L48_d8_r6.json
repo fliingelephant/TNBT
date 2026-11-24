@@ -1,0 +1,37 @@
+{
+  "tag": "cctbt_300K_laser_dt8_full_seed_L48_d8_r6",
+  "group": "allcases",
+  "temp_k": 300,
+  "variant": "laser",
+  "dt_fs": 8.0,
+  "memory_lags": -1,
+  "rank": 6,
+  "metric": "full_bt",
+  "bt_kw": {
+    "head_mode": "seed",
+    "max_lags": 48,
+    "dual_arm_cap": 8,
+    "dual_back_cap": 8,
+    "bundle_rank": 16,
+    "backbone_bundle_rank": 16,
+    "observables": 2
+  },
+  "reach": 904.0,
+  "max_rho": 0.010000604600593804,
+  "max_pop": 0.009987137275035474,
+  "rms_rho": 0.0018279558922668837,
+  "tr_err": 2.4424908159778827e-14,
+  "herm_err": 5.551115123125783e-17,
+  "flops_T": 0.15720989187914577,
+  "flops_future_T": 0.09600924275721494,
+  "flops_fwd_T": 0.061200649121930836,
+  "wall_s": 515.0303156487644,
+  "wall_fut_s": 204.42336879856884,
+  "wall_fwd_s": 310.6069468501955,
+  "max_rss_mb": 2141.46484375,
+  "lags_used": [
+    48,
+    48
+  ],
+  "L_fut": 48
+}

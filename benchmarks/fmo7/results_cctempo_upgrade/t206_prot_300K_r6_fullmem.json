@@ -1,0 +1,17 @@
+{
+  "tag": "t206_prot_300K_r6_fullmem",
+  "method": "t206_protected_cctempo",
+  "temp_k": 300,
+  "arm_cap": 6,
+  "back_cap": 6,
+  "memory_lags": -1,
+  "reach": 1000.0,
+  "max_rho": 0.00977201650021217,
+  "max_pop": 0.009761922399142142,
+  "rms_rho": 0.001908330275101534,
+  "tr_err": 3.896884050121906e-14,
+  "herm_err": 5.551115123125783e-17,
+  "flops_T": 0.028069556871667872,
+  "wall_s": 237.54037402383983,
+  "max_rss_mb": 1422.078125
+}

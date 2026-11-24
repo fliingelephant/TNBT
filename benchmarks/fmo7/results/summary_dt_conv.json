@@ -1,0 +1,222 @@
+[
+  {
+    "tag": "fmo7_77K_laser_dtconv_full_a16_b16_dt16",
+    "temp_k": 77,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 16,
+      "back_rank": 16,
+      "step_fs": 16.0,
+      "max_lags": 40,
+      "metric": "full",
+      "backbone_bt": true
+    },
+    "reach": 13.0,
+    "max_rho": 0.07884147162276685,
+    "max_pop": 0.07884121836841895,
+    "rms_rho": 0.009073822770563376,
+    "tr_err": 2.4424906541753444e-14,
+    "herm_err": 1.6653345369377348e-16,
+    "flops_T": 0.4423313079483361,
+    "wall": 703.5075848381966,
+    "max_rss_mb": 1946.92578125,
+    "lags_used": [
+      26,
+      30
+    ],
+    "info": {
+      "step_fs": 16.0,
+      "degree": 6,
+      "arm_rank": 16,
+      "back_rank": 16,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        26,
+        30
+      ],
+      "min_scaled_eigenvalue": 0.0001,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 56
+    }
+  },
+  {
+    "tag": "fmo7_77K_laser_dtconv_full_a16_b16_dt12",
+    "temp_k": 77,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 16,
+      "back_rank": 16,
+      "step_fs": 12.0,
+      "max_lags": 50,
+      "metric": "full",
+      "backbone_bt": true
+    },
+    "reach": 383.0,
+    "max_rho": 0.029440925228887506,
+    "max_pop": 0.02944022457111939,
+    "rms_rho": 0.003725189188467958,
+    "tr_err": 3.064215547965432e-14,
+    "herm_err": 1.6653345369377348e-16,
+    "flops_T": 0.5957383554746699,
+    "wall": 713.0049522779882,
+    "max_rss_mb": 2083.4921875,
+    "lags_used": [
+      37,
+      39
+    ],
+    "info": {
+      "step_fs": 12.0,
+      "degree": 6,
+      "arm_rank": 16,
+      "back_rank": 16,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        37,
+        39
+      ],
+      "min_scaled_eigenvalue": 0.0001,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 76
+    }
+  },
+  {
+    "tag": "fmo7_77K_laser_dtconv_full_a16_b16_dt8",
+    "temp_k": 77,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 16,
+      "back_rank": 16,
+      "step_fs": 8.0,
+      "max_lags": 75,
+      "metric": "full",
+      "backbone_bt": true
+    },
+    "reach": 1000.0,
+    "max_rho": 0.006555179734974721,
+    "max_pop": 0.0048533452664122345,
+    "rms_rho": 0.0010969331942489835,
+    "tr_err": 1.9539925233402755e-14,
+    "herm_err": 1.140308571841497e-16,
+    "flops_T": 0.8982411453139888,
+    "wall": 803.7979346681386,
+    "max_rss_mb": 2153.2265625,
+    "lags_used": [
+      56,
+      52
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 16,
+      "back_rank": 16,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        56,
+        52
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000024,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 108
+    }
+  },
+  {
+    "tag": "fmo7_77K_laser_dtconv_full_a16_b16_dt4",
+    "temp_k": 77,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 16,
+      "back_rank": 16,
+      "step_fs": 4.0,
+      "max_lags": 150,
+      "metric": "full",
+      "backbone_bt": true
+    },
+    "reach": 1000.0,
+    "max_rho": 0.006428884354026326,
+    "max_pop": 0.006428127619200419,
+    "rms_rho": 0.0009009894654745362,
+    "tr_err": 2.2537527399890678e-14,
+    "herm_err": 1.393864076242399e-16,
+    "flops_T": 1.8264530945857154,
+    "wall": 964.2923586145043,
+    "max_rss_mb": 2488.57421875,
+    "lags_used": [
+      150,
+      108
+    ],
+    "info": {
+      "step_fs": 4.0,
+      "degree": 6,
+      "arm_rank": 16,
+      "back_rank": 16,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        150,
+        108
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000075,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 258
+    }
+  },
+  {
+    "tag": "fmo7_77K_laser_dtconv_full_a16_b16_dt2",
+    "temp_k": 77,
+    "variant": "laser",
+    "kwargs": {
+      "arm_rank": 16,
+      "back_rank": 16,
+      "step_fs": 2.0,
+      "max_lags": 250,
+      "metric": "full",
+      "backbone_bt": true
+    },
+    "reach": 1000.0,
+    "max_rho": 0.00712572455113609,
+    "max_pop": 0.007124999338328719,
+    "rms_rho": 0.000993784975990157,
+    "tr_err": 3.730349362740526e-14,
+    "herm_err": 1.1107649934270853e-16,
+    "flops_T": 3.6340851025421435,
+    "wall": 1317.3231836277992,
+    "max_rss_mb": 3004.88671875,
+    "lags_used": [
+      250,
+      214
+    ],
+    "info": {
+      "step_fs": 2.0,
+      "degree": 6,
+      "arm_rank": 16,
+      "back_rank": 16,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        250,
+        214
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000049,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 464
+    }
+  }
+]

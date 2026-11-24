@@ -1,0 +1,51 @@
+{
+  "mode": "l3_fmo8_higgins_verbatim",
+  "solver": "tnbt",
+  "metric": "full",
+  "backbone_bt": true,
+  "dual_bt": true,
+  "t1_batch_size": 16,
+  "arm_rank": 4,
+  "back_rank": 6,
+  "bundle_rank": 16,
+  "degree": 6,
+  "dt": 4.0,
+  "sample_stride": 2,
+  "t1_max": 320.0,
+  "t2_list": [
+    0.0,
+    48.0,
+    100.0,
+    200.0,
+    400.0,
+    600.0
+  ],
+  "t3_max": 320.0,
+  "pol_idx": 3,
+  "sigma_cm": -1.0,
+  "disorder_seed": 13,
+  "heom_depth": 5,
+  "heom_mats": 0,
+  "heom_term": true,
+  "wall_s": 2263.0697846431285,
+  "flops_T": 7.32942107986814,
+  "max_rss_mb": 3933.16015625,
+  "fit_diag": {
+    "site3": {
+      "lam_ex": 50.41712231667569,
+      "lam_fit": 50.414717843529,
+      "err_rel": 0.0018497234911166835,
+      "l2_rel": 0.0007155170548629471,
+      "n_modes": 33,
+      "alpha_max": 0.8522556532889765
+    },
+    "other": {
+      "lam_ex": 56.8281094915271,
+      "lam_fit": 56.83237583376011,
+      "err_rel": 0.00382948288677547,
+      "l2_rel": 0.002104026862752143,
+      "n_modes": 40,
+      "alpha_max": 0.8444646551957202
+    }
+  }
+}

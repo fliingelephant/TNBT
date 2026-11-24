@@ -1,0 +1,60 @@
+{
+  "tag": "fmo8_bargD6_full_noW_r32",
+  "group": "fmo8",
+  "variant": "FMO-8S-R220",
+  "init_site": 1,
+  "kw": {
+    "basis": "bargmann",
+    "degree": 6,
+    "arm_rank": 32,
+    "back_rank": 32,
+    "step_fs": 4.0,
+    "max_lags": 75,
+    "stop_tol": 0.002,
+    "k_exp": 2,
+    "protect_trace": true,
+    "skip_whitening": true,
+    "dual_arm_rank": 10,
+    "dual_back_rank": 10,
+    "bundle_rank": 32,
+    "backbone_bundle_rank": 32,
+    "metric": "full",
+    "backbone_bt": true,
+    "dual_guide": false
+  },
+  "reach": 186.0,
+  "max_rho": 2649.252216868611,
+  "max_pop": 659.0701331841013,
+  "rms_rho": 130.2685630567525,
+  "end_pop_err": 650.6482537881225,
+  "tr_err": 2.0648995473493414e-05,
+  "herm_err": 3.3801526904695734e-12,
+  "min_eig": -3669.8847042911875,
+  "flops_T": 24.378532312984223,
+  "wall_s": 1312.791927665472,
+  "max_rss_mb": 3347.29296875,
+  "lags_used": [
+    46,
+    46
+  ],
+  "info": {
+    "step_fs": 4.0,
+    "degree": 6,
+    "arm_rank": 32,
+    "back_rank": 32,
+    "shared_bath": false,
+    "protect_trace": true,
+    "metric": "full",
+    "basis": "bargmann",
+    "observables": 2,
+    "lags_used": [
+      46,
+      46
+    ],
+    "min_scaled_eigenvalue": 1.0,
+    "bundle_rank": 32,
+    "backbone_bt": true,
+    "backbone_bundle_rank": 32,
+    "bundle_terms_per_site": 92
+  }
+}

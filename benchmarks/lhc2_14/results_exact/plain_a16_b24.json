@@ -1,0 +1,50 @@
+{
+  "args": {
+    "zip": "/hpc2hdd/home/hzhou361/autoresearch/tnbt/benchmarks/lh2_24/data/runeson_code.zip",
+    "t_max": 2000.0,
+    "dt_out": 4.0,
+    "step_fs": 4.0,
+    "degree": 6,
+    "arm_rank": 16,
+    "back_rank": 24,
+    "metric": "plain",
+    "backbone_bt": false,
+    "dual_guide": true,
+    "max_lags": 50,
+    "no_high": false,
+    "intra_gamma": 0.0,
+    "disorder_seed": -1,
+    "init_site": 8,
+    "save": "benchmarks/lhc2_14/results_exact/plain_a16_b24.npz"
+  },
+  "fit_diag": {
+    "n_b777": 48,
+    "max_err_rel": 0.011218786460552084,
+    "rel_l2": 0.019529458504896444,
+    "lam_fit": 39.52097141858562,
+    "lam_exact": 39.24408392082033,
+    "pa_bare_eq": 0.9213910290584753,
+    "n_total": 60
+  },
+  "flops_T": 35.44888618286336,
+  "wall": 2818.0740964636207,
+  "max_rss_mb": 1834.453125,
+  "tr_err": 2.824407374646398e-13,
+  "herm_err": 1.6653345369377348e-16,
+  "pa_marks": {
+    "0": -7.252219565029473e-17,
+    "250": 0.5769957312050379,
+    "500": 0.7599020266773272,
+    "1000": 0.8401971652412128,
+    "1500": 0.8453531480964832,
+    "2000": 0.8585813252603988
+  },
+  "info": {
+    "step_fs": 4.0,
+    "degree": 6,
+    "arm_rank": 16,
+    "back_rank": 24,
+    "shared_bath": true,
+    "metric": "plain"
+  }
+}

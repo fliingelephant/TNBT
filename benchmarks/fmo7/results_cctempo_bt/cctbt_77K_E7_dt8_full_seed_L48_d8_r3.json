@@ -1,0 +1,37 @@
+{
+  "tag": "cctbt_77K_E7_dt8_full_seed_L48_d8_r3",
+  "group": "allcases",
+  "temp_k": 77,
+  "variant": "exciton6",
+  "dt_fs": 8.0,
+  "memory_lags": -1,
+  "rank": 3,
+  "metric": "full_bt",
+  "bt_kw": {
+    "head_mode": "seed",
+    "max_lags": 48,
+    "dual_arm_cap": 8,
+    "dual_back_cap": 8,
+    "bundle_rank": 16,
+    "backbone_bundle_rank": 16,
+    "observables": 2
+  },
+  "reach": 24.0,
+  "max_rho": 0.1393558417688618,
+  "max_pop": 0.13935513565135677,
+  "rms_rho": 0.014055940935283973,
+  "tr_err": 3.574918160085614e-14,
+  "herm_err": 5.551115123125783e-17,
+  "flops_T": 0.10244512892158304,
+  "flops_future_T": 0.09600923537321493,
+  "flops_fwd_T": 0.006435893548368113,
+  "wall_s": 433.2351374691352,
+  "wall_fut_s": 204.486264183186,
+  "wall_fwd_s": 228.74887328594923,
+  "max_rss_mb": 2643.67578125,
+  "lags_used": [
+    48,
+    48
+  ],
+  "L_fut": 48
+}

@@ -1,0 +1,54 @@
+{
+  "tag": "sens_77K_laser_bundle24",
+  "group": "conv_dt_D_sens",
+  "kind": "single_exciton",
+  "temp_k": 77,
+  "variant": "laser",
+  "propagator": "tdvp_cbe",
+  "kw": {
+    "basis": "bargmann",
+    "degree": 6,
+    "arm_rank": 8,
+    "back_rank": 8,
+    "step_fs": 8.0,
+    "metric": "full",
+    "backbone_bt": true,
+    "protect_trace": true,
+    "skip_whitening": true,
+    "bundle_rank": 24,
+    "backbone_bundle_rank": 24
+  },
+  "flops_T": 0.19268193456066424,
+  "wall_s": 108.85882402770221,
+  "max_rss_mb": 1556.87890625,
+  "lags_used": [
+    54,
+    52
+  ],
+  "info": {
+    "step_fs": 8.0,
+    "degree": 6,
+    "arm_rank": 8,
+    "back_rank": 8,
+    "shared_bath": true,
+    "protect_trace": true,
+    "metric": "full",
+    "basis": "bargmann",
+    "observables": 2,
+    "lags_used": [
+      54,
+      52
+    ],
+    "min_scaled_eigenvalue": 1.0,
+    "bundle_rank": 24,
+    "backbone_bt": true,
+    "backbone_bundle_rank": 24,
+    "bundle_terms_per_site": 106
+  },
+  "reach": 1000.0,
+  "max_rho": 0.006859710054345168,
+  "max_pop": 0.005251045967174517,
+  "rms_rho": 0.001469493404166954,
+  "tr_err": 2.4646951146678475e-14,
+  "herm_err": 1.1328952961336746e-16
+}

@@ -1,0 +1,53 @@
+{
+  "tag": "sens_300K_laser_dualguide1",
+  "group": "conv_dt_D_sens",
+  "kind": "single_exciton",
+  "temp_k": 300,
+  "variant": "laser",
+  "propagator": "tdvp_cbe",
+  "kw": {
+    "basis": "bargmann",
+    "degree": 6,
+    "arm_rank": 8,
+    "back_rank": 8,
+    "step_fs": 8.0,
+    "metric": "full",
+    "backbone_bt": true,
+    "protect_trace": true,
+    "skip_whitening": true,
+    "dual_guide": true
+  },
+  "flops_T": 0.16279986387666678,
+  "wall_s": 105.67772069945931,
+  "max_rss_mb": 1428.98046875,
+  "lags_used": [
+    27,
+    23
+  ],
+  "info": {
+    "step_fs": 8.0,
+    "degree": 6,
+    "arm_rank": 8,
+    "back_rank": 8,
+    "shared_bath": true,
+    "protect_trace": true,
+    "metric": "full",
+    "basis": "bargmann",
+    "observables": 2,
+    "lags_used": [
+      27,
+      23
+    ],
+    "min_scaled_eigenvalue": 1.0,
+    "bundle_rank": 16,
+    "backbone_bt": true,
+    "backbone_bundle_rank": 16,
+    "bundle_terms_per_site": 50
+  },
+  "reach": 715.0,
+  "max_rho": 0.011765108196298746,
+  "max_pop": 0.011753648440696304,
+  "rms_rho": 0.0019763661744086345,
+  "tr_err": 1.9984014443252818e-14,
+  "herm_err": 8.33073745070314e-17
+}

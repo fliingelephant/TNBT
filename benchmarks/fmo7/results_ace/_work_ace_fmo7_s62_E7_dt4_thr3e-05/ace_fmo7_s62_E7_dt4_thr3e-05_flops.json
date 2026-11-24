@@ -1,0 +1,1 @@
+{"total_flops": 348747484294320, "gemm_flops": 35985773861248, "gemv_flops": 3324287376, "trsm_flops": 0, "svd_flops": 312758383034000, "qr_flops": 0, "lu_flops": 0, "eig_flops": 3111696, "n_gemm": 10663695, "n_svd": 450874, "n_qr": 0}

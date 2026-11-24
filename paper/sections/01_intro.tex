@@ -1,0 +1,32 @@
+\section{Introduction}
+\label{sec:intro}
+
+Accurate simulations of open quantum dynamics enable us to link experimental observations to microscopic mechanisms and control quantum systems.
+Key examples include photosynthetic complexes~\cite{ishizaki_2009_theoretical,lorenzoni_2025_full}, organic materials~\cite{ren_2018_tdmrg,schroder_2019_tensor}, impurity models~\cite{thoenniss_2023_efficient}, solid-state emitters~\cite{cosacchi_2021_accuracy}, and noisy quantum processors~\cite{white_2020_demonstration}.
+However, direct simulation is impractical for large systems or strong non-Markovian effects~\cite{breuer_2002_theory,devega_2017_dynamics}.
+Tensor networks (TNs) tackle this problem using low-rank decompositions~\cite{schollwock_2011_density,orus_2019_tensor,lacroix_2026_tensor}.
+Existing TN methods for open quantum dynamics fall into three classes by the object they compress.
+Wavefunction TNs evolve pure system-plus-bath states, purifications, or quantum trajectories~\cite{prior_2010_efficient,chin_2010_exact,daley_2014_quantum,borrelli_2017_simulation,ren_2018_tdmrg,tamascelli_2019_efficient,schroder_2019_tensor}.
+Time-local operator TNs evolve density matrices or auxiliary operators in time~\cite{verstraete_2004_mpdo,zwolak_2004_mixed,werner_2016_positive,kshetrimayum_2017_simple,tamascelli_2018_nonperturbative,shi_2018_efficient,borrelli_2019_density,somoza_2019_dissipation,ke_2023_tree}.
+Time-nonlocal process-tensor TNs compress the bath's influence along the time axis~\cite{strathearn_2018_efficient,jorgensen_2019_exploiting,cygorek_2022_simulation,fux_2023_chains,thoenniss_2023_efficient,cygorek_2024_sublinear,link_2024_open,richter_2026_comb}.
+
+All three classes inherit the same truncation rule from closed-system dynamics: each method compresses bonds by local singular value decomposition (SVD), which minimizes the unweighted 2-norm error.
+For a closed system under a unitary map $U$, this rule is optimal.
+Unitarity preserves the 2-norm of any state error $\delta\psi$ ($\|U\delta\psi\|_2 = \|\delta\psi\|_2$), so minimizing the error at the truncation step directly minimizes the error at all later times.
+Open quantum dynamics breaks this equivalence.
+Under non-unitary evolution ($\|T\delta x\|_2 \neq \|\delta x\|_2$) or partial trace over the bath, the current 2-norm error no longer equals the future error on the system.
+Standard SVD retains large decaying or unobservable components and discards small ones that affect later dynamics.
+Previous efforts largely overlooked this truncation issue, focusing instead on specialized representations and complex algorithms that still require large bond dimensions.
+Addressing the truncation criterion directly enables even simple algorithms to achieve high accuracy with small bond dimensions.
+
+Here we introduce \emph{tensor-network balanced truncation} (TNBT), a general compression framework inspired by balanced truncation in control theory~\cite{moore_1981_principal,gugercin_2004_survey,antoulas_2005_approximation}.
+Instead of minimizing the current 2-norm error, TNBT weights each bond truncation by how strongly an error affects future reduced system states.
+We obtain this observability weight offline by evolving system observables backward under the adjoint dynamics, using the same solver as in the forward evolution.
+In principle, this truncation scheme applies to any TN topology, time-evolution algorithm, and linear open-system equation of motion.
+
+To demonstrate TNBT, we apply it to a simple comb tensor network.
+\todo{pending results brief}
+Replacing standard SVD with TNBT greatly reduces computational cost and extends reachable simulation times.
+It also outperforms state-of-the-art methods at much lower cost and reaches previously inaccessible regimes, enabling direct comparison with experiments.
+Section~\ref{sec:method} presents the general TNBT framework (Sec.~\ref{sec:universal_bt}) and its comb-network implementation (Sec.~\ref{sec:instantiation}).
+% TODO: Add Sections III--IV to the roadmap once drafted.

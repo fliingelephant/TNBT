@@ -1,0 +1,23 @@
+{
+  "tag": "fmo7_77K_k0_a12",
+  "system": "fmo7_77K",
+  "kw": {
+    "step_fs": 8.0,
+    "degree": 6,
+    "arm_rank": 12,
+    "back_rank": 12,
+    "metric": "full",
+    "k_exp": 0,
+    "expander": null
+  },
+  "reach": 23.0,
+  "max_rho": 0.10536116427003181,
+  "max_pop": 0.10536111688684519,
+  "flops_T": 0.2663146926970019,
+  "wall": 215.60018710047007,
+  "tr_err": 1.6431300764452317e-14,
+  "lags": [
+    68,
+    75
+  ]
+}

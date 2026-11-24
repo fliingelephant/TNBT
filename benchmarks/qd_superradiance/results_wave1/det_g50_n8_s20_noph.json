@@ -1,0 +1,63 @@
+{
+  "tag": "det_g50_n8_s20_noph",
+  "group": "detuning",
+  "n_sites": 8,
+  "gamma_inv_ps": 50.0,
+  "t_max_ps": 57.99,
+  "dt_ps": 0.5,
+  "temp_k": 4.0,
+  "phonons": false,
+  "w_max_rad_ps": 10.0,
+  "detuning_std_mev": 0.2,
+  "kw": {
+    "degree": 4,
+    "arm_rank": 8,
+    "metric": "full",
+    "backbone_bt": true,
+    "protect_trace": true,
+    "skip_whitening": true,
+    "dual_guide": false,
+    "dual_arm_rank": 8,
+    "dual_back_rank": 16,
+    "bundle_rank": 12,
+    "backbone_bundle_rank": 16,
+    "k_exp": 4,
+    "krylov_dim": 10,
+    "back_rank": 24
+  },
+  "bath_diag": {
+    "n_modes": 0
+  },
+  "info": {
+    "n_sites": 8,
+    "step_fs": 500.0,
+    "n_substeps": 1,
+    "degree": null,
+    "arm_rank": null,
+    "back_rank": 24,
+    "protect_trace": true,
+    "max_bond_reached": 24,
+    "max_tr_err": 6.183942247162122e-14,
+    "metric": "full",
+    "basis": "bargmann",
+    "observables": 2,
+    "lags_used": [
+      20,
+      20
+    ],
+    "min_scaled_eigenvalue": null,
+    "bundle_rank": null,
+    "backbone_bt": true,
+    "backbone_bundle_rank": 16
+  },
+  "wall_s": 43.75138173624873,
+  "flops_T": 0.11372027802533315,
+  "max_rss_mb": 978.2109375,
+  "i_star_ps": 0.22439827357052117,
+  "i_star_over_i0": 1.4024892098157573,
+  "t_star_ps": 5.0,
+  "i_star_dicke_over_i0": 1.9064770586650608,
+  "t_star_dicke_ps": 11.395035,
+  "i_ratio_over_dicke": 0.7356444198692839,
+  "n_ex_end_frac": 0.31902046049874516
+}

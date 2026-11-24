@@ -1,0 +1,841 @@
+[
+  {
+    "tag": "fmo7_77K_exc6_plain_a4_b4_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 4,
+      "back_rank": 4,
+      "step_fs": 8.0,
+      "metric": "plain",
+      "backbone_bt": false
+    },
+    "reach": 13.0,
+    "max_rho": 0.1902631232802562,
+    "max_pop": 0.1902627631897063,
+    "rms_rho": 0.025805647204013907,
+    "tr_err": 1.6986412276764895e-14,
+    "herm_err": 1.6653345369377348e-16,
+    "flops_T": 0.015896995714333166,
+    "wall": 138.46246152929962,
+    "max_rss_mb": 1315.20703125,
+    "lags_used": null,
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 4,
+      "back_rank": 4,
+      "shared_bath": true,
+      "metric": "plain"
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_plain_a6_b6_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 6,
+      "back_rank": 6,
+      "step_fs": 8.0,
+      "metric": "plain",
+      "backbone_bt": false
+    },
+    "reach": 13.0,
+    "max_rho": 0.09851341979762433,
+    "max_pop": 0.09851266683110199,
+    "rms_rho": 0.016046960333211745,
+    "tr_err": 3.0309088572266774e-14,
+    "herm_err": 1.1123893155135927e-16,
+    "flops_T": 0.04943550866933328,
+    "wall": 178.72575750760734,
+    "max_rss_mb": 1420.53515625,
+    "lags_used": null,
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 6,
+      "back_rank": 6,
+      "shared_bath": true,
+      "metric": "plain"
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_plain_a8_b8_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 8,
+      "back_rank": 8,
+      "step_fs": 8.0,
+      "metric": "plain",
+      "backbone_bt": false
+    },
+    "reach": 13.0,
+    "max_rho": 0.06125291145519615,
+    "max_pop": 0.06125173031150588,
+    "rms_rho": 0.009775047949538117,
+    "tr_err": 3.952393967665557e-14,
+    "herm_err": 1.1123893155135927e-16,
+    "flops_T": 0.11460607692433335,
+    "wall": 213.60786319710314,
+    "max_rss_mb": 1585.80859375,
+    "lags_used": null,
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 8,
+      "back_rank": 8,
+      "shared_bath": true,
+      "metric": "plain"
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_plain_a12_b12_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 12,
+      "back_rank": 12,
+      "step_fs": 8.0,
+      "metric": "plain",
+      "backbone_bt": false
+    },
+    "reach": 13.0,
+    "max_rho": 0.02113474739519341,
+    "max_pop": 0.02113095205667677,
+    "rms_rho": 0.003348618047763303,
+    "tr_err": 3.47499806707674e-14,
+    "herm_err": 1.1123893155135927e-16,
+    "flops_T": 0.39391654513033214,
+    "wall": 350.31671457737684,
+    "max_rss_mb": 1702.91796875,
+    "lags_used": null,
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 12,
+      "back_rank": 12,
+      "shared_bath": true,
+      "metric": "plain"
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_plain_a16_b16_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 16,
+      "back_rank": 16,
+      "step_fs": 8.0,
+      "metric": "plain",
+      "backbone_bt": false
+    },
+    "reach": 13.0,
+    "max_rho": 0.017440911565651522,
+    "max_pop": 0.008302249861461442,
+    "rms_rho": 0.0018004096685998502,
+    "tr_err": 3.83026943495679e-14,
+    "herm_err": 1.1123893155135927e-16,
+    "flops_T": 0.9770403978123365,
+    "wall": 510.2340435665101,
+    "max_rss_mb": 1822.52734375,
+    "lags_used": null,
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 16,
+      "back_rank": 16,
+      "shared_bath": true,
+      "metric": "plain"
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_local_a4_b4_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 4,
+      "back_rank": 4,
+      "step_fs": 8.0,
+      "metric": "local",
+      "backbone_bt": false
+    },
+    "reach": 13.0,
+    "max_rho": 0.12252488805400293,
+    "max_pop": 0.1225241019930608,
+    "rms_rho": 0.01503248288858195,
+    "tr_err": 4.3853809472693683e-14,
+    "herm_err": 1.1123893155135927e-16,
+    "flops_T": 0.057269395692998146,
+    "wall": 353.5902867168188,
+    "max_rss_mb": 1888.83984375,
+    "lags_used": [
+      56,
+      52
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 4,
+      "back_rank": 4,
+      "shared_bath": true,
+      "metric": "local",
+      "observables": 2,
+      "lags_used": [
+        56,
+        52
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000024,
+      "bundle_rank": null,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 0
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_local_a6_b6_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 6,
+      "back_rank": 6,
+      "step_fs": 8.0,
+      "metric": "local",
+      "backbone_bt": false
+    },
+    "reach": 13.0,
+    "max_rho": 0.10214355183006797,
+    "max_pop": 0.1021425884622168,
+    "rms_rho": 0.010795115510384562,
+    "tr_err": 2.531308496145357e-14,
+    "herm_err": 1.1123893155135927e-16,
+    "flops_T": 0.0908079086480001,
+    "wall": 403.6991580668837,
+    "max_rss_mb": 1888.83984375,
+    "lags_used": [
+      56,
+      52
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 6,
+      "back_rank": 6,
+      "shared_bath": true,
+      "metric": "local",
+      "observables": 2,
+      "lags_used": [
+        56,
+        52
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000024,
+      "bundle_rank": null,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 0
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_local_a8_b8_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 8,
+      "back_rank": 8,
+      "step_fs": 8.0,
+      "metric": "local",
+      "backbone_bt": false
+    },
+    "reach": 13.0,
+    "max_rho": 0.04622098078189283,
+    "max_pop": 0.046218637328829415,
+    "rms_rho": 0.006536869866311314,
+    "tr_err": 2.6867397195928788e-14,
+    "herm_err": 1.1123893155135927e-16,
+    "flops_T": 0.15597847690299993,
+    "wall": 434.3245782479644,
+    "max_rss_mb": 1888.83984375,
+    "lags_used": [
+      56,
+      52
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 8,
+      "back_rank": 8,
+      "shared_bath": true,
+      "metric": "local",
+      "observables": 2,
+      "lags_used": [
+        56,
+        52
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000024,
+      "bundle_rank": null,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 0
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_local_a12_b12_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 12,
+      "back_rank": 12,
+      "step_fs": 8.0,
+      "metric": "local",
+      "backbone_bt": false
+    },
+    "reach": 13.0,
+    "max_rho": 0.017424451403172336,
+    "max_pop": 0.014871900894725565,
+    "rms_rho": 0.002863992361796122,
+    "tr_err": 2.7644553313166398e-14,
+    "herm_err": 1.1123893155135927e-16,
+    "flops_T": 0.43528894510899807,
+    "wall": 578.7142686396837,
+    "max_rss_mb": 1888.83984375,
+    "lags_used": [
+      56,
+      52
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 12,
+      "back_rank": 12,
+      "shared_bath": true,
+      "metric": "local",
+      "observables": 2,
+      "lags_used": [
+        56,
+        52
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000024,
+      "bundle_rank": null,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 0
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_local_a16_b16_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 16,
+      "back_rank": 16,
+      "step_fs": 8.0,
+      "metric": "local",
+      "backbone_bt": false
+    },
+    "reach": 13.0,
+    "max_rho": 0.01742445140317258,
+    "max_pop": 0.008024823673157516,
+    "rms_rho": 0.001919033075611603,
+    "tr_err": 2.4202861936828413e-14,
+    "herm_err": 1.1123893155135927e-16,
+    "flops_T": 1.0184127977910034,
+    "wall": 730.234086278826,
+    "max_rss_mb": 1888.83984375,
+    "lags_used": [
+      56,
+      52
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 16,
+      "back_rank": 16,
+      "shared_bath": true,
+      "metric": "local",
+      "observables": 2,
+      "lags_used": [
+        56,
+        52
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000024,
+      "bundle_rank": null,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 0
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_full_noback_a4_b4_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 4,
+      "back_rank": 4,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": false
+    },
+    "reach": 13.0,
+    "max_rho": 0.02715938064050575,
+    "max_pop": 0.023377155438014052,
+    "rms_rho": 0.00470950920474402,
+    "tr_err": 2.220446049250313e-14,
+    "herm_err": 1.1123893155135927e-16,
+    "flops_T": 0.07122656947966559,
+    "wall": 356.0208724923432,
+    "max_rss_mb": 1901.5859375,
+    "lags_used": [
+      56,
+      52
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 4,
+      "back_rank": 4,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        56,
+        52
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000024,
+      "bundle_rank": 16,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 108
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_full_noback_a6_b6_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 6,
+      "back_rank": 6,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": false
+    },
+    "reach": 13.0,
+    "max_rho": 0.01804848093687141,
+    "max_pop": 0.018048290981481308,
+    "rms_rho": 0.0029167406912374424,
+    "tr_err": 1.8207657603852567e-14,
+    "herm_err": 1.3877787807814457e-16,
+    "flops_T": 0.10170716898133138,
+    "wall": 405.5168719962239,
+    "max_rss_mb": 1990.6640625,
+    "lags_used": [
+      56,
+      52
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 6,
+      "back_rank": 6,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        56,
+        52
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000024,
+      "bundle_rank": 16,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 108
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_full_noback_a8_b8_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 8,
+      "back_rank": 8,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": false
+    },
+    "reach": 13.0,
+    "max_rho": 0.017421548066784486,
+    "max_pop": 0.009298886375157286,
+    "rms_rho": 0.0018948930853273128,
+    "tr_err": 2.531308496145357e-14,
+    "herm_err": 1.1123893155135927e-16,
+    "flops_T": 0.15837925833766742,
+    "wall": 431.44084057956934,
+    "max_rss_mb": 2003.80859375,
+    "lags_used": [
+      56,
+      52
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 8,
+      "back_rank": 8,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        56,
+        52
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000024,
+      "bundle_rank": 16,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 108
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_full_noback_a12_b12_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 12,
+      "back_rank": 12,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": false
+    },
+    "reach": 13.0,
+    "max_rho": 0.017421548066784198,
+    "max_pop": 0.006583249865139196,
+    "rms_rho": 0.0015823076442875665,
+    "tr_err": 3.774758283725532e-14,
+    "herm_err": 1.1123893155135927e-16,
+    "flops_T": 0.3956416826343285,
+    "wall": 549.3590217232704,
+    "max_rss_mb": 2045.4609375,
+    "lags_used": [
+      56,
+      52
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 12,
+      "back_rank": 12,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        56,
+        52
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000024,
+      "bundle_rank": 16,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 108
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_full_noback_a16_b16_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 16,
+      "back_rank": 16,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": false
+    },
+    "reach": 13.0,
+    "max_rho": 0.01742154806678453,
+    "max_pop": 0.006091206053146836,
+    "rms_rho": 0.0014849764480615554,
+    "tr_err": 2.7200464103316335e-14,
+    "herm_err": 1.1123893155135927e-16,
+    "flops_T": 0.8884871187403359,
+    "wall": 654.8024847358465,
+    "max_rss_mb": 2071.85546875,
+    "lags_used": [
+      56,
+      52
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 16,
+      "back_rank": 16,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        56,
+        52
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000024,
+      "bundle_rank": 16,
+      "backbone_bt": false,
+      "backbone_bundle_rank": null,
+      "bundle_terms_per_site": 108
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_full_a4_b4_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 4,
+      "back_rank": 4,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": true
+    },
+    "reach": 13.0,
+    "max_rho": 0.05362880472989095,
+    "max_pop": 0.05362651435089005,
+    "rms_rho": 0.007382419978748998,
+    "tr_err": 2.6645352591003757e-14,
+    "herm_err": 1.1123893155135927e-16,
+    "flops_T": 0.07408113139333308,
+    "wall": 373.3769572302699,
+    "max_rss_mb": 2126.125,
+    "lags_used": [
+      56,
+      52
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 4,
+      "back_rank": 4,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        56,
+        52
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000024,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 108
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_full_a6_b6_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 6,
+      "back_rank": 6,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": true
+    },
+    "reach": 13.0,
+    "max_rho": 0.017435298801087747,
+    "max_pop": 0.010128411475671839,
+    "rms_rho": 0.0027083122311941754,
+    "tr_err": 2.3869795029440866e-14,
+    "herm_err": 1.1188630228279524e-16,
+    "flops_T": 0.10505307109433298,
+    "wall": 426.80155328661203,
+    "max_rss_mb": 2175.45703125,
+    "lags_used": [
+      56,
+      52
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 6,
+      "back_rank": 6,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        56,
+        52
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000024,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 108
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_full_a8_b8_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 8,
+      "back_rank": 8,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": true
+    },
+    "reach": 13.0,
+    "max_rho": 0.017421548066784386,
+    "max_pop": 0.006958215901350817,
+    "rms_rho": 0.001800427221319502,
+    "tr_err": 2.353672812205332e-14,
+    "herm_err": 1.1123893155135927e-16,
+    "flops_T": 0.16241105238000073,
+    "wall": 451.906840223819,
+    "max_rss_mb": 2178.15234375,
+    "lags_used": [
+      56,
+      52
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 8,
+      "back_rank": 8,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        56,
+        52
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000024,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 108
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_full_a12_b12_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 12,
+      "back_rank": 12,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": true
+    },
+    "reach": 13.0,
+    "max_rho": 0.01742154806678417,
+    "max_pop": 0.006039344009347469,
+    "rms_rho": 0.001552460782374242,
+    "tr_err": 3.47499806707674e-14,
+    "herm_err": 1.1150912609939193e-16,
+    "flops_T": 0.40182472737733305,
+    "wall": 578.9793739337474,
+    "max_rss_mb": 2192.44921875,
+    "lags_used": [
+      56,
+      52
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 12,
+      "back_rank": 12,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        56,
+        52
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000024,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 108
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_full_a16_b16_dt8",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 16,
+      "back_rank": 16,
+      "step_fs": 8.0,
+      "metric": "full",
+      "backbone_bt": true
+    },
+    "reach": 13.0,
+    "max_rho": 0.01742154806678458,
+    "max_pop": 0.006092569776889989,
+    "rms_rho": 0.0014885687366233524,
+    "tr_err": 3.7414515929867775e-14,
+    "herm_err": 1.1123893155135927e-16,
+    "flops_T": 0.8982411453139888,
+    "wall": 676.2112361714244,
+    "max_rss_mb": 2223.63671875,
+    "lags_used": [
+      56,
+      52
+    ],
+    "info": {
+      "step_fs": 8.0,
+      "degree": 6,
+      "arm_rank": 16,
+      "back_rank": 16,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        56,
+        52
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000024,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 108
+    }
+  },
+  {
+    "tag": "fmo7_77K_exc6_full_a16_b16_dt4",
+    "temp_k": 77,
+    "variant": "exciton6",
+    "kwargs": {
+      "arm_rank": 16,
+      "back_rank": 16,
+      "step_fs": 4.0,
+      "max_lags": 150,
+      "metric": "full",
+      "backbone_bt": true
+    },
+    "reach": 313.0,
+    "max_rho": 0.011101660516649733,
+    "max_pop": 0.011100147956294493,
+    "rms_rho": 0.0015961571295743464,
+    "tr_err": 3.574918139293004e-14,
+    "herm_err": 1.1102569054260746e-16,
+    "flops_T": 1.8264530945857154,
+    "wall": 798.3782885316759,
+    "max_rss_mb": 2565.10546875,
+    "lags_used": [
+      150,
+      108
+    ],
+    "info": {
+      "step_fs": 4.0,
+      "degree": 6,
+      "arm_rank": 16,
+      "back_rank": 16,
+      "shared_bath": true,
+      "metric": "full",
+      "observables": 2,
+      "lags_used": [
+        150,
+        108
+      ],
+      "min_scaled_eigenvalue": 0.00010000000000000075,
+      "bundle_rank": 16,
+      "backbone_bt": true,
+      "backbone_bundle_rank": 16,
+      "bundle_terms_per_site": 258
+    }
+  }
+]

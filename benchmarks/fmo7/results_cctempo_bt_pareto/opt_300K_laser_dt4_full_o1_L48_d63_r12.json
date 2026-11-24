@@ -1,0 +1,36 @@
+{
+  "tag": "opt_300K_laser_dt4_full_o1_L48_d63_r12",
+  "group": "pareto_opt",
+  "temp_k": 300,
+  "variant": "laser",
+  "dt_fs": 4.0,
+  "memory_lags": -1,
+  "rank": 12,
+  "metric": "full_bt",
+  "bt_kw": {
+    "head_mode": "full",
+    "max_lags": 48,
+    "dual_arm_cap": 6,
+    "dual_back_cap": 3,
+    "bundle_rank": 16,
+    "backbone_bundle_rank": 16,
+    "observables": 1
+  },
+  "reach": 848.0,
+  "max_rho": 0.010795149587250237,
+  "max_pop": 0.010786013028805552,
+  "rms_rho": 0.0016130924109761164,
+  "tr_err": 2.2337687255806127e-13,
+  "herm_err": 8.326672684688674e-17,
+  "flops_T": 0.8801394407944461,
+  "flops_future_T": 0.0016562288226666612,
+  "flops_fwd_T": 0.8784832119717794,
+  "wall_s": 666.3134882850572,
+  "wall_fut_s": 103.4526812499389,
+  "wall_fwd_s": 562.8608070351183,
+  "max_rss_mb": 2323.421875,
+  "lags_used": [
+    48
+  ],
+  "L_fut": 48
+}

@@ -1,0 +1,39 @@
+{
+  "tag": "hier_300K_laser_plain_pin_r8",
+  "group": "bt_hierarchy",
+  "kind": "single_exciton",
+  "temp_k": 300,
+  "variant": "laser",
+  "propagator": "tdvp_cbe",
+  "kw": {
+    "basis": "bargmann",
+    "degree": 6,
+    "arm_rank": 8,
+    "back_rank": 8,
+    "step_fs": 8.0,
+    "metric": "plain",
+    "backbone_bt": false,
+    "protect_trace": true,
+    "skip_whitening": true
+  },
+  "flops_T": 0.1216140658606681,
+  "wall_s": 38.41759133338928,
+  "max_rss_mb": 2836.7109375,
+  "lags_used": null,
+  "info": {
+    "step_fs": 8.0,
+    "degree": 6,
+    "arm_rank": 8,
+    "back_rank": 8,
+    "shared_bath": true,
+    "protect_trace": true,
+    "metric": "plain",
+    "basis": "bargmann"
+  },
+  "reach": 174.0,
+  "max_rho": 0.06993722162690874,
+  "max_pop": 0.06993421987288462,
+  "rms_rho": 0.00855522695126263,
+  "tr_err": 1.1324274851176597e-14,
+  "herm_err": 8.33073745070314e-17
+}

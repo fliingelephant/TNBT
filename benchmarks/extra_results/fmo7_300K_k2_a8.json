@@ -1,0 +1,23 @@
+{
+  "tag": "fmo7_300K_k2_a8",
+  "system": "fmo7_300K",
+  "kw": {
+    "step_fs": 8.0,
+    "degree": 6,
+    "arm_rank": 8,
+    "back_rank": 8,
+    "metric": "full",
+    "k_exp": 2,
+    "expander": "<function expand_bond_cbe at 0x149a16e0e200>"
+  },
+  "reach": 884.0,
+  "max_rho": 0.010260055807512786,
+  "max_pop": 0.010250042035449589,
+  "flops_T": 0.13823350176000113,
+  "wall": 443.13140437938273,
+  "tr_err": 2.9531932455029164e-14,
+  "lags": [
+    23,
+    27
+  ]
+}

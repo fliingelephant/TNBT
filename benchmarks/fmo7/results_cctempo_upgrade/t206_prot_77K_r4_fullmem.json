@@ -1,0 +1,17 @@
+{
+  "tag": "t206_prot_77K_r4_fullmem",
+  "method": "t206_protected_cctempo",
+  "temp_k": 77,
+  "arm_cap": 4,
+  "back_cap": 4,
+  "memory_lags": -1,
+  "reach": 64.0,
+  "max_rho": 0.053937379893585345,
+  "max_pop": 0.05393735917277226,
+  "rms_rho": 0.006287403274259682,
+  "tr_err": 3.1197267692992156e-14,
+  "herm_err": 1.1102230246251565e-16,
+  "flops_T": 0.0066198587350049555,
+  "wall_s": 202.71153360046446,
+  "max_rss_mb": 1252.39453125
+}

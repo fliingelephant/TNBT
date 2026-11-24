@@ -1,0 +1,39 @@
+{
+  "tag": "hier_77K_E7_plain_nopin_r10",
+  "group": "bt_hierarchy",
+  "kind": "single_exciton",
+  "temp_k": 77,
+  "variant": "exciton6",
+  "propagator": "tdvp_cbe",
+  "kw": {
+    "basis": "bargmann",
+    "degree": 6,
+    "arm_rank": 10,
+    "back_rank": 10,
+    "step_fs": 8.0,
+    "metric": "plain",
+    "backbone_bt": false,
+    "protect_trace": false,
+    "skip_whitening": true
+  },
+  "flops_T": 0.22885162383866667,
+  "wall_s": 141.30418861843646,
+  "max_rss_mb": 1951.3046875,
+  "lags_used": null,
+  "info": {
+    "step_fs": 8.0,
+    "degree": 6,
+    "arm_rank": 10,
+    "back_rank": 10,
+    "shared_bath": true,
+    "protect_trace": false,
+    "metric": "plain",
+    "basis": "bargmann"
+  },
+  "reach": 13.0,
+  "max_rho": 0.02991138656013772,
+  "max_pop": 0.029910492681033574,
+  "rms_rho": 0.004406436669254948,
+  "tr_err": 0.018333236461738345,
+  "herm_err": 1.3877787807814457e-16
+}

@@ -106,10 +106,10 @@ ax.text(0.04, 0.95, '(b)', transform=ax.transAxes, fontsize=9.8, fontweight='bol
 ax.set_xlabel('Number of sites $N$ (31 bath modes / site)')
 ax.set_ylabel('Compute cost (TFLOPs)')
 ax.set_xlim(2, 50)
-ax.set_ylim(-0.15, 7.2)
+ax.set_ylim(-0.35, 7.2)
 ax.grid(True, alpha=0.2, lw=0.6)
-ax.legend(loc='lower right', bbox_to_anchor=(0.985, 0.02), frameon=True, facecolor='white',
-          edgecolor='#cccccc', framealpha=0.95, fontsize=7.3)
+ax.legend(loc='lower right', bbox_to_anchor=(0.985, 0.015), frameon=True, facecolor='white',
+          edgecolor='#cccccc', framealpha=0.95, fontsize=7.1)
 
 # Clean inset in wide-open upper-left space showing flat error vs N
 axin = ax.inset_axes([0.16, 0.52, 0.42, 0.41])

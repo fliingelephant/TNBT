@@ -12,6 +12,13 @@
 
 \begin{figure*}[t]
     \centering
+    \includegraphics[width=\textwidth]{figures/fig_fmo_dyn_scale.pdf}
+    \caption{Exciton dynamics and system-size scaling. (a) FMO7 site populations $\rho_{ii}(t)$ at $T = 77\ \mathrm{K}$ over $1\ \mathrm{ps}$: Comb (TNBT) at $0.16\ \mathrm{TFLOPs}$ (solid) matches the converged DAMPF reference (dashed). (b) Compute cost vs system size $N = 4$--$48$ ($31$ bath modes per site, up to $1{,}488$ modes total) across chain, periodic ring, and all-to-all dipolar ($1/r^3$) couplings, with exact $\mathcal{O}(N)$ linear scaling on chains and flat $< 0.4\%$ max density-matrix error across $N$ (inset).}
+    \label{fig:fmo_dyn_scale}
+\end{figure*}
+
+\begin{figure*}[t]
+    \centering
     \includegraphics[width=\textwidth]{figures/fig_fmo_ablation.pdf}
     \caption{Methodological breakdown on FMO7. (a) Drop-in temporal balanced truncation at $\Delta t = 8\ \mathrm{fs}$ ($77\ \mathrm{K}$): comparing CCTEMPO (SVD), CCTEMPO (SVD, trace-pinned), and CCTEMPO (TNBT). (b) Component ablation at $300\ \mathrm{K}$ ($\Delta t = 8\ \mathrm{fs}$) across bond dimension cap $r$, isolating trace pinning, local metric weighting, arm TNBT, and full-tree TNBT.}
     \label{fig:fmo_ablation}

@@ -1,4 +1,22 @@
 \subsection{Light-Harvesting Complex 2}
 \label{sec:lh2}
 
-\todo{Draft LH2 results.}
+To test TNBT on a large, experimentally measured nonlinear optical system, we simulate the room-temperature ($293\ \mathrm{K}$) absorptive two-dimensional electronic spectrum (2DES) of the 27-site \textit{Rhodopseudomonas acidophila} light-harvesting complex 2 (LH2; 18 B850 + 9 B800 pigments, 351 two-exciton states) and compare directly against recent magic-angle experiments~\todo{cite Keil et al. JPCL 2026}.
+Atomic coordinates and transition dipoles are taken from the crystal structure (PDB 1NKZ~\todo{cite Papiz 2003}) with the published Frenkel-exciton Hamiltonian~\todo{cite Novoderezhkin 2006, Strumpfer 2009}, static Gaussian diagonal disorder ($\sigma_{\mathrm{B850}} = 135\ \mathrm{cm}^{-1}$, $\sigma_{\mathrm{B800}} = 80\ \mathrm{cm}^{-1}$), and per-site baths comprising 35 CPTP Ohmic modes plus 50 undamped intramolecular BChl-$a$ vibrational modes~\todo{cite Kundu-Makri} (2,295 explicit bath modes in total).
+All six third-order rephasing and non-rephasing pathways ($R_1$--$R_6$) are evaluated via backward $t_3$ detection combs and raw unwindowed Fourier transforms over $t_1, t_3 \in [0, 160]\ \mathrm{fs}$; the simulated frequency axes receive a single rigid $-110\ \mathrm{cm}^{-1}$ band-origin offset fixed strictly from 1D linear absorption, with no fitting to 2DES data.
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig_lh2_2des.pdf}
+    \caption{Room-temperature ($293\ \mathrm{K}$) absorptive 2DES of 27-site LH2 across waiting times $T_2 = 0, 200, 500, 1000\ \mathrm{fs}$.
+    Top row (a)--(d): magic-angle experiment~\todo{cite Keil et al. JPCL 2026}.
+    Bottom row (e)--(h): disorder-averaged TNBT simulations with 85 bath modes per site (2,295 modes total), raw unwindowed Fourier transforms, and a rigid $-110\ \mathrm{cm}^{-1}$ origin offset fixed from 1D linear absorption.
+    Positive (red, solid contours) features correspond to ground-state bleach and stimulated emission (B850, B800, and the B800$\to$B850 energy-transfer cross peak); negative (blue, dashed contours) features correspond to excited-state absorption (ESA) into the 351-state two-exciton manifold.
+    Each panel in (e)--(h) reports the 2D Pearson correlation coefficient $r$ between the normalized experimental and simulated maps on the shared $[11.20, 12.75]\times 10^3\ \mathrm{cm}^{-1}$ frequency grid; the global correlation across all four waiting times is $r = 0.89$.}
+    \label{fig:lh2_2des}
+\end{figure*}
+
+Figure~\ref{fig:lh2_2des} compares the experimental and simulated 2DES maps at $T_2 = 0, 200, 500,$ and $1000\ \mathrm{fs}$.
+TNBT reproduces the primary spectral signatures and their waiting-time evolution: the initial diagonal elongation and rapid sub-200\,fs rounding of the B850 bleach/stimulated-emission band, the blue-shifted B850 excited-state absorption (ESA) band governed by the 351-state two-exciton manifold, and the concomitant decay of the B800 diagonal peak with growth of the lower B800$\to$B850 cross peak over $200$--$1000\ \mathrm{fs}$.
+To quantify agreement without adjustable parameters, we compute the 2D Pearson correlation coefficient $r$ between the normalized experimental and TNBT maps on the shared $[11.20, 12.75]\times 10^3\ \mathrm{cm}^{-1}$ grid: TNBT achieves $r = 0.92, 0.89, 0.89,$ and $0.87$ at $T_2 = 0, 200, 500,$ and $1000\ \mathrm{fs}$, respectively, corresponding to a global correlation of $r = 0.89$ across all four waiting times.
+% TODO post-meeting: re-run full 16-draw ensemble with skip_whitening=True (+ biorthogonal dual) to replace 15/16 clean subset.

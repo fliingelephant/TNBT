@@ -1,4 +1,18 @@
 \subsection{Quantum-Dot Superradiance}
 \label{sec:qd}
 
-\todo{Draft QD superradiance results.}
+\todo{Draft QD superradiance text.}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{figures/fig_qd_pareto.pdf}
+    \caption{Accuracy--cost Pareto frontier for $N = 12$ waveguide-coupled quantum dots ($T = 4\ \mathrm{K}$, $1/\gamma = 50\ \mathrm{ps}$) comparing ACE, trace-pinned ACE, unweighted SVD (no BT), and TNBT against the converged ACE reference ($332\ \mathrm{TFLOPs}$). Solid curves connect lower-left Pareto-optimal points; hollow symbols indicate dominated runs.}
+    \label{fig:qd_pareto}
+\end{figure}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig_qd_physics.pdf}
+    \caption{Collective waveguide superradiance beyond previous numerical limits ($T = 4\ \mathrm{K}$). (a) Normalized peak intensity $I^*/I_D$ vs emitter count $N$ up to $N = 40$ (Hilbert-space dimension $2^{40}$) with no-phonon exact Dicke check to $N = 48$ and ACE benchmarks at $N = 4, 12$. (b) Inhomogeneous broadening $\sigma_\omega$ for $N = 8, 16, 30$ with and without acoustic phonons, matching ACE at $N = 8$ to $0.09\%$ ($4\ \mathrm{K}$, $\sigma_\omega = 0.05\ \mathrm{meV}$) at $2570\times$ fewer FLOPs ($1.17$ vs $3014\ \mathrm{TFLOPs}$).}
+    \label{fig:qd_physics}
+\end{figure*}

@@ -76,28 +76,28 @@ fig.subplots_adjust(left=0.155, right=0.965, top=0.955, bottom=0.15)
 
 series = [
     (
-        'ACE', '#7b52ab', 'X', 6.8, '--',
+        'CCTEMPO (SVD)', '#7b52ab', 'X', 6.8, '--',
         [(ace[f'ace_pareto_g50_n12_thr{t}']['flops_T'],
           abs(ace[f'ace_pareto_g50_n12_thr{t}']['i_ratio_over_dicke'] - ref_val))
          for t in ('1e-03', '3e-04', '1e-04', '3e-05', '1e-05', '3e-06')
          if f'ace_pareto_g50_n12_thr{t}' in ace],
     ),
     (
-        'ACE (trace-pinned)', '#2a9d8f', 'D', 5.5, '-.',
+        'CCTEMPO (SVD, trace-pinned)', '#2a9d8f', 'D', 5.5, '-.',
         [(ace_pin[f'ace_pareto_g50_n12_thr{t}_pin']['flops_T'],
           abs(ace_pin[f'ace_pareto_g50_n12_thr{t}_pin']['i_ratio_over_dicke'] - ref_val))
          for t in ('1e-03', '3e-04', '1e-04', '3e-05')
          if f'ace_pareto_g50_n12_thr{t}_pin' in ace_pin],
     ),
     (
-        'SVD (no BT)', '#e76f51', 's', 5.5, ':',
+        'Comb (SVD, trace-pinned)', '#e76f51', 's', 5.5, ':',
         [(w1[f'ablat_g50_n12_plain_pin_b{b}']['flops_T'],
           abs(w1[f'ablat_g50_n12_plain_pin_b{b}']['i_ratio_over_dicke'] - ref_val))
          for b in (8, 12, 16, 24, 36)
          if f'ablat_g50_n12_plain_pin_b{b}' in w1],
     ),
     (
-        'TNBT', '#1d4e89', 'o', 6.2, '-',
+        'Comb (TNBT)', '#1d4e89', 'o', 6.2, '-',
         [(w1[f'ablat_g50_n12_full_noW_b{b}']['flops_T'],
           abs(w1[f'ablat_g50_n12_full_noW_b{b}']['i_ratio_over_dicke'] - ref_val))
          for b in (8, 12, 16, 24, 36)
@@ -115,11 +115,11 @@ for label, color, mk, ms, ls, pts in series:
                   marker=mk, ms=ms * 0.85, mfc='white', mec=color, mew=0.9, alpha=0.55, zorder=3)
     # Bold Pareto frontier line + solid markers
     ax.loglog([p[0] for p in front], [p[1] for p in front], linestyle=ls, marker=mk,
-              color=color, lw=2.0 if label == 'TNBT' else 1.6, ms=ms, label=label, zorder=5 if label == 'TNBT' else 4)
+              color=color, lw=2.0 if 'TNBT' in label else 1.6, ms=ms, label=label, zorder=5 if 'TNBT' in label else 4)
 
 # Reference vertical line
 ax.axvline(ref_flops, color='#7b52ab', ls=':', lw=1.1, alpha=0.75)
-ax.text(ref_flops * 0.86, 0.0014, f'ACE ref.\n({ref_flops:.0f} TFLOPs)',
+ax.text(ref_flops * 0.86, 0.0014, f'CCTEMPO ref.\n({ref_flops:.0f} TFLOPs)',
         ha='right', va='bottom', fontsize=7.6, color='#5e3c87')
 
 # Clean horizontal 1% error guide + speedup callout
@@ -189,10 +189,10 @@ if 'ace_fig4_g500_n4_thr1e-7' in ace:
     ace_n.append(4); ace_y.append(ace['ace_fig4_g500_n4_thr1e-7']['i_ratio_over_dicke'])
 if 'ace_pareto_g50_n12_thr1e-06' in ace:
     ace_n.append(12); ace_y.append(ace['ace_pareto_g50_n12_thr1e-06']['i_ratio_over_dicke'])
-ax.scatter(ace_n, ace_y, marker='x', s=65, lw=1.6, color='#7b52ab', zorder=6, label='ACE reference')
+ax.scatter(ace_n, ace_y, marker='x', s=65, lw=1.6, color='#7b52ab', zorder=6, label='CCTEMPO reference')
 
 ax.axvline(20, color='#888888', ls=':', lw=1.0)
-ax.text(21.2, 0.925, 'Previous ACE\nlimit ($N=20$)', fontsize=7.5, color='#666666', va='center')
+ax.text(21.2, 0.925, 'Previous CCTEMPO\nlimit ($N=20$)', fontsize=7.5, color='#666666', va='center')
 
 ax.text(0.04, 0.95, '(a)', transform=ax.transAxes, fontsize=9.8, fontweight='bold', va='top')
 ax.set_xlabel('Number of emitters $N$')
@@ -234,9 +234,9 @@ ax.scatter([p[0] for p in ace_noph], [p[1] for p in ace_noph], marker='x', s=65,
 if 'ace_det_g50_n8_s05_4K' in ace:
     y_4k = ace['ace_det_g50_n8_s05_4K']['i_ratio_over_dicke']
     ax.scatter([0.05], [y_4k], marker='x', s=78, lw=1.8, color='#7b52ab', zorder=8)
-    ax.annotate('ACE 4 K match (0.09%)\n3014 vs 1.17 TFLOPs',
-                xy=(0.05, y_4k), xytext=(0.165, 0.92),
-                fontsize=7.3, color='#5e3c87', ha='left', va='center',
+    ax.annotate('CCTEMPO 4 K match (0.09%)\n3014 vs 1.17 TFLOPs',
+                xy=(0.05, y_4k), xytext=(0.155, 0.92),
+                fontsize=7.1, color='#5e3c87', ha='left', va='center',
                 arrowprops=dict(arrowstyle='->', color='#7b52ab', lw=0.9, shrinkA=1, shrinkB=3))
 
 # Compact structured legend (color = N, style = bath)
@@ -246,7 +246,7 @@ handles = [
     Line2D([0], [0], color='#2a9d8f', marker='^', lw=1.6, ms=4.8, label=r'$N = 30$'),
     Line2D([0], [0], color='#333333', ls='-', lw=1.5, label='With phonons (4 K)'),
     Line2D([0], [0], color='#333333', ls='--', lw=1.5, label='No phonons'),
-    Line2D([0], [0], color='#7b52ab', marker='x', ls='none', ms=6.2, mew=1.6, label=r'ACE ($N=8$)'),
+    Line2D([0], [0], color='#7b52ab', marker='x', ls='none', ms=6.2, mew=1.6, label=r'CCTEMPO ($N=8$)'),
 ]
 ax.text(0.96, 0.95, '(b)', transform=ax.transAxes, fontsize=9.8, fontweight='bold', va='top', ha='right')
 ax.set_xlabel(r'Inhomogeneous broadening $\sigma_\omega$ (meV)')

@@ -89,9 +89,9 @@ cct_bt_pts = [(cct_bt[f'opt_77K_laser_dt8_arm_o1_L32_d63_r{r}']['flops_T'],
 
 series = [
     ('DAMPF', '#7f5539', 's', 5.4, '--', dampf_pts),
-    ('Mode-space SVD (no BT)', '#e76f51', 'D', 5.2, ':', svd_pts),
-    ('TNBT (mode-space)', '#1d4e89', 'o', 6.0, '-', tnbt_mode_pts),
-    ('CCTEMPO+BT (temporal)', '#c1121f', '^', 6.2, '-', cct_bt_pts),
+    ('Comb (SVD, trace-pinned)', '#e76f51', 'D', 5.2, ':', svd_pts),
+    ('Comb (TNBT)', '#1d4e89', 'o', 6.0, '-', tnbt_mode_pts),
+    ('CCTEMPO (TNBT)', '#c1121f', '^', 6.2, '-', cct_bt_pts),
 ]
 
 for label, color, mk, ms, ls, pts in series:
@@ -101,8 +101,8 @@ for label, color, mk, ms, ls, pts in series:
         ax.loglog([p[0] for p in dom], [p[1] for p in dom], linestyle='none',
                   marker=mk, ms=ms * 0.85, mfc='white', mec=color, mew=0.9, alpha=0.55, zorder=3)
     ax.loglog([p[0] for p in front], [p[1] for p in front], linestyle=ls, marker=mk,
-              color=color, lw=2.0 if 'BT' in label and 'no BT' not in label else 1.5,
-              ms=ms, label=label, zorder=5 if 'BT' in label else 4)
+              color=color, lw=2.0 if 'TNBT' in label else 1.5,
+              ms=ms, label=label, zorder=5 if 'TNBT' in label else 4)
 
 # 1% error guide + clean speedup arrow from CCTEMPO+BT (0.0305T) to DAMPF (1895T)
 ax.axhline(1e-2, color='#888888', ls=':', lw=0.85, alpha=0.65)
@@ -145,11 +145,11 @@ t_bt = [(cct_bt[f'opt_77K_laser_dt8_arm_o1_L32_d63_r{r}']['flops_T'],
         if f'opt_77K_laser_dt8_arm_o1_L32_d63_r{r}' in cct_bt]
 
 ax.loglog([p[0] for p in t_unpin], [p[1] for p in t_unpin], ':v', color='#777777', lw=1.5, ms=5.5,
-          label='CCTEMPO (unpinned)')
+          label='CCTEMPO (SVD)')
 ax.loglog([p[0] for p in t_pin], [p[1] for p in t_pin], '--D', color='#e76f51', lw=1.7, ms=5.2,
-          label='CCTEMPO (trace-pinned)')
+          label='CCTEMPO (SVD, trace-pinned)')
 ax.loglog([p[0] for p in t_bt], [p[1] for p in t_bt], '-o', color='#c1121f', lw=2.0, ms=5.8,
-          label='CCTEMPO+BT (ours)')
+          label='CCTEMPO (TNBT)')
 
 # Clean rank annotations on key points without overlap
 for x, y, r in t_pin:
@@ -172,12 +172,12 @@ ax.legend(loc='upper right', frameon=True, facecolor='white', edgecolor='#cccccc
 ax = axes[1]
 anc_r = np.load(ROOT / 'results_wave1/anchor_300K_laser_full_noW_r24_dt4.npz')['rhos']
 tiers = [
-    ('plain_nopin',     'SVD (unpinned)',          '#888888', 'x', ':'),
-    ('plain_pin',       'SVD + trace pin',         '#e76f51', 's', '--'),
-    ('local_withW',     'Local metric',            '#7b52ab', '^', '-.'),
-    ('full_noback_noW', 'Arm BT',                  '#2a9d8f', 'D', '-'),
-    ('full_noW',        'Full-tree BT',            '#1d4e89', 'o', '-'),
-    ('full_withW',      'Full-tree BT + whitening','#c1121f', '*', '-'),
+    ('plain_nopin',     'Comb (SVD)',                   '#888888', 'x', ':'),
+    ('plain_pin',       'Comb (SVD, trace-pinned)',     '#e76f51', 's', '--'),
+    ('local_withW',     'Comb (local metric)',          '#7b52ab', '^', '-.'),
+    ('full_noback_noW', 'Comb (arm TNBT)',              '#2a9d8f', 'D', '-'),
+    ('full_noW',        'Comb (full TNBT)',             '#1d4e89', 'o', '-'),
+    ('full_withW',      'Comb (full TNBT + whitening)', '#c1121f', '*', '-'),
 ]
 ranks = (4, 6, 8, 10, 12, 16)
 for tk, lbl, col, mk, ls in tiers:

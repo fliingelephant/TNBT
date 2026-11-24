@@ -6,13 +6,13 @@
 \begin{figure}[t]
     \centering
     \includegraphics[width=\columnwidth]{figures/fig_fmo_pareto.pdf}
-    \caption{Same-task accuracy--cost Pareto frontier for the 7-site FMO complex ($T = 77\ \mathrm{K}$, initial site-1 laser excitation, $1\ \mathrm{ps}$), comparing DAMPF, mode-space unweighted SVD (no BT), mode-space TNBT, and drop-in temporal CCTEMPO+BT under identical $\max_t \|\rho(t) - \rho_{\mathrm{ref}}(t)\|_\infty$ error.}
+    \caption{Same-task accuracy--cost Pareto frontier for the 7-site FMO complex ($T = 77\ \mathrm{K}$, initial site-1 laser excitation, $1\ \mathrm{ps}$), comparing DAMPF, Comb (SVD, trace-pinned), Comb (TNBT), and CCTEMPO (TNBT) under identical $\max_t \|\rho(t) - \rho_{\mathrm{ref}}(t)\|_\infty$ error.}
     \label{fig:fmo_pareto}
 \end{figure}
 
 \begin{figure*}[t]
     \centering
     \includegraphics[width=\textwidth]{figures/fig_fmo_ablation.pdf}
-    \caption{Methodological breakdown on FMO7. (a) Drop-in temporal balanced truncation at $\Delta t = 8\ \mathrm{fs}$ ($77\ \mathrm{K}$): trace pinning stabilizes plain CCTEMPO, and adding balanced truncation (CCTEMPO+BT) further shifts the Pareto front left and down. (b) Component ablation at $300\ \mathrm{K}$ ($\Delta t = 8\ \mathrm{fs}$) across bond dimension cap $r$, isolating trace pinning, local metric weighting, arm BT, and full-tree BT.}
+    \caption{Methodological breakdown on FMO7. (a) Drop-in temporal balanced truncation at $\Delta t = 8\ \mathrm{fs}$ ($77\ \mathrm{K}$): comparing CCTEMPO (SVD), CCTEMPO (SVD, trace-pinned), and CCTEMPO (TNBT). (b) Component ablation at $300\ \mathrm{K}$ ($\Delta t = 8\ \mathrm{fs}$) across bond dimension cap $r$, isolating trace pinning, local metric weighting, arm TNBT, and full-tree TNBT.}
     \label{fig:fmo_ablation}
 \end{figure*}

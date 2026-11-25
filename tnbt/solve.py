@@ -191,10 +191,9 @@ def solve(
     arms = arm_ops.initial_arms(site_dims, n_sites, bond=arm_rank)
     roots = comb_1ex.pad_roots(roots, arm_rank, back_rank, site_dims, exact=back_exact)
     arm_transfers = (
-        [jnp.zeros(
-            (bundles[s][0][0].shape[0] if (bundles is not None and bundles[s] is not None) else 0,
-             arms[s][0].shape[0] if len(arms[s]) > 0 else next(iter(roots[s].values())).shape[1]),
-            dtype=jnp.float64,
+        [arm_ops.bundle_overlap(
+            bundles[s][0] if (bundles is not None and bundles[s] is not None) else None,
+            arms[s], bundle_scales[s], a_dim=next(iter(roots[s].values())).shape[1],
         ) for s in range(n_sites)]
         if back_bundle is not None else None
     )
@@ -721,17 +720,20 @@ def spectrum_2des(t1, t3, responses, w_ref=0.0, *, pad_factor=4, gamma_fs=0.0):
     jax.jit,
     static_argnames=(
         'has_bath', 'back_rank', 'arm_rank', 'k_exp', 'krylov_dim',
-        'sub_half', 'n_substeps', 'back_exact', 'arm_exact_mode',
+        'sub_half', 'n_substeps', 'back_exact', 'arm_exact_modes',
         'uniform_arms', 'alpha_sys',
     ),
 )
 def _manybody_step_jit(
     r_cur, a_cur, at_cur, mpo_fwd, half_step, full_step,
-    gates, bundles, back_tensors, back_heads, arm_exact_vec, trace_vec, bundle_scales,
+    gates, bundles, back_tensors, back_heads, arm_exact_vecs, trace_vecs, bundle_scales,
     *, has_bath, back_rank, arm_rank, k_exp, krylov_dim, sub_half, n_substeps,
-    back_exact, arm_exact_mode, uniform_arms, alpha_sys,
+    back_exact, arm_exact_modes, uniform_arms, alpha_sys,
 ):
-    arm_exact = None if arm_exact_mode == 'none' else ('e0' if arm_exact_mode == 'e0' else arm_exact_vec)
+    arm_exacts = tuple(
+        None if m == 'none' else ('e0' if m == 'e0' else v)
+        for m, v in zip(arm_exact_modes, arm_exact_vecs)
+    )
     n_sites = len(r_cur)
     if has_bath:
         r_cur = comb_pauli._tdvp_core(
@@ -740,7 +742,7 @@ def _manybody_step_jit(
         )
         r_cur, a_cur, at_cur = comb_pauli._arm_sweep_trace(
             r_cur, a_cur, at_cur, mpo_fwd, gates, bundles, arm_rank, back_rank, k_exp,
-            arm_exact, bundle_scales, back_exact, uniform_arms, alpha=alpha_sys,
+            arm_exacts, bundle_scales, back_exact, uniform_arms, alpha=alpha_sys,
         )
         r_cur = comb_pauli._tdvp_core(
             r_cur, mpo_fwd, half_step, n_sites - 1, back_rank, k_exp, krylov_dim, sub_half, True,
@@ -757,7 +759,7 @@ def _manybody_step_jit(
         frame = tuple(
             jnp.einsum(
                 'lpib,i->lpb', r_cur[s],
-                arm_ops.contract_arm(a_cur[s], (trace_vec,) * len(a_cur[s]) if trace_vec is not None else ()),
+                arm_ops.contract_arm(a_cur[s], (trace_vecs[s],) * len(a_cur[s]) if trace_vecs[s] is not None else ()),
             )
             for s in range(n_sites)
         )
@@ -842,14 +844,13 @@ def solve_manybody(
                 )
 
             fut = bt.build_observability(_run_coupled_pass, observability=observability, dual_iters=dual_iters)
-        leg_metrics = trace_vec = bundle_scale = arm_exact = None
+        leg_metrics = trace_vecs = bundle_scales = arm_exacts = None
     else:
         leg_metrics = (bath_mod.metric(basis, site_params, shared_bath, degree, n_sites=n_sites)
                        if has_bath else [bt.LocalMetric()] * n_sites)
-        leg_metric0 = leg_metrics[0]
-        trace_vec = leg_metric0.trace_vec
+        trace_vecs = tuple(lm.trace_vec for lm in leg_metrics)
         bundle_scales = tuple(lm.mode_scales for lm in leg_metrics)
-        arm_exact = None if back_exact is None else ('e0' if trace_vec is None else trace_vec)
+        arm_exacts = tuple(None if back_exact is None else ('e0' if tv is None else tv) for tv in trace_vecs)
         if has_bath:
             bath_mod.check_wh_limits(basis, degree, site_params, max(float(lm.trace_norm) for lm in leg_metrics), exact=back_exact)
         if future_metric is not None:
@@ -890,9 +891,9 @@ def solve_manybody(
         roots = comb_pauli.canonicalize(init_roots, exact=back_exact)
         arms = [tuple(v[None, :, None] for v in built['v_vac']) for _ in range(n_sites)]
         arm_transfers = (
-            [jnp.zeros(
-                (bundles[s][0][0].shape[0] if (bundles is not None and bundles[s] is not None) else 0, 1),
-                dtype=jnp.float64,
+            [arm_ops.bundle_overlap(
+                bundles[s][0] if (bundles is not None and bundles[s] is not None) else None,
+                arms[s], a_dim=roots[s].shape[2],
             ) for s in range(n_sites)]
             if back_bundle is not None else None
         )
@@ -940,7 +941,7 @@ def solve_manybody(
                 if arm_transfers is not None:
                     arm_transfers[s] = (
                         tr / scale_prod if (bundles is not None and bundles[s] is not None)
-                        else jnp.zeros((0, roots[s].shape[2]), dtype=jnp.float64)
+                        else arm_ops.bundle_overlap(None, arms[s], a_dim=roots[s].shape[2])
                     )
             roots = comb_pauli.apply_tdvp(
                 roots, mpo_fwd, 0.5 * step, n_sites - 1, back_rank,
@@ -966,10 +967,9 @@ def solve_manybody(
         roots = comb_pauli._pre_expand_cbe(roots, mpo_fwd, back_rank, k_exp, exact=back_exact)
         arm_transfers = (
             tuple(
-                jnp.zeros(
-                    (bundles[s][0][0].shape[0] if (bundles is not None and bundles[s] is not None) else 0,
-                     roots[s].shape[2]),
-                    dtype=jnp.float64,
+                arm_ops.bundle_overlap(
+                    bundles[s][0] if (bundles is not None and bundles[s] is not None) else None,
+                    arms[s] if arms is not None else None, bundle_scales[s], a_dim=roots[s].shape[2],
                 )
                 for s in range(n_sites)
             )
@@ -978,11 +978,15 @@ def solve_manybody(
         back_tensors, back_heads = back_bundle if back_bundle is not None else (None, None)
         half_step = jnp.asarray(0.5 * step, dtype=jnp.float64)
         full_step = jnp.asarray(step, dtype=jnp.float64)
+        arm_splits = [arm_ops._split_exact_arg(ex) for ex in arm_exacts]
+        arm_exact_modes = tuple(m for m, _ in arm_splits)
+        arm_exact_vecs = tuple(v for _, v in arm_splits)
         uniform_arms = (
             has_bath and n_sites >= 4 and len(arms[0]) > 0
+            and len(set(arm_exact_modes)) == 1
+            and (arm_exact_modes[0] != 'vec' or all(v.shape == arm_exact_vecs[0].shape for v in arm_exact_vecs))
             and all(len(a) == len(arms[0]) and all(x.shape == y.shape for x, y in zip(a, arms[0])) for a in arms)
         )
-        arm_exact_mode, arm_exact_vec = arm_ops._split_exact_arg(arm_exact)
 
         roots_t = tuple(roots)
         arms_t = tuple(arms) if arms is not None else None
@@ -992,7 +996,7 @@ def solve_manybody(
             f0 = tuple(
                 jnp.einsum(
                     'lpib,i->lpb', roots_t[s],
-                    arm_ops.contract_arm(arms_t[s], (trace_vec,) * len(arms_t[s]) if trace_vec is not None else ()),
+                    arm_ops.contract_arm(arms_t[s], (trace_vecs[s],) * len(arms_t[s]) if trace_vecs[s] is not None else ()),
                 )
                 for s in range(n_sites)
             )
@@ -1000,10 +1004,10 @@ def solve_manybody(
         for step_idx in range(1, n_steps + 1):
             roots_t, arms_t, arm_transfers, fk, tr_k = _manybody_step_jit(
                 roots_t, arms_t, arm_transfers, mpo_fwd, half_step, full_step,
-                gates, bundles, back_tensors, back_heads, arm_exact_vec, trace_vec, bundle_scales,
+                gates, bundles, back_tensors, back_heads, arm_exact_vecs, trace_vecs, bundle_scales,
                 has_bath=has_bath, back_rank=back_rank, arm_rank=arm_rank,
                 k_exp=k_exp, krylov_dim=krylov_dim, sub_half=sub_half, n_substeps=sub_full,
-                back_exact=back_exact, arm_exact_mode=arm_exact_mode,
+                back_exact=back_exact, arm_exact_modes=arm_exact_modes,
                 uniform_arms=uniform_arms, alpha_sys=alpha_sys,
             )
             _record(step_idx * step, tr_k, observe(fk), max(int(t.shape[3]) for t in roots_t))

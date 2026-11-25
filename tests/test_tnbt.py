@@ -617,7 +617,7 @@ def test_backbone_bundle_metric_matches_exact_sum_of_squares():
         psi.append(root)
     psi = comb_1ex.canonicalize(psi)
 
-    arm_transfers = [jnp.eye(p_dim, dtype=jnp.float64)[1:, :] for _ in range(n)]
+    arm_transfers = [jnp.eye(p_dim, dtype=jnp.float64) for _ in range(n)]
     transfer_back = {3: jnp.ones((1, 1), dtype=jnp.float64)}
     reading, weights = comb_1ex.backbone_step_prep(back_tensors[2], back_heads[2], arm_transfers[2], transfer_back)
     left_grams = [{0: jnp.ones((terms, 1, 1), dtype=jnp.float64)}]
@@ -750,7 +750,7 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     c_hs = jnp.asarray(rng.standard_normal((2, 2, 1, 3, 1)))
     s_hs = jnp.asarray([[1.0, 0.3, -0.2], [0.0, 2.0, 0.4], [0.0, 0.0, 0.5]])
     lm_hs = bt.LocalMetric(to_ortho=s_hs, from_ortho=jnp.linalg.inv(s_hs))
-    t_hs, f_hs, _ = bt.compress_chain(c_hs, jnp.ones((2, 1, 1)), 3, metric=lm_hs, skip_zero=False, head_mode='hs', exact=True)
+    t_hs, f_hs, _ = bt.compress_chain(c_hs, jnp.ones((2, 1, 1)), 3, metric=lm_hs, head_mode='hs', exact=True)
     w0_hs = jnp.sum(c_hs[0, :, 0, :, 0] ** 2, axis=1)
     c1_pulled = c_hs[1, :, 0, :, 0] @ s_hs
     g1_exact = jnp.einsum('t,tp,tq->pq', w0_hs, c1_pulled, c1_pulled)

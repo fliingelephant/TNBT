@@ -630,16 +630,11 @@ def expand_bond_cbe(root_l, root_r, w_l, w_r, lk, lb, rk_next, rb_next, cap, k_e
 
 @jax.jit
 def _backbone_step_prep(bundle_site, heads_site, arm_transfer, transfer_back):
-    a_dim = arm_transfer.shape[1]
-    arm_t = jnp.zeros((arm_transfer.shape[0] + 1, a_dim), dtype=jnp.complex128)
-    arm_t = arm_t.at[0, 0].set(1.0)
-    if a_dim > 1:
-        arm_t = arm_t.at[1:, 1:].set(arm_transfer[:, 1:])
     reading = {}
     for (q, r), b_core in bundle_site.items():
         if r not in transfer_back:
             continue
-        tmp = jnp.einsum('kpu,pi->kiu', b_core, arm_t)
+        tmp = jnp.einsum('kpu,pi->kiu', b_core, arm_transfer)
         reading[q, r] = jnp.einsum('kiu,ub->kib', tmp, transfer_back[r])
     weights = {}
     for q in sorted({k[0] for k in reading}):
@@ -1097,26 +1092,18 @@ def _root_grams(roots, pad_bond):
 
 def _pad_and_project_root_complex(root, arm_overlap, left_dims, right_dims):
     out = {}
-    cap_arm = 0 if arm_overlap is None else arm_overlap.shape[1]
+    cap_arm = 1 if arm_overlap is None else arm_overlap.shape[1]
     for l, dl in left_dims.items():
         for r, dr in right_dims.items():
             if r[0] - l[0] not in (0, 1) or r[1] - l[1] not in (0, 1):
                 continue
             if (l, r) in root:
                 val = root[l, r]
-                vac = val[:, :1, :]
-                if arm_overlap is None:
-                    proj = vac
-                else:
-                    b_arm = val.shape[1]
-                    if b_arm > 1:
-                        mem = jnp.einsum('aib,ik->akb', val[:, 1:, :], arm_overlap[1:b_arm, :])
-                    else:
-                        mem = jnp.zeros((val.shape[0], cap_arm, val.shape[2]), dtype=jnp.complex128)
-                    proj = jnp.concatenate((vac, mem), axis=1)
+                proj = (val[:, :1, :] if arm_overlap is None
+                        else jnp.einsum('aib,ik->akb', val, arm_overlap[:val.shape[1], :]))
                 out[l, r] = jnp.pad(proj, ((0, dl - proj.shape[0]), (0, 0), (0, dr - proj.shape[2])))
             else:
-                out[l, r] = jnp.zeros((dl, 1 + cap_arm, dr), dtype=jnp.complex128)
+                out[l, r] = jnp.zeros((dl, cap_arm, dr), dtype=jnp.complex128)
     return out
 
 
@@ -1286,10 +1273,9 @@ def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
             roots[s] = {k: jnp.pad(v, ((0, 0), (0, arm_rank - v.shape[1]), (0, 0))) for k, v in roots[s].items()}
     dt_e = -step_fs if adjoint else step_fs
     arm_transfers = (
-        [jnp.zeros(
-            (bundles[s][0].shape[1] if (bundles is not None and bundles[s] is not None) else 0,
-             next(iter(roots[s].values())).shape[1]),
-            dtype=jnp.complex128,
+        [arm_ops.bundle_overlap(
+            bundles[s][0] if (bundles is not None and bundles[s] is not None) else None,
+            arms[s], mode_scales[s],
         ) for s in range(n_sites)]
         if back_bundle is not None else None
     )
@@ -1302,11 +1288,9 @@ def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
     center = 0
     for step in range(1, n_steps + 1):
         dt_u = 0.5 * dt_e if step == 1 else dt_e
-        use_bb = back_bundle is not None and step > 1
         roots = apply_tdvp(
             roots, mpo, dt_u, center, back_rank, k_exp=k_exp, krylov_dim=krylov_dim,
-            back_bundle=(back_bundle if use_bb else None),
-            arm_transfers=(arm_transfers if use_bb else None),
+            back_bundle=back_bundle, arm_transfers=arm_transfers,
         )
         for s in range(n_sites):
             if s:
@@ -1362,12 +1346,10 @@ def evolve_states_batch(roots_b, arms_b, hamiltonian, bath, n_steps, step_fs, *,
     batch_n = arms[0].shape[0]
     dt_e = -step_fs if adjoint else step_fs
     arm_transfers = (
-        [jnp.zeros(
-            (batch_n,
-             bundles[s][0].shape[1] if (bundles is not None and bundles[s] is not None) else 0,
-             next(iter(roots[s].values())).shape[2]),
-            dtype=jnp.complex128,
-        ) for s in range(n_sites)]
+        [jax.vmap(
+            lambda a, b=(bundles[s][0] if (bundles is not None and bundles[s] is not None) else None), sc=mode_scales[s]:
+                arm_ops.bundle_overlap(b, a, sc),
+        )(arms[s]) for s in range(n_sites)]
         if back_bundle is not None else None
     )
     save_set = None if save_steps is None else set(int(i) for i in save_steps)
@@ -1379,11 +1361,9 @@ def evolve_states_batch(roots_b, arms_b, hamiltonian, bath, n_steps, step_fs, *,
     shift_r_b = _V_OPS['shift_r']
     for step in range(1, n_steps + 1):
         dt_u = 0.5 * dt_e if step == 1 else dt_e
-        use_bb = back_bundle is not None and step > 1
         roots = apply_tdvp_batch(
             roots, mpo, dt_u, center, back_rank, k_exp=k_exp, krylov_dim=krylov_dim,
-            back_bundle=(back_bundle if use_bb else None),
-            arm_transfers=(arm_transfers if use_bb else None),
+            back_bundle=back_bundle, arm_transfers=arm_transfers,
         )
         for s in range(n_sites):
             if s:

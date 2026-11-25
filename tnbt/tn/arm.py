@@ -123,6 +123,36 @@ def contract_arm(arm, rows=()):
     return value
 
 
+def bundle_overlap(bundle, arm, bundle_scale=1.0, *, a_dim=None, dtype=jnp.float64):
+    """Exact root overlap `<B, arm>` between an arm bundle and a 1D bath arm."""
+    if isinstance(arm, jnp.ndarray):
+        m_cnt, b_arm = arm.shape[0], arm.shape[1]
+        if bundle is None or m_cnt == 0:
+            return jnp.zeros((1, b_arm), dtype=arm.dtype).at[0, 0].set(1.0)
+        b_scales = jnp.broadcast_to(jnp.asarray(bundle_scale, dtype=jnp.float64), (m_cnt,))
+        tr0 = jnp.zeros((bundle.shape[3], b_arm), dtype=arm.dtype).at[0, 0].set(1.0)
+
+        def _step(tr, data):
+            bt_m, a_m, sc = data
+            reading = jnp.einsum('lpk,kr->lpr', sc * bt_m, tr)
+            return jnp.einsum('lpr,spr->ls', reading, a_m.conj()), None
+
+        tr, _ = lax.scan(_step, tr0, (bundle, arm, b_scales), reverse=True)
+        return tr
+
+    m_cnt = 0 if arm is None else len(arm)
+    b_arm = arm[0].shape[0] if m_cnt > 0 else (1 if a_dim is None else int(a_dim))
+    dt = arm[0].dtype if m_cnt > 0 else dtype
+    if bundle is None or m_cnt == 0:
+        return jnp.zeros((1, b_arm), dtype=dt).at[0, 0].set(1.0)
+    b_scales = jnp.broadcast_to(jnp.asarray(bundle_scale, dtype=jnp.float64), (m_cnt,))
+    tr = jnp.zeros((bundle[-1].shape[-1], arm[-1].shape[-1]), dtype=dt).at[0, 0].set(1.0)
+    for j in range(m_cnt - 1, -1, -1):
+        reading = jnp.einsum('lpk,kr->lpr', b_scales[j] * bundle[j], tr)
+        tr = jnp.einsum('lpr,spr->ls', reading, arm[j].conj())
+    return tr
+
+
 # ---------------------------------------------------------------------------
 # 2. Uncoupled Gaussian 1D arms (real/Hermitian & stacked complex `vmap`)
 # ---------------------------------------------------------------------------
@@ -199,15 +229,19 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
     has_exact = exact_mode != 'none'
     orth_trace = exact_mode == 'vec'
     b_scales = jnp.broadcast_to(jnp.asarray(bundle_scale, dtype=jnp.float64), (len(arm),))
+    t_vecs = (
+        jnp.broadcast_to(trace_vec, (len(arm), trace_vec.shape[-1]))
+        if orth_trace else None
+    )
 
     def backward(state, data):
         if orth_trace:
             if weighted:
                 current, transfer, t_right = state
-                block, b_tensor, head, b_sc = data
+                block, b_tensor, head, b_sc, t_vec = data
             else:
                 current, t_right = state
-                block = data
+                block, t_vec = data
         elif weighted:
             current, transfer = state
             block, b_tensor, head, b_sc = data
@@ -220,7 +254,7 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
         rows = sum((2 if c == 1 else 1) * v.shape[0] for c, v in zip(charges, theta))
         reading = (jnp.einsum('lpk,kr->lpr', b_sc * b_tensor, transfer)
                    if weighted else None)
-        t_col = jnp.outer(trace_vec, t_right).reshape(-1) if orth_trace else None
+        t_col = jnp.outer(t_vec, t_right).reshape(-1) if orth_trace else None
         keep_all = columns <= (min(cap, rows + 1) if has_exact else min(cap, rows))
         if keep_all:
             tensor = jnp.eye(columns, dtype=jnp.float64).reshape(columns, physical, new_right)
@@ -294,14 +328,25 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
                    and all(p.shape == c.shape for p, c in zip(branches[start - 1], block))):
                 start -= 1
         if start == index:
-            step_data = (block, bundle[index], heads[index], b_scales[index]) if weighted else block
+            if orth_trace:
+                step_data = ((block, bundle[index], heads[index], b_scales[index], t_vecs[index])
+                             if weighted else (block, t_vecs[index]))
+            else:
+                step_data = (block, bundle[index], heads[index], b_scales[index]) if weighted else block
             state, updated[index] = backward(state, step_data)
         else:
             packed_branches = tuple(jnp.stack([branches[j][c] for j in range(start, index + 1)])
                                     for c in range(len(charges)))
-            step_data = ((packed_branches, jnp.stack(bundle[start:index + 1]),
-                          jnp.stack(heads[start:index + 1]), b_scales[start:index + 1])
-                         if weighted else packed_branches)
+            if orth_trace:
+                step_data = (
+                    (packed_branches, jnp.stack(bundle[start:index + 1]),
+                     jnp.stack(heads[start:index + 1]), b_scales[start:index + 1], t_vecs[start:index + 1])
+                    if weighted else (packed_branches, t_vecs[start:index + 1])
+                )
+            else:
+                step_data = ((packed_branches, jnp.stack(bundle[start:index + 1]),
+                              jnp.stack(heads[start:index + 1]), b_scales[start:index + 1])
+                             if weighted else packed_branches)
             state, tensors = lax.scan(backward, state, step_data, reverse=True)
             for j in range(start, index + 1):
                 updated[j] = tensors[j - start]
@@ -367,20 +412,23 @@ def _advance_gaussian_arm_complex_jit(centers, arm, gates, charges, cap,
     weighted = bundle is not None
     has_exact = exact_mode != 'none'
     use_trace = exact_mode == 'vec'
-    t_vec_c = trace_vec.astype(jnp.complex128) if use_trace else None
+    t_vecs_c = (
+        jnp.broadcast_to(trace_vec.astype(jnp.complex128), (m_cnt, phys))
+        if use_trace else None
+    )
     b_scales = jnp.broadcast_to(jnp.asarray(bundle_scale, dtype=jnp.float64), (m_cnt,))
 
     def backward(state, data):
         if weighted and use_trace:
             current, transfer, t_right = state
-            block, b_tensor, head, b_sc = data
+            block, b_tensor, head, b_sc, t_vec = data
         elif weighted:
             current, transfer = state
             block, b_tensor, head, b_sc = data
             t_right = None
         elif use_trace:
             current, t_right = state
-            block = data
+            block, t_vec = data
         else:
             current, block = state, data
             t_right = None
@@ -390,7 +438,7 @@ def _advance_gaussian_arm_complex_jit(centers, arm, gates, charges, cap,
         reading = jnp.einsum('lpk,kr->lpr', b_sc * b_tensor, transfer) if weighted else None
         mat = jnp.concatenate([v.reshape(v.shape[0], cols) for v in theta], axis=0)
         weight = head @ reading.reshape(reading.shape[0], cols) if weighted else None
-        t_col = jnp.outer(t_vec_c, t_right).reshape(-1) if use_trace else None
+        t_col = jnp.outer(t_vec, t_right).reshape(-1) if use_trace else None
         cut_exact = t_col if use_trace else ('e0' if has_exact else None)
         left, right = bt.cut(mat, b_out, exact=cut_exact, weight=weight, pad=True)
         next_t = right @ t_col if use_trace else None
@@ -415,12 +463,16 @@ def _advance_gaussian_arm_complex_jit(centers, arm, gates, charges, cap,
         tr0 = jnp.zeros((bundle.shape[1], b_out), dtype=jnp.complex128).at[0, 0].set(1.0)
         state = (bwd_init, tr0, t_r0) if use_trace else (bwd_init, tr0)
         if m_cnt > 1:
-            state, rest_tensors = lax.scan(
-                backward, state, (branches_rest, bundle[1:], heads[1:], b_scales[1:]), reverse=True,
+            scan_data = (
+                (branches_rest, bundle[1:], heads[1:], b_scales[1:], t_vecs_c[1:])
+                if use_trace else (branches_rest, bundle[1:], heads[1:], b_scales[1:])
             )
-            state_end, tensor0 = backward(state, (branch0, bundle[0], heads[0], b_scales[0]))
+            state, rest_tensors = lax.scan(backward, state, scan_data, reverse=True)
+            d0 = (branch0, bundle[0], heads[0], b_scales[0], t_vecs_c[0]) if use_trace else (branch0, bundle[0], heads[0], b_scales[0])
+            state_end, tensor0 = backward(state, d0)
         else:
-            state_end, tensor0 = backward(state, (branch0, bundle[0], heads[0], b_scales[0]))
+            d0 = (branch0, bundle[0], heads[0], b_scales[0], t_vecs_c[0]) if use_trace else (branch0, bundle[0], heads[0], b_scales[0])
+            state_end, tensor0 = backward(state, d0)
             rest_tensors = None
         if use_trace:
             out_centers, transfer, t_root = state_end
@@ -432,10 +484,11 @@ def _advance_gaussian_arm_complex_jit(centers, arm, gates, charges, cap,
 
     state = (bwd_init, t_r0) if use_trace else bwd_init
     if m_cnt > 1:
-        state, rest_tensors = lax.scan(backward, state, branches_rest, reverse=True)
-        state_end, tensor0 = backward(state, branch0)
+        scan_data = (branches_rest, t_vecs_c[1:]) if use_trace else branches_rest
+        state, rest_tensors = lax.scan(backward, state, scan_data, reverse=True)
+        state_end, tensor0 = backward(state, (branch0, t_vecs_c[0]) if use_trace else branch0)
     else:
-        state_end, tensor0 = backward(state, branch0)
+        state_end, tensor0 = backward(state, (branch0, t_vecs_c[0]) if use_trace else branch0)
         rest_tensors = None
     if use_trace:
         out_centers, t_root = state_end

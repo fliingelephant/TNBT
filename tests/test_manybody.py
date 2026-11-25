@@ -448,24 +448,26 @@ def test_manybody_complex_exciton_observer_and_backbone_metric_invariance():
     with pytest.raises(ValueError):
         solve_manybody(mpo_z, mpo_z, init_z, t_max=0.2, step=0.2, observability='full')
 
-    # 4. `comb_pauli.compress_backbone` hybrid upper-bound metric under `pauli_metric(16)` (primal & dual)
+    # 4. `comb_pauli.compress_backbone` physical HS offline compression under `pauli_metric(16)` (primal & dual)
     rng = np.random.default_rng(29)
     pm = comb_pauli.pauli_metric(16)
     s_rel = pm.to_ortho
     proj = [jnp.asarray(rng.standard_normal((2, 1 if s == 0 else 2, 4, 1, 1 if s == 2 else 2))) for s in range(3)]
     bt_d, bh_d = comb_pauli.compress_backbone(proj, cap=16, seed=0, metric=pm, adjoint_guide=False)
-    p_ortho = [jnp.einsum('pq,tlqab->tlpab', s_rel, x) for x in proj]
     lg0 = jnp.ones((2, 1, 1), dtype=jnp.float64)
-    lg1 = comb_pauli._backbone_left_gram_step(lg0, p_ortho[0])
-    lg2 = comb_pauli._backbone_left_gram_step(lg1, p_ortho[1])
+    lg1 = comb_pauli._backbone_left_gram_step(lg0, proj[0])
+    lg2 = comb_pauli._backbone_left_gram_step(lg1, proj[1])
     s2_pulled = jnp.einsum('qp,tlqab->tlpab', s_rel, proj[2]).reshape(2, 2, -1)
     g_exact = jnp.einsum('tac,tad->cd', s2_pulled, jnp.einsum('tab,tbd->tad', lg2, s2_pulled))
     w_got = (bh_d[2] @ bt_d[2].reshape(bt_d[2].shape[0], -1))
     g_got = w_got.T @ w_got
     assert float(jnp.max(jnp.abs(g_got / jnp.linalg.norm(g_got) - g_exact / jnp.linalg.norm(g_exact)))) < 1e-12
     bt_p, bh_p = comb_pauli.compress_backbone(proj, cap=16, seed=0, metric=pm, adjoint_guide=True)
+    p_ortho = [jnp.einsum('pq,tlqab->tlpab', s_rel, x) for x in proj]
+    lg1_p = comb_pauli._backbone_left_gram_step(lg0, p_ortho[0])
+    lg2_p = comb_pauli._backbone_left_gram_step(lg1_p, p_ortho[1])
     s2_p = p_ortho[2].reshape(2, 2, -1)
-    g_exact_p = jnp.einsum('tac,tad->cd', s2_p, jnp.einsum('tab,tbd->tad', lg2, s2_p))
+    g_exact_p = jnp.einsum('tac,tad->cd', s2_p, jnp.einsum('tab,tbd->tad', lg2_p, s2_p))
     w_got_p = (bh_p[2] @ bt_p[2].reshape(bt_p[2].shape[0], -1))
     g_got_p = w_got_p.T @ w_got_p
     assert float(jnp.max(jnp.abs(g_got_p / jnp.linalg.norm(g_got_p) - g_exact_p / jnp.linalg.norm(g_exact_p)))) < 1e-12

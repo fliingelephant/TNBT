@@ -154,7 +154,7 @@ def test_1step_exact_adjoint_duality_comb_pauli_gaussian(basis, degree, n_subste
     # Forward full step: S_{sub_half}(dt/2) -> B(dt) -> S_{sub_half}(dt/2)
     rf = comb_pauli.apply_tdvp(rho0, mpo_f, 0.5 * dt, 0, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
     rf_t, af_t, _ = comb_pauli._arm_sweep_trace(
-        tuple(rf), tuple(af), None, mpo_f, gf, None, cap, cap, 8, ex_f, 1.0, 'e0', False, alpha=alpha,
+        tuple(rf), tuple(af), None, mpo_f, gf, None, cap, cap, 8, (ex_f,) * n_sites, 1.0, 'e0', False, alpha=alpha,
     )
     rf_end = comb_pauli.apply_tdvp(list(rf_t), mpo_f, 0.5 * dt, n_sites - 1, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
     lhs = float(comb_pauli.inner_product_frames(comb_pauli.vacuum_frame(obs0), comb_pauli.vacuum_frame(rf_end)))
@@ -162,7 +162,7 @@ def test_1step_exact_adjoint_duality_comb_pauli_gaussian(basis, degree, n_subste
     # Backward full step: S^H_{sub_half}(dt/2) -> B^H(dt) -> S^H_{sub_half}(dt/2)
     rb = comb_pauli.apply_tdvp(obs0, mpo_a, 0.5 * dt, 0, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
     rb_t, ab_t, _ = comb_pauli._arm_sweep_trace(
-        tuple(rb), tuple(ab), None, mpo_a, gb, None, cap, cap, 8, ex_b, 1.0, 'e0', False, preserve_vacuum=False, alpha=1.0,
+        tuple(rb), tuple(ab), None, mpo_a, gb, None, cap, cap, 8, (ex_b,) * n_sites, 1.0, 'e0', False, alpha=1.0,
     )
     rb_end = comb_pauli.apply_tdvp(list(rb_t), mpo_a, 0.5 * dt, n_sites - 1, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
 
@@ -511,7 +511,7 @@ def test_pauli_common_scalar_observable_rotation_invariance():
     raw_baths, shared = bath.normalize_bath(b, n_sites)
     params = [bath.bath_parameters(r) for r in raw_baths]
     for stop_tol in (0.0, 2e-3):
-        kw = dict(degree=4, max_lags=8, stop_tol=stop_tol, dual_arm_rank=16, dual_back_rank=16,
+        kw = dict(degree=4, max_lags=8, stop_tol=stop_tol, dual_arm_rank=16, dual_back_rank=32,
                   bundle_rank=16, backbone_bundle_rank=16, seed=0)
         f_orig = comb_pauli.build_future(n_sites, mpo_a, params, shared, 2.0, observables=[o1, o2], **kw)
         f_rot = comb_pauli.build_future(n_sites, mpo_a, params, shared, 2.0, observables=[o1_rot, o2_rot], **kw)
@@ -586,3 +586,75 @@ def test_esprit_rational_continuous_time_stability_bound():
         a_cap, _, _ = bath_design.esprit_rational(ts, c_undamped, 1, gamma_min=0.05)
         lam_cap = complex(a_cap[0, 0])
         assert abs(lam_cap.real + 0.05) < 1e-12 and abs(lam_cap.imag + omega) < 1e-12
+
+
+def test_unified_dual_anchor_no_skip_zero_and_direct_backbone_overlap():
+    """Verify #4/#5/#6/#7/#8: uniform dual S e_0 covector, direct arm_transfer, symmetric HS backbone, no preserve_vacuum, per-site metrics, and list sqrt heads."""
+    import inspect
+    assert 'skip_zero' not in inspect.signature(bt.compress_chain).parameters
+    assert 'preserve_vacuum' not in inspect.signature(comb_pauli.update_arm).parameters
+
+    # 1. #4: Uniform unit dual_trace_vec == unit(S e_0) across all 4 Gaussian bases (no ||t_wh|| blowup)
+    b_two = dict(freq=[150.0, 420.0], rate=[30.0, 25.0], hr=[0.08, 0.05], temp=[100.0, 100.0])
+    params = [bath.bath_parameters(bath.normalize_bath(b_two, 1)[0][0])]
+    assert bath.metric('bargmann', params, True, 4, n_sites=1)[0].dual_trace_vec is None
+    assert bath.metric('wh', params, True, 4, n_sites=1)[0].dual_trace_vec is None
+    lm_wha = bath.metric('wh_anchored', params, True, 4, n_sites=1)[0]
+    t_wh = bath.wh_trace_vector(4)
+    assert float(jnp.linalg.norm(lm_wha.dual_trace_vec - t_wh / jnp.linalg.norm(t_wh))) < 1e-14
+    lm_fk = bath.metric('fock', params, True, 4, n_sites=1)[0]
+    assert lm_fk.dual_trace_vec.shape == (2, 16)
+    assert float(jnp.max(jnp.abs(jnp.linalg.norm(lm_fk.dual_trace_vec, axis=-1) - 1.0))) < 1e-14
+    assert float(jnp.max(jnp.abs(lm_fk.dual_trace_vec - lm_fk.to_ortho[:, :, 0]))) < 1e-14
+
+    # Nonzero arm_transfer[:, 0] is preserved verbatim in backbone_step_prep (no zeroing col 0)
+    rng = np.random.default_rng(7)
+    b_site = jnp.asarray(rng.standard_normal((2, 4, 3, 2)))
+    h_site = jnp.eye(2, dtype=jnp.float64)
+    arm_tr = jnp.asarray([[0.7, 0.2], [-0.4, 0.5], [0.9, -0.1]], dtype=jnp.float64)
+    tb = jnp.eye(2, dtype=jnp.float64)
+    rd, w = comb_pauli._backbone_step_prep(b_site, h_site, arm_tr, tb)
+    assert float(jnp.max(jnp.abs(rd[:, :, 0, :] - jnp.einsum('lpuk,u->lpk', b_site, arm_tr[:, 0])))) < 1e-14
+    assert float(jnp.linalg.norm(w)) > 0.0
+
+    # 2. #5: comb_pauli.compress_backbone uses symmetric physical HS left & right (no N^k blowup from S^H)
+    proj64 = [jnp.asarray(rng.standard_normal((3, 1 if s == 0 else 2, 4, 2, 1 if s == 3 else 2))) for s in range(4)]
+    _, h_id = comb_pauli.compress_backbone(proj64, cap=4, seed=0, metric=None, exact=True)
+    _, h_pm = comb_pauli.compress_backbone(proj64, cap=4, seed=0, metric=comb_pauli.pauli_metric(64), exact=True)
+    for s in range(1, 4):
+        assert float(jnp.max(jnp.abs(h_id[s] - h_pm[s]))) < 1e-13
+
+    # 3. #6: comb_pauli.update_arm does not hard-overwrite I/Z vacuum when gate scales vacuum
+    root0 = jnp.zeros((1, 4, 2, 1), dtype=jnp.float64).at[0, 0, 0, 0].set(1.0).at[0, 3, 0, 0].set(0.5)
+    arm0 = (jnp.zeros((2, 2, 1), dtype=jnp.float64).at[0, 0, 0].set(1.0).at[1, 1, 0].set(1.0),)
+    g_scale2 = (jnp.broadcast_to((2.0 * jnp.eye(2, dtype=jnp.complex128))[None], (4, 2, 2)),)
+    new_r, _, _ = comb_pauli.update_arm(root0, arm0, g_scale2, cap=2, exact='e0', alpha=1.0)
+    assert abs(float(new_r[0, 0, 0, 0]) - 2.0) < 1e-13 and abs(float(new_r[0, 3, 0, 0]) - 1.0) < 1e-13
+
+    # 4. #7: Heterogeneous per-site baths in solve_manybody (fock per-site distinct mode counts & temps)
+    mpo_f = comb_pauli.build_ising_mpo(2, 0.08, 0.05, adjoint=False)
+    mpo_a = comb_pauli.build_ising_mpo(2, 0.08, 0.05, adjoint=True)
+    rho0 = comb_pauli.all_polarized_roots(2, axis='z', sign=+1)
+    obs = [comb_pauli.sum_sz_roots(2)]
+    het_bath = [
+        dict(freq=[150.0, 350.0], rate=[30.0, 25.0], hr=[0.06, 0.04], temp=[77.0, 77.0]),
+        dict(freq=[220.0], rate=[40.0], hr=[0.08], temp=[300.0]),
+    ]
+    _, out_het, info_het = solve_manybody(
+        mpo_f, mpo_a, rho0, 4.0, 2.0, bath=het_bath, observables=obs,
+        degree=3, arm_rank=6, back_rank=8, dual_arm_rank=6, dual_back_rank=8,
+        bundle_rank=8, backbone_bundle_rank=8, max_lags=4, basis='fock',
+    )
+    assert info_het['max_tr_err'] < 1e-12 and np.all(np.isfinite(out_het))
+
+    # 5. #8: Variable-dim list path in bt.compress_chain resolves sigma=1e-11 without squaring (vacuum & hs)
+    sig = 1e-11
+    c_list = [
+        jnp.zeros((2, 1, 2, 1), dtype=jnp.float64).at[0, 0, 0, 0].set(1.0).at[1, 0, 0, 0].set(1.0),
+        jnp.zeros((2, 1, 2, 1), dtype=jnp.float64).at[0, 0, 0, 0].set(1.0).at[1, 0, 1, 0].set(sig),
+    ]
+    g_list = jnp.ones((2, 1, 1), dtype=jnp.float64)
+    for mode in ('vacuum', 'hs'):
+        _, heads_l, _ = bt.compress_chain(c_list, g_list, cap=2, head_mode=mode, exact=True)
+        svs = jnp.linalg.svd(heads_l[1], compute_uv=False)
+        assert float(jnp.min(svs)) > 0.5 * sig and abs(float(jnp.min(svs)) - sig) < 0.2 * sig

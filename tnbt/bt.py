@@ -405,10 +405,28 @@ class LocalMetric:
 
     @property
     def dual_trace_vec(self):
-        if self.trace_vec is None:
+        """Unit dual conserved covector `S e_0` (left fixed point of `dual_map(G)`), or `None` when `e_0`."""
+        if self.to_ortho is None:
             return None
-        t_g = self._dual_trace_raw()
-        return jnp.zeros_like(t_g).at[0].set(jnp.linalg.norm(t_g))
+        if self.to_ortho.ndim == 3:
+            if self.to_ortho.shape[0] == 0:
+                return None
+            v = self.to_ortho[:, :, 0]
+            nrm = jnp.linalg.norm(v, axis=-1, keepdims=True)
+            u = v / jnp.where(nrm > 0.0, nrm, 1.0)
+            if (not isinstance(u, jax.core.Tracer)
+                    and float(jnp.linalg.norm(u[:, 1:])) < 1e-14
+                    and float(jnp.max(jnp.abs(u[:, 0] - 1.0))) < 1e-14):
+                return None
+            return u
+        v = self.to_ortho[:, 0]
+        nrm = jnp.linalg.norm(v)
+        u = v / jnp.where(nrm > 0.0, nrm, 1.0)
+        if (not isinstance(u, jax.core.Tracer)
+                and float(jnp.linalg.norm(u[1:])) < 1e-14
+                and abs(float(jnp.real(u[0])) - 1.0) < 1e-14):
+            return None
+        return u
 
 
 def dual_map(op, metric=None):
@@ -567,12 +585,10 @@ def pad_chain(chain, bond):
     ])
 
 
-@partial(jax.jit, static_argnames=('cap', 'skip_zero', 'exact'))
-def _compress_chain_jit(chains, grams, tests, cap, skip_zero, exact):
+@partial(jax.jit, static_argnames=('cap', 'exact'))
+def _compress_chain_jit(chains, grams, tests, cap, exact):
     _, terms, bond, dim, _ = chains.shape
     is_complex = jnp.iscomplexobj(chains)
-    if skip_zero:
-        grams = grams.at[:, 0, :].set(0.0).at[:, :, 0].set(0.0)
 
     def left_scan(gram, tensors):
         moved = jnp.einsum('tij,tjps->tips', gram, tensors)
@@ -640,7 +656,7 @@ def _pullback_list(items, metric, axis, adjoint_guide):
 def compress_chain(
     chains, grams, cap, *,
     seed=0, scale=1.0, metric=None, adjoint_guide=False,
-    skip_zero=True, head_mode='vacuum', exact=None,
+    head_mode='vacuum', exact=None,
 ):
     """Compress 1D chain terms in physical orthonormal coordinates (`g = S c`).
 
@@ -663,7 +679,7 @@ def compress_chain(
                 tests = lax.complex(rw[0], rw[1])
             else:
                 tests = jax.random.normal(key, (length, dim * cap, cap + _OVERSAMPLE), dtype=jnp.float64)
-        tensors_ortho, weight, overlap = _compress_chain_jit(chains, grams, tests, cap, skip_zero, use_exact)
+        tensors_ortho, weight, overlap = _compress_chain_jit(chains, grams, tests, cap, use_exact)
         tensors = (pullback_leg(tensors_ortho, metric, axis=2, adjoint_guide=False)
                    if (metric is not None and not adjoint_guide) else tensors_ortho)
         head_tensors = tensors_ortho if head_mode == 'hs' else tensors
@@ -677,7 +693,7 @@ def compress_chain(
     length = len(site_chains)
     is_complex = jnp.iscomplexobj(site_chains[0])
     n_terms = site_chains[0].shape[0]
-    g_cur = grams.at[:, 0, :].set(0.0).at[:, :, 0].set(0.0) if skip_zero else grams
+    g_cur = grams
     lefts = [g_cur]
     for j in range(length - 1):
         moved = jnp.einsum('tij,tjps->tips', g_cur, site_chains[j])
@@ -703,24 +719,21 @@ def compress_chain(
                if (metric is not None and not adjoint_guide) else tensors_ortho)
     head_tensors = tensors_ortho if head_mode == 'hs' else tensors
 
-    g0 = grams.at[:, 0, :].set(0.0).at[:, :, 0].set(0.0) if skip_zero else grams
-    weight = jnp.einsum('tik,til->kl', overlap.conj(), jnp.einsum('tij,tjl->til', g0, overlap))
+    weight = jnp.einsum('tik,til->kl', overlap.conj(), jnp.einsum('tij,tjl->til', grams, overlap))
     weight = 0.5 * (weight + weight.conj().T) if is_complex else 0.5 * (weight + weight.T)
+    vals, vecs = jnp.linalg.eigh(weight)
+    r_cur = jnp.sqrt(jnp.clip(vals, 0.0))[:, None] * vecs.conj().T
 
     heads = []
-    g_h = weight
+    iv = None if init_vec is None else jnp.asarray(init_vec, dtype=head_tensors[0].dtype)
     scales = jnp.broadcast_to(jnp.asarray(scale, dtype=jnp.float64), (length,))
     for j in range(length):
-        g_sym = 0.5 * (g_h + g_h.conj().T) if is_complex else 0.5 * (g_h + g_h.T)
-        vals, vecs = jnp.linalg.eigh(g_sym)
-        heads.append(jnp.sqrt(jnp.clip(vals, 0.0))[:, None] * vecs.conj().T)
+        heads.append(r_cur)
         if head_mode == 'hs':
-            moved = jnp.einsum('ab,bpk->apk', g_sym, head_tensors[j])
-            g_h = jnp.einsum('apl,apk->lk', head_tensors[j].conj(), moved)
-        elif init_vec is None:
-            scalar = scales[j] * head_tensors[j][:, 0, :]
-            g_h = scalar.conj().T @ g_sym @ scalar
+            moved = jnp.einsum('ab,bpk->apk', r_cur, head_tensors[j]).reshape(-1, head_tensors[j].shape[2])
+            _, r_cur = qr(moved)
         else:
-            scalar = scales[j] * jnp.einsum('lpk,p->lk', head_tensors[j], jnp.asarray(init_vec, dtype=head_tensors[j].dtype).conj())
-            g_h = scalar.conj().T @ g_sym @ scalar
+            scalar = scales[j] * (head_tensors[j][:, 0, :] if iv is None
+                                  else jnp.einsum('lpk,p->lk', head_tensors[j], iv.conj()))
+            r_cur = r_cur @ scalar
     return tuple(tensors), tuple(heads), overlap

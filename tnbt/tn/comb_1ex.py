@@ -922,14 +922,9 @@ def expand_bond_cbe(root_l, root_r, w_l, w_r, env_l, env_r_next, cap, k_exp, pre
 
 @jax.jit
 def backbone_step_prep(bundle_site, heads_site, arm_transfer, transfer_back):
-    a_dim = arm_transfer.shape[1]
-    arm_t = jnp.zeros((arm_transfer.shape[0] + 1, a_dim), dtype=jnp.float64)
-    arm_t = arm_t.at[0, 0].set(1.0)
-    if a_dim > 1:
-        arm_t = arm_t.at[1:, 1:].set(arm_transfer[:, 1:])
     reading = {}
     for (q, r), b_core in bundle_site.items():
-        tmp = bt.contract('kpu,pi->kiu', b_core, arm_t)
+        tmp = bt.contract('kpu,pi->kiu', b_core, arm_transfer)
         reading[q, r] = bt.contract('kiu,ub->kib', tmp, transfer_back[r])
     weights = {}
     for q in sorted({k[0] for k in reading} - {2}):
@@ -1270,16 +1265,8 @@ def root_grams(roots, pad_bond, return_active=False):
 def _pad_and_project_root(root, arm_overlap, left_dims, right_dims):
     out = {}
     for (l, r), val in root.items():
-        vac = val[:, :1, :]
-        if arm_overlap is None:
-            proj = vac
-        else:
-            b_arm = val.shape[1]
-            if b_arm > 1:
-                mem = bt.contract('aib,ik->akb', val[:, 1:, :], arm_overlap[1:b_arm, :])
-            else:
-                mem = jnp.zeros((val.shape[0], arm_overlap.shape[1], val.shape[2]), dtype=val.dtype)
-            proj = jnp.concatenate((vac, mem), axis=1)
+        proj = (val[:, :1, :] if arm_overlap is None
+                else bt.contract('aib,ik->akb', val, arm_overlap[:val.shape[1], :]))
         out[l, r] = jnp.pad(
             proj, ((0, left_dims[l] - proj.shape[0]), (0, 0), (0, right_dims[r] - proj.shape[2])),
         )
@@ -1403,10 +1390,9 @@ def build_future(
             # Opening Strang half-step aligns backward/pilot lags with the forward staggered cut boundary.
             roots = propagator(roots, 0.5 * dt_signed, 0, dual_back_rank, exact='e0')
         arm_transfers = (
-            [jnp.zeros(
-                (g_bundles[s][0][0].shape[0] if (g_bundles is not None and g_bundles[s] is not None) else 0,
-                 arms[s][0].shape[0] if mode_counts[s] > 0 else next(iter(roots[s].values())).shape[1]),
-                dtype=jnp.float64,
+            [arm_ops.bundle_overlap(
+                g_bundles[s][0] if (g_bundles is not None and g_bundles[s] is not None) else None,
+                arms[s], t_norms[s], a_dim=next(iter(roots[s].values())).shape[1],
             ) for s in range(n_sites)]
             if g_back is not None else None
         )
@@ -1449,7 +1435,13 @@ def build_future(
                     if mode_counts[site] > 0:
                         padded = bt.pad_chain(arms[site], dual_arm_rank)
                         if stop_tol > 0.0:
-                            lag_mem += float(jnp.sum(jnp.diagonal(grams[site])[1:]))
+                            iv = init_vecs[site]
+                            v_u = arm_ops.contract_arm(arms[site], () if iv is None else (iv,) * mode_counts[site])
+                            a0_n2 = float(jnp.sum(jnp.abs(arms[site][0][0]) ** 2))
+                            g_s = grams[site]
+                            tot_n2 = a0_n2 * float(g_s[0, 0]) + float(jnp.sum(jnp.diagonal(g_s)[1:]))
+                            u_n2 = float(jnp.vdot(v_u, g_s[:v_u.shape[0], :v_u.shape[0]] @ v_u).real)
+                            lag_mem += max(tot_n2 - u_n2, 0.0)
                         terms[site][0].append(padded)
                         terms[site][1].append(grams[site])
                     if with_backbone:

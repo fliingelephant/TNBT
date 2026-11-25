@@ -641,20 +641,37 @@ def solve_2des(
     return t1, t2, t3, out, w_ref
 
 
-def isotropic_2des(hamiltonian, bath, dipole_vectors, n1, n2, n3, step_fs, **kwargs):
-    """Exact 6-axis icosahedral (spherical 5-design) orientational average of parallel 2DES."""
+def isotropic_2des(hamiltonian, bath, dipole_vectors, n1, n2, n3, step_fs, *, polarization='parallel', **kwargs):
+    """Exact $SO(3)$ rotational average of 2DES for `'parallel'` (`<zzzz>`), `'magic_angle'`, or `'cross'` (`<zzyy>`)."""
     vecs = np.asarray(dipole_vectors, dtype=np.float64)
-    assert vecs.ndim == 2 and vecs.shape[1] == 3
+    if vecs.ndim != 2 or vecs.shape[1] != 3:
+        raise ValueError(f'dipole_vectors must have shape (N, 3), got {vecs.shape}.')
+    if polarization not in ('parallel', 'magic_angle', 'cross'):
+        raise ValueError(f"polarization must be 'parallel', 'magic_angle', or 'cross', got {polarization!r}.")
+
     axes = comb_multi.ICOSAHEDRON_POLARIZATIONS
+    par_terms = [(1.0 / len(axes), vecs @ e_vec) for e_vec in axes]
+    ma_terms = [(1.0 / 9.0, (vecs[:, a], vecs[:, a], vecs[:, b], vecs[:, b])) for a in range(3) for b in range(3)]
+    if polarization == 'parallel':
+        terms = par_terms
+    elif polarization == 'magic_angle':
+        terms = ma_terms
+    else:
+        terms = [(1.5 * w, d) for w, d in ma_terms] + [(-0.5 * w, d) for w, d in par_terms]
+
+    def _nonzero(dip):
+        return (all(np.any(m != 0.0) for m in dip)
+                if isinstance(dip, tuple) else bool(np.any(dip != 0.0)))
+
+    active = [t for t in terms if _nonzero(t[1])] or terms[:1]
     out_avg = None
-    for e_vec in axes:
-        mu = vecs @ e_vec
-        t1, t2, t3, res, w_ref = solve_2des(hamiltonian, bath, mu, n1, n2, n3, step_fs, **kwargs)
+    for weight, dip in active:
+        t1, t2, t3, res, w_ref = solve_2des(hamiltonian, bath, dip, n1, n2, n3, step_fs, **kwargs)
         if out_avg is None:
-            out_avg = {k: v / len(axes) for k, v in res.items()}
+            out_avg = {k: weight * v for k, v in res.items()}
         else:
             for k in out_avg:
-                out_avg[k] += res[k] / len(axes)
+                out_avg[k] += weight * res[k]
     return t1, t2, t3, out_avg, w_ref
 
 

@@ -3,7 +3,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tnbt import bath, bt, linear_absorption, solve_2des, spectrum_2des
+from tnbt import bath, bt, isotropic_2des, linear_absorption, solve_2des, spectrum_2des
 from tnbt.tn import comb_multi
 
 jax.config.update('jax_enable_x64', True)
@@ -260,6 +260,23 @@ def test_dodecahedron_isotropic_average():
         assert np.allclose(np.linalg.norm(e, axis=1), 1.0, atol=1e-15)
         num = np.mean(np.prod(vecs @ e.T, axis=0))
         assert abs(num - exact) < 1e-14
+
+    # Verify `isotropic_2des` exact SO(3) averages: parallel, magic_angle, cross, and (par + 2*cross)/3 == MA
+    h2 = np.array([[0.0, 0.0], [0.0, 120.0]])
+    b0 = dict(freq=[150.0], rate=[30.0], hr=[0.0], temp=[300.0])
+    dips = np.array([[1.0, 0.3, -0.4], [-0.2, 0.9, 0.6]], dtype=np.float64)
+    _, _, _, r_par, _ = isotropic_2des(h2, b0, dips, 0, 0, 0, 2.0, degree=2, observability='trace', polarization='parallel', pathways=('R2',))
+    _, _, _, r_ma, _ = isotropic_2des(h2, b0, dips, 0, 0, 0, 2.0, degree=2, observability='trace', polarization='magic_angle', pathways=('R2',))
+    _, _, _, r_cr, _ = isotropic_2des(h2, b0, dips, 0, 0, 0, 2.0, degree=2, observability='trace', polarization='cross', pathways=('R2',))
+    # For uncoupled dimer at t=0, R2(0,0,0) = sum_{a,b} <(e1.d_a)(e2.d_a)(e3.d_b)(e4.d_b)>
+    d_mat = dips @ dips.T
+    ex_par = sum(d_mat[a, a] * d_mat[b, b] + 2.0 * d_mat[a, b] ** 2 for a in range(2) for b in range(2)) / 15.0
+    ex_ma = sum(d_mat[a, a] * d_mat[b, b] for a in range(2) for b in range(2)) / 9.0
+    ex_cr = sum(4.0 * d_mat[a, a] * d_mat[b, b] - 2.0 * d_mat[a, b] ** 2 for a in range(2) for b in range(2)) / 30.0
+    assert abs(r_par['R2'][0, 0, 0] - ex_par) < 1e-12
+    assert abs(r_ma['R2'][0, 0, 0] - ex_ma) < 1e-12
+    assert abs(r_cr['R2'][0, 0, 0] - ex_cr) < 1e-12
+    assert abs((r_par['R2'][0, 0, 0] + 2.0 * r_cr['R2'][0, 0, 0]) / 3.0 - r_ma['R2'][0, 0, 0]) < 1e-13
 
 
 def test_spectroscopy_wh_amplitude_monomer_complex_h_and_dark_state_cbe():

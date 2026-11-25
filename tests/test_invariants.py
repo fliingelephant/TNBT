@@ -469,3 +469,120 @@ def test_sketch_basis_sqrt_svd_exact_and_randomized():
     basis_rnd, _, _ = bt.sketch_basis(tails_b, lg_b, cap=12, key=jax.random.key(0), exact=False)
     res_rnd = float(np.linalg.norm(x_big - (x_big @ np.asarray(basis_rnd).T) @ np.asarray(basis_rnd), ord=2))
     assert res_rnd < 5.0 * sv_big[12]
+
+
+# ---------------------------------------------------------------------------
+# 6. Section 1E first-principles invariants (pure BT, lexicographic cut, partial-trace grams, ESPRIT)
+# ---------------------------------------------------------------------------
+
+def test_no_guard_ratio_late_peaking_decay():
+    """`guard_ratio` is removed: growing/late-peaking dual observables sample full `max_lags` without early stop."""
+    import inspect
+    assert 'guard_ratio' not in inspect.signature(comb_1ex.build_future).parameters
+    assert 'guard_ratio' not in inspect.signature(comb_pauli.build_future).parameters
+
+    # N=6 decaying spins with O = |g><g|^{\otimes 6}: traceless norm peaks late, never cut short by a growth guard.
+    n_sites = 6
+    mpo_a = comb_pauli.build_superradiance_mpo(n_sites, 0.0, gamma_loc=0.15, adjoint=True)
+    v_pg = jnp.asarray([0.5, 0.0, 0.0, -0.5], dtype=jnp.float64).reshape(1, 4, 1, 1)
+    obs_pg = [v_pg for _ in range(n_sites)]
+    fut = comb_pauli.build_future(
+        n_sites, mpo_a, None, True, 1.0, observables=[obs_pg],
+        max_lags=12, stop_tol=0.0, dual_back_rank=6, backbone_bundle_rank=6,
+        arm_bt=False, backbone_bt=True,
+    )
+    assert fut['info']['lags_used'] == [12]
+
+
+def test_pauli_common_scalar_observable_rotation_invariance():
+    """Pauli `build_future` uses one Frobenius scalar & shared stopping horizon -> exact O(K) invariance."""
+    n_sites = 2
+    mpo_a = comb_pauli.build_superradiance_mpo(
+        n_sites, 0.02, detunings=[-0.04, 0.05], j_coll=0.015, gamma_deph=0.35, adjoint=True,
+    )
+    sx = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
+    sz = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
+    o1 = comb_pauli.sum_local_observable_roots(n_sites, 2.0 * sx)
+    o2 = comb_pauli.sum_local_observable_roots(n_sites, sz)
+    o1_rot = comb_pauli.sum_local_observable_roots(n_sites, (2.0 * sx + sz) / np.sqrt(2.0))
+    o2_rot = comb_pauli.sum_local_observable_roots(n_sites, (2.0 * sx - sz) / np.sqrt(2.0))
+
+    b = dict(freq=[150.0], rate=[35.0], hr=[0.08], temp=[150.0])
+    raw_baths, shared = bath.normalize_bath(b, n_sites)
+    params = [bath.bath_parameters(r) for r in raw_baths]
+    for stop_tol in (0.0, 2e-3):
+        kw = dict(degree=4, max_lags=8, stop_tol=stop_tol, dual_arm_rank=16, dual_back_rank=16,
+                  bundle_rank=16, backbone_bundle_rank=16, seed=0)
+        f_orig = comb_pauli.build_future(n_sites, mpo_a, params, shared, 2.0, observables=[o1, o2], **kw)
+        f_rot = comb_pauli.build_future(n_sites, mpo_a, params, shared, 2.0, observables=[o1_rot, o2_rot], **kw)
+        assert f_orig['info']['lags_used'] == f_rot['info']['lags_used']
+        for s in range(n_sites):
+            t_o, h_o = f_orig['bundles'][s]
+            t_r, h_r = f_rot['bundles'][s]
+            m_o = h_o[0] @ t_o[0][:, :, 0]
+            m_r = h_r[0] @ t_r[0][:, :, 0]
+            assert float(jnp.max(jnp.abs(m_o.T @ m_o - m_r.T @ m_r))) < 1e-12
+
+
+def test_bt_cut_lexicographic_no_reg():
+    """`bt.cut` has no `reg` heuristic: strictly resolves observed span before nullspace tie-break."""
+    import inspect
+    assert not hasattr(bt, 'DEFAULT_REG')
+    assert 'reg' not in inspect.signature(bt.cut).parameters
+    m = jnp.diag(jnp.asarray([1.0, 1.0, 3.0], dtype=jnp.float64))
+    w_small = jnp.diag(jnp.asarray([1.0, 1e-5, 0.0], dtype=jnp.float64))
+    l_s, q_s = bt.cut(m, cap=2, exact=None, weight=w_small)
+    assert float(jnp.linalg.norm((m - l_s @ q_s) @ w_small.T)) < 1e-14
+
+    m2 = jnp.diag(jnp.asarray([1.0, 2.0, 3.0], dtype=jnp.float64))
+    w_rk1 = jnp.diag(jnp.asarray([1.0, 0.0, 0.0], dtype=jnp.float64))
+    l_t, q_t = bt.cut(m2, cap=2, exact=None, weight=w_rk1)
+    assert float(jnp.linalg.norm((m2 - l_t @ q_t) @ w_rk1.T)) < 1e-14
+    assert abs(float(jnp.linalg.norm(m2 - l_t @ q_t)) - 2.0) < 1e-13
+
+
+def test_root_grams_exact_partial_trace_joint_excited_and_rotation():
+    """Partial-trace `root_grams` weights pure joint |1> x |1> arm states as 1 (Issue #4) and is sibling-gauge invariant."""
+    # 1. comb_1ex: pure |1> x |1> arm state on 2-site diagonal population |0><0|
+    e1 = jnp.asarray([0.0, 1.0], dtype=jnp.float64).reshape(1, 2, 1)
+    z2 = jnp.zeros((1, 2, 1), dtype=jnp.float64)
+    r_1ex = [{(0, 3): e1, (0, 0): z2, (0, 1): z2.astype(jnp.complex128), (0, 2): z2.astype(jnp.complex128)},
+             {(3, 3): e1, (0, 3): z2, (1, 3): z2.astype(jnp.complex128), (2, 3): z2.astype(jnp.complex128)}]
+    g_1ex = comb_1ex.root_grams(r_1ex, pad_bond=2)
+    for s in range(2):
+        assert float(jnp.max(jnp.abs(g_1ex[s] - jnp.diag(jnp.asarray([0.0, 1.0]))))) < 1e-14
+
+    # Sibling orthogonal rotation invariance (proves IdTr dual-anchor invariance)
+    theta = 0.73
+    rot = jnp.asarray([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]], dtype=jnp.float64)
+    r_1ex_rot = [r_1ex[0], {k: jnp.einsum('ij,ajb->aib', rot, v) for k, v in r_1ex[1].items()}]
+    g_1ex_rot = comb_1ex.root_grams(r_1ex_rot, pad_bond=2)
+    assert float(jnp.max(jnp.abs(g_1ex_rot[0] - g_1ex[0]))) < 1e-14
+
+    # 2. comb_pauli: pure |1> x |1> arm state
+    p1 = jnp.zeros((1, 4, 2, 1), dtype=jnp.float64).at[0, 3, 1, 0].set(1.0)
+    g_pauli, _ = comb_pauli.root_grams([p1, p1], pad_bond=2)
+    for s in range(2):
+        assert float(jnp.max(jnp.abs(g_pauli[s] - jnp.diag(jnp.asarray([0.0, 1.0]))))) < 1e-14
+
+    # 3. comb_multi: pure |1> x |1> arm state
+    e1_c = e1.astype(jnp.complex128)
+    r_multi = [{((0, 0), (1, 1)): e1_c}, {((1, 1), (1, 1)): e1_c}]
+    g_multi, _ = comb_multi._root_grams(r_multi, pad_bond=2)
+    for s in range(2):
+        assert float(jnp.max(jnp.abs(g_multi[s] - jnp.diag(jnp.asarray([0.0, 1.0]))))) < 1e-14
+
+
+def test_esprit_rational_continuous_time_stability_bound():
+    """`esprit_rational` preserves undamped modes (`gamma_min=0`) and enforces step-size-invariant `gamma_min`."""
+    omega = 1.5
+    for dt in (1.0, 0.1):
+        ts = np.arange(80, dtype=np.float64) * dt
+        c_undamped = np.exp(-1j * omega * ts)
+        a0, _, _ = bath_design.esprit_rational(ts, c_undamped, 1)
+        lam0 = complex(a0[0, 0])
+        assert abs(lam0.real) < 1e-12 and abs(lam0.imag + omega) < 1e-12
+
+        a_cap, _, _ = bath_design.esprit_rational(ts, c_undamped, 1, gamma_min=0.05)
+        lam_cap = complex(a_cap[0, 0])
+        assert abs(lam_cap.real + 0.05) < 1e-12 and abs(lam_cap.imag + omega) < 1e-12

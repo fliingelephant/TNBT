@@ -1211,25 +1211,25 @@ def make_tebd_propagator(hamiltonian, *, n_substeps=1, bt_slack=2):
 # ---------------------------------------------------------------------------
 
 @jax.jit
-def _gram_left_step(env, frame_site):
+def _gram_left_step(env, root_site):
     nxt = {}
-    for (l, r), f in frame_site.items():
+    for (l, r), core in root_site.items():
         if l not in env:
             continue
-        tmp = bt.contract('ac,cd->ad', env[l], f)
-        val = bt.contract('ab,ad->bd', f.conj(), tmp)
+        tmp = bt.contract('ac,cid->aid', env[l], core)
+        val = bt.contract('aib,aid->bd', core.conj(), tmp)
         nxt[r] = nxt[r] + val if r in nxt else val
     return nxt
 
 
 @jax.jit
-def _gram_right_step(env, frame_site):
+def _gram_right_step(env, root_site):
     nxt = {}
-    for (l, r), f in frame_site.items():
+    for (l, r), core in root_site.items():
         if r not in env:
             continue
-        tmp = bt.contract('ab,bd->ad', f, env[r])
-        val = bt.contract('ad,cd->ac', tmp, f.conj())
+        tmp = bt.contract('aib,bd->aid', core, env[r])
+        val = bt.contract('aid,cid->ac', tmp, core.conj())
         nxt[l] = nxt[l] + val if l in nxt else val
     return nxt
 
@@ -1251,15 +1251,14 @@ def _gram_site(root_site, el_site, er_site, pad_bond):
 
 
 def root_grams(roots, pad_bond, return_active=False):
-    frame = output_frame(roots)
     n = len(roots)
     left_env = [{0: jnp.ones((1, 1), dtype=jnp.float64)}]
     for s in range(n - 1):
-        left_env.append(_gram_left_step(left_env[-1], frame[s]))
+        left_env.append(_gram_left_step(left_env[-1], roots[s]))
     right_env = [None] * n
     right_env[-1] = {3: jnp.ones((1, 1), dtype=jnp.float64)}
     for s in range(n - 1, 0, -1):
-        right_env[s - 1] = _gram_right_step(right_env[s], frame[s])
+        right_env[s - 1] = _gram_right_step(right_env[s], roots[s])
     grams, active_vacs = [], []
     for s in range(n):
         g, va = _gram_site(roots[s], left_env[s], right_env[s], pad_bond)
@@ -1354,7 +1353,7 @@ def build_future(
     backbone_bt=True, backbone_bundle_rank=16,
     observable=shadow_observable_network, propagator=None,
     k_exp=2, krylov_dim=6, expander=expand_bond_cbe,
-    seed=0, adjoint=True, initial=None, guide=None, guard_ratio=2.0,
+    seed=0, adjoint=True, initial=None, guide=None,
     basis='bargmann', custom_gates=None, custom_metric=None,
 ):
     """Run one primal or dual observability pass on `comb_1ex`."""
@@ -1387,12 +1386,12 @@ def build_future(
     with_backbone = backbone_bt and n_sites > 1
     terms = [([], []) if m > 0 else None for m in mode_counts]
     root_terms = [[] for _ in range(n_sites)] if with_backbone else None
-    lags_used = []
     init_nets = (list(initial) if initial is not None
                  else [observable(jax.random.key(seed + idx), n_sites) for idx in range(observables)])
 
     site_idx = [jnp.asarray(s, dtype=jnp.int64) for s in range(n_sites)]
     has_bath = any(m > 0 for m in mode_counts)
+    states = []
     for net0 in init_nets:
         roots = canonicalize(net0, exact='e0')
         arms = [
@@ -1411,55 +1410,57 @@ def build_future(
             ) for s in range(n_sites)]
             if g_back is not None else None
         )
-        cum_mem, quiet, used, av_init = 0.0, 0, 0, 0.0
+        states.append([roots, arms, arm_transfers])
+
+    used = 0
+    if states:
+        cum_mem, quiet = 0.0, 0
         for lag in range(max_lags):
-            for site in range(n_sites):
-                if site:
-                    roots[site - 1], roots[site] = shift_right(
-                        roots[site - 1], roots[site], exact='e0', prefix_sites=site_idx[site],
-                    )
-                if mode_counts[site] == 0:
-                    continue
-                if g_bundles is not None and g_bundles[site] is not None:
-                    roots[site], arms[site], tr = update_arm(
-                        roots[site], arms[site], step_gates[site], dual_arm_rank,
-                        bundle=g_bundles[site][0], heads=g_bundles[site][1],
-                        exact=arm_exacts[site], bundle_scale=t_norms[site], pad_arm=True,
-                    )
-                    if arm_transfers is not None:
-                        arm_transfers[site] = tr
-                else:
-                    roots[site], arms[site], _ = update_arm(
-                        roots[site], arms[site], step_gates[site], dual_arm_rank,
-                        exact=arm_exacts[site], bundle_scale=t_norms[site], pad_arm=True,
-                    )
-            roots = propagator(
-                roots, dt_signed, n_sites - 1, dual_back_rank,
-                exact='e0', back_bundle=g_back, arm_transfers=arm_transfers,
-            )
-            grams, av = root_grams(roots, dual_arm_rank, return_active=True)
-            av_sum = sum(float(x) for x in av)
-            if lag == 0:
-                av_init = av_sum
-            elif adjoint and guard_ratio > 0.0 and used >= 3 and av_init > 0.0 and av_sum > guard_ratio * av_init:
-                break
             lag_mem = 0.0
-            for site in range(n_sites):
-                if mode_counts[site] > 0:
-                    padded = bt.pad_chain(arms[site], dual_arm_rank)
-                    if stop_tol > 0.0:
-                        lag_mem += float(jnp.sum(jnp.diagonal(grams[site])[1:]))
-                    terms[site][0].append(padded)
-                    terms[site][1].append(grams[site])
-                if with_backbone:
-                    root_terms[site].append(roots[site])
+            for st in states:
+                roots, arms, arm_transfers = st
+                for site in range(n_sites):
+                    if site:
+                        roots[site - 1], roots[site] = shift_right(
+                            roots[site - 1], roots[site], exact='e0', prefix_sites=site_idx[site],
+                        )
+                    if mode_counts[site] == 0:
+                        continue
+                    if g_bundles is not None and g_bundles[site] is not None:
+                        roots[site], arms[site], tr = update_arm(
+                            roots[site], arms[site], step_gates[site], dual_arm_rank,
+                            bundle=g_bundles[site][0], heads=g_bundles[site][1],
+                            exact=arm_exacts[site], bundle_scale=t_norms[site], pad_arm=True,
+                        )
+                        if arm_transfers is not None:
+                            arm_transfers[site] = tr
+                    else:
+                        roots[site], arms[site], _ = update_arm(
+                            roots[site], arms[site], step_gates[site], dual_arm_rank,
+                            exact=arm_exacts[site], bundle_scale=t_norms[site], pad_arm=True,
+                        )
+                roots = propagator(
+                    roots, dt_signed, n_sites - 1, dual_back_rank,
+                    exact='e0', back_bundle=g_back, arm_transfers=arm_transfers,
+                )
+                st[0] = roots
+                grams = root_grams(roots, dual_arm_rank)
+                for site in range(n_sites):
+                    if mode_counts[site] > 0:
+                        padded = bt.pad_chain(arms[site], dual_arm_rank)
+                        if stop_tol > 0.0:
+                            lag_mem += float(jnp.sum(jnp.diagonal(grams[site])[1:]))
+                        terms[site][0].append(padded)
+                        terms[site][1].append(grams[site])
+                    if with_backbone:
+                        root_terms[site].append(roots[site])
             used = lag + 1
             if stop_tol > 0.0:
                 cum_mem += lag_mem
                 quiet = quiet + 1 if (used >= 3 and cum_mem > 0.0 and lag_mem <= stop_tol * cum_mem) else 0
                 if quiet >= 2:
                     break
-        lags_used.append(used)
+    lags_used = [used] * len(init_nets)
 
     bundles = []
     back_bundle = None

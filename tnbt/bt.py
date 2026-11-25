@@ -24,7 +24,6 @@ from jax import lax
 
 jax.config.update('jax_enable_x64', True)
 
-DEFAULT_REG = float(jnp.finfo(jnp.float64).eps) ** 0.5
 _OVERSAMPLE = 8
 
 
@@ -153,26 +152,41 @@ def _pad_cut_factors(left, basis, cap):
     return jnp.pad(left, ((0, 0), (0, pad_k))), jnp.pad(basis, ((0, pad_k), (0, 0)))
 
 
-def _weighted_frame(active, weight, kept, reg):
-    """Square-root SVD left frame maximizing `||U^H active weight^H||_F^2 + reg ||U^H active||_F^2`."""
+def _weighted_frame(active, weight, kept):
+    """Lexicographic square-root BT left frame: observed `active @ weight^H` first, nullspace tie-break."""
     seen = active @ weight.conj().T
-    n_s = jnp.linalg.norm(seen)
-    n_a = jnp.linalg.norm(active)
-    n_w = jnp.linalg.norm(weight)
-    has_s = n_s > (1e-13 * n_a * n_w)
-    s_blk = jnp.where(has_s, seen / jnp.where(has_s, n_s, 1.0), 0.0)
-    if active.shape[1] > active.shape[0]:
-        _, r_t = qr(active.T.conj())
-        r_mat = r_t.T.conj()
+    if seen.shape[1] == 0:
+        return svd_left_basis(active, cap=kept)
+    if jax.default_backend() == 'cpu':
+        u_obs, s_obs, _ = lax.linalg.svd(seen, full_matrices=False, algorithm=lax.linalg.SvdAlgorithm.QR)
     else:
-        r_mat = active
-    n_r = jnp.linalg.norm(r_mat)
-    r_blk = jnp.where(n_r > 0.0, r_mat / jnp.where(n_r > 0.0, n_r, 1.0), 0.0)
-    stacked = jnp.concatenate((s_blk, jnp.sqrt(reg) * r_blk), axis=1)
-    return svd_left_basis(stacked, cap=kept)
+        u_obs, s_obs, _ = lax.linalg.svd(seen, full_matrices=False)
+    tol = 1e-13 * jnp.maximum(s_obs[0], jnp.linalg.norm(active) * jnp.linalg.norm(weight))
+    obs_mask = s_obs > tol
+
+    def _with_null(_):
+        if active.shape[1] > active.shape[0]:
+            _, r_t = qr(active.T.conj())
+            r_mat = r_t.T.conj()
+        else:
+            r_mat = active
+        u_act = jnp.where(obs_mask[None, :], u_obs, 0.0)
+        p_null = jnp.eye(active.shape[0], dtype=active.dtype) - u_act @ u_act.conj().T
+        u_null = svd_left_basis(p_null @ r_mat, cap=kept)
+        cands = jnp.concatenate((u_act, u_null), axis=1)
+        prio = jnp.concatenate((
+            jnp.where(obs_mask, 0, 2),
+            jnp.ones((u_null.shape[1],), dtype=jnp.int32),
+        ))
+        q_frame, _ = qr(cands[:, jnp.argsort(prio, stable=True)[:kept]])
+        return q_frame
+
+    if u_obs.shape[1] >= kept:
+        return lax.cond(jnp.sum(obs_mask) >= kept, lambda _: u_obs[:, :kept], _with_null, None)
+    return _with_null(None)
 
 
-def _cut_unconstrained(matrix, cap, weight, reg):
+def _cut_unconstrained(matrix, cap, weight):
     rows, columns = matrix.shape
     if weight is None:
         return svd_right(matrix, cap)
@@ -184,20 +198,20 @@ def _cut_unconstrained(matrix, cap, weight, reg):
     if kept == rows:
         q, r = qr(matrix.conj().T)
         return r.conj().T, q.conj().T
-    frame = _weighted_frame(matrix, weight, kept, reg)
+    frame = _weighted_frame(matrix, weight, kept)
     q, r = qr((frame.conj().T @ matrix).conj().T)
     return frame @ r.conj().T, q.conj().T
 
 
-def cut(matrix, cap=16, *, exact=None, weight=None, reg=DEFAULT_REG, pad=False):
+def cut(matrix, cap=16, *, exact=None, weight=None, pad=False):
     """Unified Balanced Truncation cut `M ~= L Q` for observability `Q = (exact, weight)`.
 
     - `exact=None, weight=None`: Plain SVD (`Q = empty`).
     - `exact='e0'`: Fast exact preservation of column 0 (trace-anchored `Q_exact = {e_0}`).
     - `exact=vec` (1D `(cols,)`): Unitary Householder preservation of `unit(vec)` (`(L Q) @ vec == M @ vec`).
     - `exact=mat` (2D `(p, cols)`): Exact preservation of `p` arbitrary linear functionals (`(L Q) @ mat^H == M @ mat^H`).
-    - `weight` (`(channels, cols)`): Future observability factor minimized via square-root SVD
-      (no normal-equation squaring) with plain-norm tie-breaking at scale `reg`.
+    - `weight` (`(channels, cols)`): Future observability factor minimized via lexicographic square-root SVD
+      (observed directions first, plain-norm tie-breaking strictly in the unobserved nullspace).
     - `pad=True`: Zero-pad bond axis to static width `cap` (zero XLA recompilation).
     """
     rows, columns = matrix.shape
@@ -211,7 +225,7 @@ def cut(matrix, cap=16, *, exact=None, weight=None, reg=DEFAULT_REG, pad=False):
         weight = jnp.asarray(weight, dtype=dtype)
 
     if exact is None:
-        left, basis = _cut_unconstrained(matrix, cap, weight, reg)
+        left, basis = _cut_unconstrained(matrix, cap, weight)
         return _pad_cut_factors(left, basis, cap) if pad else (left, basis)
 
     if isinstance(exact, str):
@@ -225,7 +239,7 @@ def cut(matrix, cap=16, *, exact=None, weight=None, reg=DEFAULT_REG, pad=False):
             basis = jnp.zeros((1, columns), dtype=matrix.dtype).at[0, 0].set(1.0)
             return _pad_cut_factors(left, basis, cap) if pad else (left, basis)
         w_rest = None if weight is None else weight[:, 1:]
-        left_rest, right_rest = _cut_unconstrained(matrix[:, 1:], cap - 1, w_rest, reg)
+        left_rest, right_rest = _cut_unconstrained(matrix[:, 1:], cap - 1, w_rest)
         left = jnp.concatenate((matrix[:, :1], left_rest), axis=1)
         basis = jnp.zeros((right_rest.shape[0] + 1, columns), dtype=matrix.dtype)
         basis = basis.at[0, 0].set(1.0).at[1:, 1:].set(right_rest)
@@ -246,14 +260,14 @@ def cut(matrix, cap=16, *, exact=None, weight=None, reg=DEFAULT_REG, pad=False):
         m_rot = -ph * (matrix - tau * jnp.outer(matrix @ u, u.conj()))
         w_rot = (None if weight is None else
                  -ph * (weight - tau * jnp.outer(weight @ u, u.conj())))
-        left, q_rot = cut(m_rot, cap=cap, exact='e0', weight=w_rot, reg=reg, pad=pad)
+        left, q_rot = cut(m_rot, cap=cap, exact='e0', weight=w_rot, pad=pad)
         q = -ph.conj() * (q_rot - tau * jnp.outer(q_rot @ u, u.conj()))
         return left, q
 
     if exact.ndim == 2:
         p = exact.shape[0]
         if p == 0:
-            left, basis = _cut_unconstrained(matrix, cap, weight, reg)
+            left, basis = _cut_unconstrained(matrix, cap, weight)
             return _pad_cut_factors(left, basis, cap) if pad else (left, basis)
         row_norms = jnp.linalg.norm(exact, axis=1, keepdims=True)
         exact_n = jnp.where(row_norms > 0.0, exact / jnp.where(row_norms > 0.0, row_norms, 1.0), 0.0)
@@ -263,7 +277,7 @@ def cut(matrix, cap=16, *, exact=None, weight=None, reg=DEFAULT_REG, pad=False):
         if not isinstance(sv_ex, jax.core.Tracer):
             k_ex = int(jnp.sum(mask))
             if k_ex == 0:
-                left, basis = _cut_unconstrained(matrix, cap, weight, reg)
+                left, basis = _cut_unconstrained(matrix, cap, weight)
                 return _pad_cut_factors(left, basis, cap) if pad else (left, basis)
             if cap != math.inf and k_ex > cap:
                 raise ValueError(f'cap={cap} cannot satisfy {k_ex} independent exact constraints.')
@@ -277,7 +291,7 @@ def cut(matrix, cap=16, *, exact=None, weight=None, reg=DEFAULT_REG, pad=False):
             m_perp = matrix @ u_perp
             w_perp = None if weight is None else (weight @ u_perp)
             rem_cap = math.inf if cap == math.inf else cap - k_ex
-            left_p, basis_p_sub = _cut_unconstrained(m_perp, rem_cap, w_perp, reg)
+            left_p, basis_p_sub = _cut_unconstrained(m_perp, rem_cap, w_perp)
             basis_p = basis_p_sub @ u_perp.conj().T
             left = jnp.concatenate((left_ex, left_p), axis=1)
             basis = jnp.concatenate((basis_ex, basis_p), axis=0)
@@ -298,7 +312,7 @@ def cut(matrix, cap=16, *, exact=None, weight=None, reg=DEFAULT_REG, pad=False):
         else:
             w_perp = weight @ p_perp
             k_f = min(cap, rows, columns)
-            frame = _weighted_frame(m_perp, w_perp, k_f, reg)
+            frame = _weighted_frame(m_perp, w_perp, k_f)
             rem_mask = jnp.arange(k_f) < rem_cap
             frame_keep = jnp.where(rem_mask[None, :], frame, 0.0)
             right_p = frame_keep.conj().T @ m_perp

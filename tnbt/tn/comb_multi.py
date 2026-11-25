@@ -1055,15 +1055,15 @@ def stack_states(state_list, arm_rank=None):
 
 @partial(jax.jit, static_argnames=('pad_bond',))
 def _root_grams(roots, pad_bond):
-    frame = [{k: v[:, 0, :] for k, v in root.items()} for root in roots]
+    """Exact partial-trace site-arm Gramians over right-canonical sibling arms."""
     n = len(roots)
     left_env = [{(0, 0): jnp.ones((1, 1), dtype=jnp.complex128)}]
     for s in range(n - 1):
         nxt = {}
-        for (l, r), f in frame[s].items():
+        for (l, r), core in roots[s].items():
             if l not in left_env[-1]:
                 continue
-            val = jnp.einsum('ab,ad->bd', f.conj(), jnp.einsum('ac,cd->ad', left_env[-1][l], f))
+            val = jnp.einsum('aib,aid->bd', core.conj(), jnp.einsum('ac,cid->aid', left_env[-1][l], core))
             nxt[r] = nxt[r] + val if r in nxt else val
         left_env.append(nxt)
     right_env = [None] * n
@@ -1071,10 +1071,10 @@ def _root_grams(roots, pad_bond):
     right_env[-1] = {q_end: jnp.ones((1, 1), dtype=jnp.complex128)}
     for s in range(n - 1, 0, -1):
         nxt = {}
-        for (l, r), f in frame[s].items():
+        for (l, r), core in roots[s].items():
             if r not in right_env[s]:
                 continue
-            val = jnp.einsum('ad,cd->ac', jnp.einsum('ab,bd->ad', f, right_env[s][r]), f.conj())
+            val = jnp.einsum('aid,cid->ac', jnp.einsum('aib,bd->aid', core, right_env[s][r]), core.conj())
             nxt[l] = nxt[l] + val if l in nxt else val
         right_env[s - 1] = nxt
     grams, active_vacs = [], []

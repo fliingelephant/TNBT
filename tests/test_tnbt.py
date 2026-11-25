@@ -138,7 +138,7 @@ def test_bt_unified_cut_local_metric_and_qr_hop():
     v_q, _ = np.linalg.qr(rng.standard_normal((12, 6)))
     s_vals = np.array([1.0, 1e-11, 1e-14, 0.0, 0.0, 0.0])
     m_ill = jnp.asarray((u_q * s_vals[None, :]) @ v_q.T)
-    l_ill, b_ill = bt.cut(m_ill, cap=2, exact=None, weight=jnp.eye(12), reg=0.0)
+    l_ill, b_ill = bt.cut(m_ill, cap=2, exact=None, weight=jnp.eye(12))
     assert float(jnp.linalg.norm(m_ill - l_ill @ b_ill)) < 1e-13
 
     f_r = evolve.tdvp.right_hop_factor(m_ill)
@@ -413,15 +413,29 @@ def test_fast_root_grams_and_vacuum_pinning():
         assert float(jnp.max(jnp.abs(v - jnp.zeros_like(v).at[0].set(1.0)))) == 0.0
 
     fast = comb_1ex.root_grams(roots, 8)
-    frame = comb_1ex.output_frame(roots)
+    b_dims = [arms[s][0].shape[0] for s in range(3)]
+    full = jnp.stack([
+        jnp.stack([
+            jnp.stack([
+                comb_1ex.contract_matrix([
+                    {k: roots[0][k][:, i0, :] for k in roots[0]},
+                    {k: roots[1][k][:, i1, :] for k in roots[1]},
+                    {k: roots[2][k][:, i2, :] for k in roots[2]},
+                ]).reshape(-1)
+                for i2 in range(b_dims[2])
+            ])
+            for i1 in range(b_dims[1])
+        ])
+        for i0 in range(b_dims[0])
+    ])  # shape (b0, b1, b2, n*n)
+    exact_grams = [
+        jnp.einsum('iabx,jabx->ij', full.conj(), full).real,
+        jnp.einsum('aibx,ajbx->ij', full.conj(), full).real,
+        jnp.einsum('abix,abjx->ij', full.conj(), full).real,
+    ]
     for s in range(3):
-        b = arms[s][0].shape[0]
-        rows = [
-            comb_1ex.contract_matrix(frame[:s] + [{k: val[:, i, :] for k, val in roots[s].items()}] + frame[s + 1:]).reshape(-1)
-            for i in range(b)
-        ]
-        mat = jnp.stack(rows)
-        assert float(jnp.max(jnp.abs(fast[s][:b, :b] - (mat.conj() @ mat.T).real))) < 1e-13
+        b = b_dims[s]
+        assert float(jnp.max(jnp.abs(fast[s][:b, :b] - exact_grams[s]))) < 1e-13
 
 
 def test_site_specific_variable_mode_counts_and_adaptive_lags():
@@ -693,24 +707,24 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     # 1. 2D weighted `bt.cut` matches 1D exact weighted error (< 1e-14, never 0.5), real M + complex W, tiny row, k_ind > cap, and JIT
     m = jnp.asarray([[0.0, 1.0, 1.0], [1.0, 0.0, 1.0]])
     w = jnp.asarray([[0.0, 1.0, 0.0]])
-    l1, q1 = bt.cut(m, cap=2, exact=jnp.asarray([1.0, 0.0, 0.0]), weight=w, reg=0.0)
-    l2, q2 = bt.cut(m, cap=2, exact=jnp.asarray([[1.0, 0.0, 0.0]]), weight=w, reg=0.0)
+    l1, q1 = bt.cut(m, cap=2, exact=jnp.asarray([1.0, 0.0, 0.0]), weight=w)
+    l2, q2 = bt.cut(m, cap=2, exact=jnp.asarray([[1.0, 0.0, 0.0]]), weight=w)
     assert float(jnp.linalg.norm((m - l1 @ q1) @ w.conj().T)) < 1e-14
     assert float(jnp.linalg.norm((m - l2 @ q2) @ w.conj().T)) < 1e-14
 
     w_cx = jnp.asarray([[0.0, 1.0j, 0.0]])
-    lcx, qcx = bt.cut(m, cap=2, exact=jnp.asarray([[1.0, 0.0, 0.0]]), weight=w_cx, reg=0.0)
+    lcx, qcx = bt.cut(m, cap=2, exact=jnp.asarray([[1.0, 0.0, 0.0]]), weight=w_cx)
     assert jnp.iscomplexobj(qcx) and float(jnp.linalg.norm((m - lcx @ qcx) @ w_cx.conj().T)) < 1e-14
 
     tiny_ex = jnp.asarray([[1e-15, 0.0, 0.0]])
-    lt, qt = bt.cut(m, cap=2, exact=tiny_ex, weight=w, reg=0.0)
+    lt, qt = bt.cut(m, cap=2, exact=tiny_ex, weight=w)
     assert float(jnp.linalg.norm(((lt @ qt) - m) @ jnp.asarray([1.0, 0.0, 0.0]))) < 1e-13
 
     with pytest.raises(ValueError):
         bt.cut(jnp.eye(3), cap=1, exact=jnp.asarray([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
 
     cut_jit = jax.jit(bt.cut, static_argnames=('cap', 'pad'))
-    lj, qj = cut_jit(m, 2, exact=jnp.asarray([[1.0, 0.0, 0.0]]), weight=w, reg=0.0, pad=True)
+    lj, qj = cut_jit(m, 2, exact=jnp.asarray([[1.0, 0.0, 0.0]]), weight=w, pad=True)
     assert lj.shape == (2, 2) and qj.shape == (2, 3)
     assert float(jnp.linalg.norm((m - lj @ qj) @ w.conj().T)) < 1e-14
 

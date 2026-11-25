@@ -131,16 +131,13 @@ def solve(
     if future_metric is not None:
         fut = future_metric
     else:
-        pilot_lags = min(max_lags, max(20, int(round(120.0 / step_fs))))
+        pilot_lags = min(max_lags, max(1, int(round(t_max / step_fs))))
         pilot_init = None
 
         def _run_pass(adjoint, guide):
             nonlocal pilot_init
             if not adjoint and pilot_init is None:
-                pilot_init = (
-                    comb_1ex.matrix_network(rho0),
-                    comb_1ex.matrix_network(jnp.eye(n_sites, dtype=jnp.complex128) / n_sites),
-                )
+                pilot_init = (comb_1ex.matrix_network(rho0),)
             return comb_1ex.build_future(
                 hamiltonian, site_params, shared_bath, step_fs,
                 degree=degree, observables=observables,

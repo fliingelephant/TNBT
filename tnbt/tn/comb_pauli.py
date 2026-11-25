@@ -1136,15 +1136,16 @@ def _pre_expand_cbe(roots, mpo, cap, k_exp, exact='e0'):
 
 @partial(jax.jit, static_argnames=('pad_bond',))
 def root_grams(roots, pad_bond):
-    frame = vacuum_frame(roots)
     n = len(roots)
     left_env = [jnp.ones((1, 1), dtype=jnp.float64)]
     for s in range(n - 1):
-        left_env.append(jnp.einsum('apb,apd->bd', frame[s], jnp.einsum('ac,cpd->apd', left_env[-1], frame[s])))
+        core = roots[s]
+        left_env.append(jnp.einsum('apib,apid->bd', core, jnp.einsum('ac,cpid->apid', left_env[-1], core)))
     right_env = [None] * n
     right_env[-1] = jnp.ones((1, 1), dtype=jnp.float64)
     for s in range(n - 1, 0, -1):
-        right_env[s - 1] = jnp.einsum('apd,cpd->ac', jnp.einsum('apb,bd->apd', frame[s], right_env[s]), frame[s])
+        core = roots[s]
+        right_env[s - 1] = jnp.einsum('apid,cpid->ac', jnp.einsum('apib,bd->apid', core, right_env[s]), core)
     grams, vacs = [], []
     for s in range(n):
         core = roots[s]
@@ -1266,7 +1267,7 @@ def build_future(
     dual_arm_rank=6, dual_back_rank=12, bundle_rank=12,
     arm_bt=True, backbone_bt=True, backbone_bundle_rank=16,
     k_exp=4, krylov_dim=10, n_substeps=1, seed=0,
-    guard_ratio=5.0, basis='bargmann', adjoint_bath=True, guide=None,
+    basis='bargmann', adjoint_bath=True, guide=None,
 ):
     dim = bath.local_dim(basis, degree)
     has_bath = site_params is not None and any(p.shape[0] > 0 for p in site_params)
@@ -1301,7 +1302,6 @@ def build_future(
     with_backbone = backbone_bt and n_sites > 1
     terms = [([], []) if m > 0 else None for m in mode_counts] if with_bundles else None
     root_terms = [[] for _ in range(n_sites)] if with_backbone else None
-    lags_used = []
 
     uniform_dual_arms = has_bath and n_sites >= 4 and len(set(mode_counts)) == 1 and mode_counts[0] > 0
     sub_half, sub_full = strang_substeps(n_substeps, has_bath=has_bath)
@@ -1337,7 +1337,6 @@ def build_future(
             k_exp, krylov_dim, sub_full, True, g_back_tensors, g_back_heads, at_cur, 'e0',
         )
         grams, vacs = root_grams(r_cur, dual_arm_rank if has_bath else 1)
-        v_mean = jnp.mean(jnp.stack(vacs))
         if has_bath:
             lag_w = sum(
                 jnp.sum(jnp.diagonal(grams[s])[1:])
@@ -1345,16 +1344,22 @@ def build_future(
             )
         else:
             lag_w = jnp.sum(jnp.stack(vacs))
-        return r_cur, a_cur, at_cur, grams, v_mean, lag_w
+        return r_cur, a_cur, at_cur, grams, lag_w
 
+    prepped = []
     for obs0 in observables:
         obs_eff = strip_global_identity(obs0) if adjoint_bath else list(obs0)
         f0 = vacuum_frame(obs_eff)
         nrm0 = float(jnp.sqrt(jnp.maximum(inner_product_frames(f0, f0, alpha=1.0), 0.0)))
-        if nrm0 <= 1e-14:
-            lags_used.append(0)
+        prepped.append((obs_eff, nrm0))
+    common_scale = float(np.sqrt(sum(n * n for _, n in prepped)))
+
+    states = []
+    active_idx = []
+    for idx, (obs_eff, nrm0) in enumerate(prepped):
+        if common_scale <= 1e-30 or nrm0 <= 1e-14 * common_scale:
             continue
-        roots = canonicalize([obs_eff[0] / nrm0] + list(obs_eff[1:]), exact='e0')
+        roots = canonicalize([obs_eff[0] / common_scale] + list(obs_eff[1:]), exact='e0')
         arms = arm_ops.initial_arms(site_dims, n_sites, init_vec=init_vec, bond=dual_arm_rank) if has_bath else None
         roots = pad_roots(roots, dual_arm_rank if has_bath else 1, dual_back_rank, site_dims, exact='e0')
         roots = _pre_expand_cbe(roots, mpo_adj, dual_back_rank, k_exp, exact='e0')
@@ -1373,29 +1378,34 @@ def build_future(
         )
         if has_bath:
             roots_t = _open_half_fn(roots_t, at_t)
-        cum_norm, quiet, used, norm_init = 0.0, 0, 0, 0.0
+        states.append([roots_t, arms_t, at_t])
+        active_idx.append(idx)
+
+    lags_used = [0] * len(prepped)
+    if states:
+        cum_norm, quiet, used = 0.0, 0, 0
         for lag in range(max_lags):
-            roots_t, arms_t, at_t, grams, v_mean_j, lag_w_j = _lag_step_fn(roots_t, arms_t, at_t)
-            v_mean = float(v_mean_j)
-            if lag == 0:
-                norm_init = v_mean
-            elif adjoint_bath and guard_ratio > 0.0 and used >= 3 and norm_init > 0.0 and v_mean > guard_ratio * norm_init:
-                break
-            snap_roots = strip_global_identity(roots_t) if (with_backbone and adjoint_bath) else roots_t
-            for s in range(n_sites):
-                if with_bundles and mode_counts[s] > 0:
-                    terms[s][0].append(bt.pad_chain(arms_t[s], dual_arm_rank))
-                    terms[s][1].append(grams[s])
-                if with_backbone:
-                    root_terms[s].append(snap_roots[s])
+            lag_weight = 0.0
+            for st in states:
+                roots_t, arms_t, at_t, grams, lag_w_j = _lag_step_fn(st[0], st[1], st[2])
+                st[0], st[1], st[2] = roots_t, arms_t, at_t
+                snap_roots = strip_global_identity(roots_t) if (with_backbone and adjoint_bath) else roots_t
+                for s in range(n_sites):
+                    if with_bundles and mode_counts[s] > 0:
+                        terms[s][0].append(bt.pad_chain(arms_t[s], dual_arm_rank))
+                        terms[s][1].append(grams[s])
+                    if with_backbone:
+                        root_terms[s].append(snap_roots[s])
+                if stop_tol > 0.0:
+                    lag_weight += float(lag_w_j)
             used = lag + 1
             if stop_tol > 0.0:
-                lag_weight = float(lag_w_j)
                 cum_norm += lag_weight
                 quiet = quiet + 1 if (used >= 3 and cum_norm > 0.0 and lag_weight <= stop_tol * cum_norm) else 0
                 if quiet >= 2:
                     break
-        lags_used.append(used)
+        for idx in active_idx:
+            lags_used[idx] = used
 
     has_samples = any(u > 0 for u in lags_used)
     bundles = None
@@ -1461,13 +1471,18 @@ def build_coupled_future(
     g_bundles = guide['bundles'] if guide is not None else None
     g_back = guide['back_bundle'] if guide is not None else None
 
+    prepped = []
     for obs0 in observables:
         obs_eff = strip_global_identity(obs0) if adjoint else list(obs0)
         f0 = vacuum_frame(obs_eff)
         nrm0 = float(jnp.sqrt(jnp.maximum(inner_product_frames(f0, f0, alpha=1.0), 0.0)))
-        if nrm0 <= 1e-14:
+        prepped.append((obs_eff, nrm0))
+    common_scale = float(np.sqrt(sum(n * n for _, n in prepped)))
+
+    for obs_eff, nrm0 in prepped:
+        if common_scale <= 1e-30 or nrm0 <= 1e-14 * common_scale:
             continue
-        r_b = canonicalize([obs_eff[0] / nrm0] + list(obs_eff[1:]), exact='e0')
+        r_b = canonicalize([obs_eff[0] / common_scale] + list(obs_eff[1:]), exact='e0')
         a_b = [tuple(e[None, :, None] for e in init_vecs) for _ in range(n_sites)]
         at_b = (
             [jnp.zeros(

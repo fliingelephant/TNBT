@@ -78,7 +78,7 @@ def bath_spectrum(omega, gamma, c, ws):
     return _schur_resolvent_quad(a, c, c, np.asarray(ws, dtype=np.float64))
 
 
-def esprit_rational(ts, c_vals, m):
+def esprit_rational(ts, c_vals, m, *, gamma_min=0.0):
     """ESPRIT (Hankel shift-invariance) rational fit C(t) ~= sum_k w_k exp(lam_k t)."""
     ts = np.asarray(ts, dtype=np.float64)
     c_vals = np.asarray(c_vals, dtype=np.complex128)
@@ -94,9 +94,10 @@ def esprit_rational(ts, c_vals, m):
     u_m = u[:, :m]
     z_mat = np.linalg.lstsq(u_m[:-1], u_m[1:], rcond=None)[0]
     z_eigs = np.linalg.eigvals(z_mat)
-    # Enforce strict stability Re(lam) < 0
+    # Continuous-time stability bound Re(lam) <= -gamma_min (step-size invariant).
+    z_cap = float(np.exp(-float(gamma_min) * dt))
     z_abs = np.abs(z_eigs)
-    z_eigs = np.where(z_abs >= 0.999999, 0.999999 * z_eigs / np.maximum(z_abs, 1e-30), z_eigs)
+    z_eigs = np.where(z_abs > z_cap, z_cap * z_eigs / np.maximum(z_abs, 1e-30), z_eigs)
     lams = np.log(z_eigs) / dt
     vander = np.exp(np.outer(ts, lams))
     weights = np.linalg.lstsq(vander, c_vals, rcond=None)[0]
@@ -576,7 +577,9 @@ def fit_coupled_cptp(
         theta0 = _pack_lanczos_cptp(init_ml['omega'], init_ml['ell'], init_ml['c'], rolloff=rolloff)
     else:
         try:
-            a_lam, l_v, r_v = esprit_rational(ts, c_target, m)
+            a_lam, l_v, r_v = esprit_rational(
+                ts, c_target, m, gamma_min=1e-6 / max(float(ts[-1] - ts[0]), 1.0),
+            )
             for eps_try in (eps_kyp, 1e-6, 1e-4, 1e-2, 1e-1):
                 try:
                     kyp = kyp_willems(a_lam, l_v, r_v, eps=eps_try * c_scale)

@@ -1,0 +1,471 @@
+"""Section 4 algebraic invariant test suite for unified TNBT."""
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from scipy.linalg import expm
+
+from tnbt import (
+    bath,
+    bath_design,
+    bt,
+    isotropic_2des,
+    isotropic_linear,
+    linear_absorption,
+    solve,
+    solve_2des,
+    solve_manybody,
+)
+from tnbt.tn import arm as arm_ops, comb_1ex, comb_multi, comb_pauli
+
+jax.config.update('jax_enable_x64', True)
+
+
+# ---------------------------------------------------------------------------
+# 1. Exact 1-step adjoint duality & staggered boundary / n_substeps parity
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('basis,degree', [
+    ('bargmann', 4), ('wh', 4), ('wh_anchored', 4), ('fock', 4),
+])
+def test_1step_exact_adjoint_duality_comb_1ex(basis, degree):
+    """Exact 1-step Strang adjoint duality `<O | E(dt) rho> == <E^H(dt) O | rho>` across all 4 bases."""
+    h = np.array([[0.0, 65.0], [65.0, 110.0]], dtype=np.float64)
+    b = [
+        dict(freq=[150.0], rate=[35.0], hr=[0.08], temp=[120.0]),
+        dict(freq=[210.0], rate=[20.0], hr=[0.06], temp=[77.0]),
+    ]
+    raw_baths, shared = bath.normalize_bath(b, 2)
+    params = [bath.bath_parameters(r) for r in raw_baths]
+    lms = bath.metric(basis, params, shared, degree, n_sites=2)
+    dt = 4.0
+    gf = bath.step_gates(basis, params, shared, dt, degree, n_sites=2, adjoint=False, metrics=lms)
+    gb = bath.step_gates(basis, params, shared, dt, degree, n_sites=2, adjoint=True, metrics=lms)
+    gf_t = [tuple(g[k] for k in range(g.shape[0])) for g in gf]
+    gb_t = [tuple(g[k] for k in range(g.shape[0])) for g in gb]
+    site_dims = tuple(tuple(int(g.shape[-1]) for _ in range(int(g.shape[0]))) for g in gf)
+
+    rho0 = np.array([[0.65, 0.2 + 0.15j], [0.2 - 0.15j, 0.35]], dtype=np.complex128)
+    o_mat = np.array([[0.4, -0.3 + 0.25j], [-0.3 - 0.25j, -0.7]], dtype=np.complex128)
+    prop = comb_1ex.make_tebd_propagator(h, n_substeps=2)
+    cap = 64
+
+    # Forward: S(+dt/2) -> B(dt) -> S(+dt/2)
+    rf = comb_1ex.canonicalize(comb_1ex.matrix_network(jnp.asarray(rho0)), exact='e0')
+    af = arm_ops.initial_arms(site_dims, 2)
+    rf = prop(rf, 0.5 * dt, 0, cap, exact='e0')
+    for s in range(2):
+        if s:
+            rf[s - 1], rf[s] = comb_1ex.shift_right(rf[s - 1], rf[s], exact='e0', prefix_sites=s)
+        ex_f = 'e0' if lms[s].trace_vec is None else lms[s].trace_vec
+        rf[s], af[s], _ = comb_1ex.update_arm(rf[s], af[s], gf_t[s], cap, exact=ex_f)
+    rf = prop(rf, 0.5 * dt, 1, cap, exact='e0')
+    rho_f = np.asarray(comb_1ex.contract_matrix(comb_1ex.output_frame(rf)))
+    lhs = float(np.real(np.trace(o_mat.conj().T @ rho_f)))
+
+    # Backward: S(-dt/2) -> B^H(dt) -> S(-dt/2)
+    rb = comb_1ex.canonicalize(comb_1ex.matrix_network(jnp.asarray(o_mat)), exact='e0')
+    ab = [arm_ops.initial_arms((site_dims[s],), 1, init_vec=lms[s].dual_init_vec)[0] for s in range(2)]
+    rb = prop(rb, -0.5 * dt, 0, cap, exact='e0')
+    for s in range(2):
+        if s:
+            rb[s - 1], rb[s] = comb_1ex.shift_right(rb[s - 1], rb[s], exact='e0', prefix_sites=s)
+        ex_b = 'e0' if lms[s].dual_trace_vec is None else lms[s].dual_trace_vec
+        rb[s], ab[s], _ = comb_1ex.update_arm(rb[s], ab[s], gb_t[s], cap, exact=ex_b)
+    rb = prop(rb, -0.5 * dt, 1, cap, exact='e0')
+
+    # Pair dual arm against primal vacuum: row_m = mode_scales[m] * (S_m e_0)
+    vac_rows = []
+    for s in range(2):
+        lm = lms[s]
+        d_s = site_dims[s][0]
+        if lm.is_ortho:
+            vac_rows.append(jnp.zeros((d_s,), dtype=jnp.float64).at[0].set(float(lm.trace_norm)))
+        elif lm.to_ortho.ndim == 2:
+            vac_rows.append(float(lm.trace_norm) * lm.to_ortho[:, 0])
+        else:
+            vac_rows.append(lm.mode_scales[0] * lm.to_ortho[0, :, 0])
+    o_b = np.asarray(comb_1ex.contract_matrix(comb_1ex.output_frame(rb, ab, vac_rows)))
+    rhs = float(np.real(np.trace(o_b.conj().T @ rho0)))
+    assert abs(lhs - rhs) < 1e-13, f'{basis}: lhs={lhs}, rhs={rhs}, diff={abs(lhs - rhs):.3e}'
+
+
+@pytest.mark.parametrize('basis,degree', [
+    ('bargmann', 4), ('wh', 4), ('wh_anchored', 4), ('fock', 4),
+])
+def test_1step_exact_adjoint_duality_comb_multi(basis, degree):
+    """Exact 1-step & 2-step adjoint duality in `comb_multi` across all 4 bases."""
+    h = np.array([[0.0, 75.0], [75.0, 130.0]], dtype=np.float64)
+    b = [
+        dict(freq=[140.0], rate=[30.0], hr=[0.09], temp=[150.0]),
+        dict(freq=[220.0], rate=[15.0], hr=[0.06], temp=[77.0]),
+    ]
+    prep = comb_multi.prepare_propagator(h, b, 3.0, degree=degree, basis=basis)
+    vac_r = comb_multi.vacuum_network(2)
+    vac_a = comb_multi.initial_arms(prep['site_dims'])
+    vac_a_bwd = [
+        arm_ops.initial_arms((dims,), 1, init_vec=lm.dual_init_vec, stacked=True)[0]
+        for dims, lm in zip(prep['site_dims'], prep['leg_metrics'])
+    ]
+    rho0 = comb_multi.kick_ket(vac_r, np.array([0.8, -0.5 + 0.3j]), create=True)
+    o0 = comb_multi.kick_ket(vac_r, np.array([0.4 + 0.2j, 0.9]), create=True)
+    for n_steps in (1, 2):
+        rf, af = comb_multi.evolve_state(
+            rho0, vac_a, h, b, n_steps, 3.0, degree=degree, arm_rank=32, back_rank=32,
+            k_exp=16, krylov_dim=12, adjoint=False, prebuilt=prep, basis=basis,
+        )
+        rb, ab = comb_multi.evolve_state(
+            o0, vac_a_bwd, h, b, n_steps, 3.0, degree=degree, arm_rank=32, back_rank=32,
+            k_exp=16, krylov_dim=12, adjoint=True, prebuilt=prep, basis=basis,
+        )
+        lhs = complex(comb_multi.comb_inner(o0, vac_a_bwd, rf, af, pair_mats=prep['pair_mats'], mode_scales=prep['mode_scales']))
+        rhs = complex(comb_multi.comb_inner(rb, ab, rho0, vac_a, pair_mats=prep['pair_mats'], mode_scales=prep['mode_scales']))
+        assert abs(lhs - rhs) < 1e-12, f'{basis} n_steps={n_steps}: {lhs} vs {rhs} (diff={abs(lhs - rhs):.3e})'
+
+
+@pytest.mark.parametrize('basis,degree', [
+    ('bargmann', 4), ('wh', 4), ('wh_anchored', 4), ('fock', 4),
+])
+@pytest.mark.parametrize('n_substeps', [1, 2, 3])
+def test_1step_exact_adjoint_duality_comb_pauli_gaussian(basis, degree, n_substeps):
+    """Exact 1-step & staggered-boundary duality in `comb_pauli` across all 4 bases and `n_substeps=1,2,3`."""
+    sub_half, sub_full = comb_pauli.strang_substeps(n_substeps, has_bath=True)
+    assert sub_full == 2 * sub_half
+    n_sites, dt = 2, 2.0
+    mpo_f = comb_pauli.build_superradiance_mpo(n_sites, 0.02, detunings=[-0.03, 0.04], j_coll=0.015, adjoint=False)
+    mpo_a = comb_pauli.build_superradiance_mpo(n_sites, 0.02, detunings=[-0.03, 0.04], j_coll=0.015, adjoint=True)
+    b = dict(freq=[150.0], rate=[30.0], hr=[0.07], temp=[100.0])
+    raw_baths, shared = bath.normalize_bath(b, n_sites)
+    params = [bath.bath_parameters(r) for r in raw_baths]
+    lms = bath.metric(basis, params, shared, degree, n_sites=n_sites)
+    gf = tuple(tuple(g[k] for k in range(g.shape[0])) for g in bath.step_gates(basis, params, shared, dt, degree, n_sites=n_sites, adjoint=False, metrics=lms))
+    gb = tuple(tuple(g[k] for k in range(g.shape[0])) for g in bath.step_gates(basis, params, shared, dt, degree, n_sites=n_sites, adjoint=True, metrics=lms))
+    site_dims = tuple(tuple(g.shape[-1] for g in sg) for sg in gf)
+    cap = 32
+    alpha = comb_pauli.pauli_alpha(n_sites)
+
+    rho0 = comb_pauli.canonicalize(comb_pauli.all_excited_roots(n_sites), exact='e0')
+    obs0 = comb_pauli.canonicalize(comb_pauli.collective_intensity_roots(n_sites), exact='e0')
+    af = arm_ops.initial_arms(site_dims, n_sites)
+    ab = arm_ops.initial_arms(site_dims, n_sites, init_vec=lms[0].dual_init_vec)
+    ex_f = 'e0' if lms[0].trace_vec is None else lms[0].trace_vec
+    ex_b = 'e0' if lms[0].dual_trace_vec is None else lms[0].dual_trace_vec
+
+    # Forward full step: S_{sub_half}(dt/2) -> B(dt) -> S_{sub_half}(dt/2)
+    rf = comb_pauli.apply_tdvp(rho0, mpo_f, 0.5 * dt, 0, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
+    rf_t, af_t, _ = comb_pauli._arm_sweep_trace(
+        tuple(rf), tuple(af), None, mpo_f, gf, None, cap, cap, 8, ex_f, 1.0, 'e0', False, alpha=alpha,
+    )
+    rf_end = comb_pauli.apply_tdvp(list(rf_t), mpo_f, 0.5 * dt, n_sites - 1, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
+    lhs = float(comb_pauli.inner_product_frames(comb_pauli.vacuum_frame(obs0), comb_pauli.vacuum_frame(rf_end)))
+
+    # Backward full step: S^H_{sub_half}(dt/2) -> B^H(dt) -> S^H_{sub_half}(dt/2)
+    rb = comb_pauli.apply_tdvp(obs0, mpo_a, 0.5 * dt, 0, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
+    rb_t, ab_t, _ = comb_pauli._arm_sweep_trace(
+        tuple(rb), tuple(ab), None, mpo_a, gb, None, cap, cap, 8, ex_b, 1.0, 'e0', False, preserve_vacuum=False, alpha=1.0,
+    )
+    rb_end = comb_pauli.apply_tdvp(list(rb_t), mpo_a, 0.5 * dt, n_sites - 1, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
+
+    # Contract dual arm against primal vacuum row_m = mode_scales[m] * (S_m e_0)
+    lm = lms[0]
+    d_loc = site_dims[0][0]
+    if lm.is_ortho:
+        row = jnp.zeros((d_loc,), dtype=jnp.float64).at[0].set(float(lm.trace_norm))
+    elif lm.to_ortho.ndim == 2:
+        row = float(lm.trace_norm) * lm.to_ortho[:, 0]
+    else:
+        row = lm.mode_scales[0] * lm.to_ortho[0, :, 0]
+    obs_frame_bwd = tuple(
+        jnp.einsum('lpib,i->lpb', rb_end[s], arm_ops.contract_arm(ab_t[s], (row,)))
+        for s in range(n_sites)
+    )
+    rhs = float(comb_pauli.inner_product_frames(obs_frame_bwd, comb_pauli.vacuum_frame(rho0)))
+    assert abs(lhs - rhs) < 1e-12, f'{basis} n_sub={n_substeps}: lhs={lhs}, rhs={rhs}, diff={abs(lhs - rhs):.3e}'
+
+
+@pytest.mark.parametrize('n_substeps', [1, 2, 3])
+def test_1step_exact_adjoint_duality_comb_pauli_coupled(n_substeps):
+    """Exact 1-step Strang adjoint duality for `comb_pauli` coupled bosonic bath across `n_substeps=1,2,3`."""
+    sub_half, _ = comb_pauli.strang_substeps(n_substeps, has_bath=True)
+    n_sites, dt = 2, 0.15
+    mpo_f = comb_pauli.build_ising_mpo(n_sites, 0.6, 0.5, h_z=0.2, adjoint=False)
+    mpo_a = comb_pauli.build_ising_mpo(n_sites, 0.6, 0.5, h_z=0.2, adjoint=True)
+    omega = np.array([[0.8, 0.15], [0.15, 1.2]], dtype=np.complex128)
+    ell = np.array([[0.25, 0.3]], dtype=np.complex128)
+    gamma = ell.conj().T @ ell
+    c_vec = np.array([0.2, -0.1], dtype=np.complex128)
+    built = bath.build_coupled_mpos(omega, gamma, c_vec, (2, 2), eig_vals=(-1.0, +1.0))
+
+    rho0 = comb_pauli.canonicalize(comb_pauli.all_polarized_roots(n_sites), exact='e0')
+    obs0 = comb_pauli.canonicalize(comb_pauli.nn_sz_sz_roots(n_sites), exact='e0')
+    cap = 16
+    alpha = comb_pauli.pauli_alpha(n_sites)
+
+    # Forward
+    rf = comb_pauli.apply_tdvp(rho0, mpo_f, 0.5 * dt, 0, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
+    af = [tuple(v[None, :, None] for v in built['v_vac']) for _ in range(n_sites)]
+    for s in range(n_sites):
+        if s:
+            rf[s - 1], rf[s] = comb_pauli.shift_right(rf[s - 1], rf[s], exact='e0')
+        rf[s], af[s], _ = comb_pauli.update_coupled_arm(
+            rf[s], af[s], built['mpos'], built['t_vecs'], dt, cap=cap, tdvp_cap=cap, krylov_dim=14, alpha=alpha,
+        )
+    rf = comb_pauli.apply_tdvp(rf, mpo_f, 0.5 * dt, n_sites - 1, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
+    lhs = float(comb_pauli.inner_product_frames(comb_pauli.vacuum_frame(obs0), comb_pauli.vacuum_frame(rf)))
+
+    # Backward
+    rb = comb_pauli.apply_tdvp(obs0, mpo_a, 0.5 * dt, 0, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
+    ab = [tuple(e[None, :, None] for e in built['e_ids']) for _ in range(n_sites)]
+    for s in range(n_sites):
+        if s:
+            rb[s - 1], rb[s] = comb_pauli.shift_right(rb[s - 1], rb[s], exact='e0')
+        rb[s], ab[s], _ = comb_pauli.update_coupled_arm(
+            rb[s], ab[s], built['adj_mpos'], built['adj_t_vecs'], dt, cap=cap, tdvp_cap=cap, krylov_dim=14, alpha=1.0,
+        )
+    rb = comb_pauli.apply_tdvp(rb, mpo_a, 0.5 * dt, n_sites - 1, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
+    scale_prod = float(np.prod(built['scales']))
+    obs_frame_bwd = tuple(
+        jnp.einsum('lpib,i->lpb', rb[s], scale_prod * arm_ops.contract_arm(ab[s], built['v_vac']))
+        for s in range(n_sites)
+    )
+    rhs = float(comb_pauli.inner_product_frames(obs_frame_bwd, comb_pauli.vacuum_frame(rho0)))
+    assert abs(lhs - rhs) < 1e-12, f'coupled n_sub={n_substeps}: lhs={lhs}, rhs={rhs}, diff={abs(lhs - rhs):.3e}'
+
+
+# ---------------------------------------------------------------------------
+# 2. Long-chain scale invariance (M=100 fock/wh_anchored di=0,1 & N=160 Pauli)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('basis,degree', [('fock', 5), ('wh_anchored', 8)])
+def test_long_chain_m100_scale_invariance_di0_and_di1(basis, degree):
+    """M=100 thermal bath modes stay O(1) at every bond for both di=0 and di=1 (no nb^M or ||c_th||^M drift)."""
+    m_modes = 100
+    freqs = np.linspace(40.0, 1500.0, m_modes)
+    rates = np.full(m_modes, 40.0)
+    hrs = np.full(m_modes, 0.01)
+    temps = np.full(m_modes, 300.0)
+    params = bath.bath_parameters(jnp.asarray([freqs, rates, hrs, temps], dtype=jnp.float64))
+    h2 = jnp.asarray([[0.0, 70.0], [70.0, 120.0]], dtype=jnp.float64)
+    rho0 = jnp.diag(jnp.asarray([1.0, 0.0], dtype=jnp.complex128))
+
+    for adjoint in (True, False):
+        fut = comb_1ex.build_future(
+            h2, [params], True, 4.0, degree=degree, observables=1, max_lags=3,
+            stop_tol=0.0, dual_arm_rank=4, dual_back_rank=4, bundle_rank=4,
+            basis=basis, adjoint=adjoint,
+            initial=(None if adjoint else [comb_1ex.matrix_network(rho0)]),
+        )
+        _, heads = fut['bundles'][0]
+        for idx in (0, 50, m_modes - 1):
+            nrm = float(jnp.linalg.norm(heads[idx]))
+            assert np.isfinite(nrm) and 1e-3 < nrm < 1e3, (
+                f'{basis} adjoint={adjoint} bond {idx}: head norm={nrm:.3e}'
+            )
+
+
+@pytest.mark.parametrize('n_sites', [64, 160])
+def test_long_chain_pauli_compress_backbone_z_string_finite(n_sites):
+    r"""`comb_pauli.compress_backbone` on Z^{\otimes N} stays finite and O(1) at N=64 and N=160."""
+    pm = comb_pauli.pauli_metric(n_sites)
+    z_core = jnp.zeros((1, 1, 4, 1, 1), dtype=jnp.float64).at[0, 0, 3, 0, 0].set(1.0)
+    proj = [z_core for _ in range(n_sites)]
+    bt_t, bh_t = comb_pauli.compress_backbone(proj, cap=4, seed=0, metric=pm, adjoint_guide=False)
+    for s in (1, n_sites // 2, n_sites - 1):
+        assert jnp.all(jnp.isfinite(bt_t[s])) and jnp.all(jnp.isfinite(bh_t[s]))
+        h_nrm = float(jnp.linalg.norm(bh_t[s]))
+        assert 1e-3 < h_nrm < 1e3, f'N={n_sites} site={s}: head norm={h_nrm:.3e}'
+
+
+# ---------------------------------------------------------------------------
+# 3. Gauge, constant, zero-signal, JIT duplicate, save_steps, and API guards
+# ---------------------------------------------------------------------------
+
+def test_pauli_global_identity_stripping_invariance():
+    """Adding `+4 I` to a Pauli observable does not change stripped samples or `solve_manybody` trajectory."""
+    n_sites = 4
+    zz = comb_pauli.nn_sz_sz_roots(n_sites)
+    # Build ZZ + 4 * I^{\otimes N}
+    zz_plus_4i = []
+    for s, r in enumerate(zz):
+        bl, dp, ba, br = r.shape
+        if s == 0:
+            ext = jnp.zeros((bl, dp, ba, br + 1)).at[:, :, :, :br].set(r).at[0, 0, 0, br].set(4.0)
+        elif s == n_sites - 1:
+            ext = jnp.zeros((bl + 1, dp, ba, br)).at[:bl, :, :, :].set(r).at[bl, 0, 0, 0].set(1.0)
+        else:
+            ext = jnp.zeros((bl + 1, dp, ba, br + 1)).at[:bl, :, :, :br].set(r).at[bl, 0, 0, br].set(1.0)
+        zz_plus_4i.append(ext)
+
+    stripped = comb_pauli.strip_global_identity(zz_plus_4i)
+    assert abs(float(comb_pauli.trace_frame(comb_pauli.vacuum_frame(stripped)))) < 1e-13
+    nrm_orig = float(comb_pauli.inner_product_frames(comb_pauli.vacuum_frame(zz), comb_pauli.vacuum_frame(zz)))
+    nrm_str = float(comb_pauli.inner_product_frames(comb_pauli.vacuum_frame(stripped), comb_pauli.vacuum_frame(stripped)))
+    cross = float(comb_pauli.inner_product_frames(comb_pauli.vacuum_frame(zz), comb_pauli.vacuum_frame(stripped)))
+    assert abs(nrm_str - nrm_orig) < 1e-12 and abs(cross - nrm_orig) < 1e-12
+
+    mpo_f = comb_pauli.build_superradiance_mpo(n_sites, 0.02, adjoint=False)
+    mpo_a = comb_pauli.build_superradiance_mpo(n_sites, 0.02, adjoint=True)
+    init = comb_pauli.all_excited_roots(n_sites)
+    kw = dict(t_max=12.0, step=4.0, observe=comb_pauli.observe_superradiance,
+              back_rank=4, observability='full', dual_back_rank=6, backbone_bundle_rank=6, max_lags=4)
+    _, (_, _, nex1, ldl1), _ = solve_manybody(mpo_f, mpo_a, init, observables=[zz], **kw)
+    _, (_, _, nex2, ldl2), _ = solve_manybody(mpo_f, mpo_a, init, observables=[zz_plus_4i], **kw)
+    assert float(np.max(np.abs(nex1 - nex2))) < 1e-12
+    assert float(np.max(np.abs(ldl1 - ldl2))) < 1e-12
+
+
+def test_bt_cut_zero_signal_rotation_and_jit_duplicate_exact():
+    """Zero-signal orthogonal rotation is not amplified by `_weighted_frame`, and JIT duplicate exact matches eager."""
+    rng = np.random.default_rng(17)
+    u_rot, _ = np.linalg.qr(rng.standard_normal((6, 6)))
+    u_rot = jnp.asarray(u_rot)
+    # Signal lives purely in columns 0..2; weight lives purely in columns 3..5 => M W^H == 0 exactly.
+    m_base = jnp.zeros((4, 6), dtype=jnp.float64).at[:, :3].set(jnp.asarray(rng.standard_normal((4, 3))))
+    w_base = jnp.zeros((3, 6), dtype=jnp.float64).at[:, 3:].set(jnp.asarray(rng.standard_normal((3, 3))))
+    m_rot = m_base @ u_rot.T
+    w_rot = w_base @ u_rot.T
+    l_unw, q_unw = bt.cut(m_rot, cap=2, exact=None, weight=None)
+    l_wt, q_wt = bt.cut(m_rot, cap=2, exact=None, weight=w_rot)
+    assert float(jnp.linalg.norm(l_wt @ q_wt - l_unw @ q_unw)) < 1e-12
+
+    # Duplicate exact rows under jax.jit match eager mode
+    m_dup = jnp.diag(jnp.asarray([4.0, 0.0, 3.0], dtype=jnp.float64))
+    ex_dup = jnp.asarray([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=jnp.float64)
+    cut_jit = jax.jit(bt.cut, static_argnames=('cap', 'pad'))
+    lj, qj = cut_jit(m_dup, 2, exact=ex_dup, pad=True)
+    assert float(jnp.linalg.norm(qj @ qj.conj().T - jnp.eye(2))) < 1e-13
+    assert float(jnp.linalg.norm(lj @ qj - m_dup)) < 1e-13
+
+
+def test_2des_save_steps_invariance_and_wh_odd_degree_guard():
+    """Saving extra t2 slices does not perturb `solve_2des`, and odd WH degree is rejected in 2DES."""
+    h = np.array([[0.0, 80.0], [80.0, 140.0]], dtype=np.float64)
+    b = dict(freq=[160.0], rate=[35.0], hr=[0.09], temp=[300.0])
+    mu = np.array([1.0, 0.6])
+    for bs in (1, 4):
+        _, _, _, r_end, _ = solve_2des(
+            h, b, mu, 2, 3, 2, 2.0, degree=4, arm_rank=8, back_rank=8,
+            observability='full', dual_iters=0, t2_save=[3], t1_batch_size=bs,
+        )
+        _, _, _, r_all, _ = solve_2des(
+            h, b, mu, 2, 3, 2, 2.0, degree=4, arm_rank=8, back_rank=8,
+            observability='full', dual_iters=0, t2_save=[0, 1, 2, 3], t1_batch_size=bs,
+        )
+        for k in r_end:
+            assert float(np.max(np.abs(r_end[k][:, 0, :] - r_all[k][:, 3, :]))) < 1e-14
+
+    with pytest.raises(ValueError, match='even degree'):
+        linear_absorption(h, b, mu, 1, 2.0, degree=5, basis='wh')
+    with pytest.raises(ValueError, match='even degree'):
+        solve_2des(h, b, mu, 1, 1, 1, 2.0, degree=5, basis='wh_anchored')
+
+
+def test_bath_design_near_vacuum_consistency_and_esprit_signature():
+    """Near-vacuum `fit_unified_thermal_cptp` reports exact loss & cleared `u_gauge` for its returned model."""
+    import inspect
+    assert 'svd_oversample' not in inspect.signature(bath_design.esprit_rational).parameters
+
+    ws = np.linspace(0.05, 5.0, 200)
+    sw = 0.25 * ws * np.exp(-ws)
+    ts = np.linspace(0.0, 6.0, 61)
+    temp = 1e-3  # near-zero temperature -> n_bars ~ 0 triggers KYP near-vacuum branch
+    c_target = np.array([np.trapezoid(sw * np.exp(-1j * ws * t), ws) / np.pi for t in ts])
+    res = bath_design.fit_unified_thermal_cptp(
+        ts, c_target, 2, ws_spec=ws, sw_target=sw, temp=temp,
+        spec_weight=0.5, kms_weight=0.0, comp_weight=0.0, maxiter=5,
+    )
+    assert float(np.linalg.norm(res['gamma_up'])) == 0.0
+    assert res['u_gauge'] is None
+    c_ret = bath_design.bath_bcf(res['omega'], res['gamma_dn'], res['c'], ts)
+    c_scale = float(np.max(np.abs(c_target)))
+    sw_scale = float(np.max(np.abs(sw)))
+    sw_ret = bath_design.bath_spectrum(res['omega'], res['gamma_dn'], res['c'], ws)
+    expected_loss = (
+        float(np.mean(np.abs(c_ret - c_target) ** 2) / (c_scale ** 2))
+        + 0.5 * float(np.mean(((sw_ret - sw) / sw_scale) ** 2))
+    )
+    assert abs(res['loss'] - expected_loss) < 1e-12
+
+
+# ---------------------------------------------------------------------------
+# 4. Optical target, cross-peak R2/R3, complex dipole, and SO(3) rotation parity
+# ---------------------------------------------------------------------------
+
+def test_2des_cross_peak_r2_r3_complex_dipoles_and_so3_rotation():
+    """Cross-peak R2 & ESA-only R3 build valid t1 targets and match exact dense oracle; complex dipoles & SO(3) hold."""
+    from tests.test_spectroscopy import _fock_oracle_3site
+
+    h = np.array([[0.0, 85.0], [85.0, 140.0]], dtype=np.float64)
+    b = dict(freq=[180.0], rate=[40.0], hr=[0.09], temp=[300.0])
+    # Orthogonal pump (site 0) and probe (site 1) dipoles -> pure cross-peak
+    dips = (np.array([1.0, 0.0]), np.array([1.0, 0.0]), np.array([0.0, 1.0]), np.array([0.0, 1.0]))
+    dt, n1, n2, n3 = 2.0, 2, 1, 2
+    _, r_ref = _fock_oracle_3site(h, b, dips, np.arange(n1 + 1) * dt, np.arange(n2 + 1) * dt, np.arange(n3 + 1) * dt, n_fock=6)
+
+    # Cross-peak R2-only and ESA-only R3-only match exact oracle (amplitude & phase) and scalar == batch
+    for pws in (('R2',), ('R3',)):
+        _, _, _, r1, _ = solve_2des(
+            h, b, dips, n1, n2, n3, dt, frame_freq=0.0, degree=6, arm_rank=12, back_rank=12,
+            observability='full', dual_iters=1, pathways=pws, t1_batch_size=1,
+        )
+        _, _, _, r4, _ = solve_2des(
+            h, b, dips, n1, n2, n3, dt, frame_freq=0.0, degree=6, arm_rank=12, back_rank=12,
+            observability='full', dual_iters=1, pathways=pws, t1_batch_size=4,
+        )
+        k = pws[0]
+        assert float(np.max(np.abs(r1[k] - r_ref[k]))) < 1e-3, f'cross-peak {k} err vs oracle'
+        assert float(np.max(np.abs(r1[k] - r4[k]))) < 1e-12, f'cross-peak {k} scalar vs batch'
+
+    # Complex dipoles `i * vecs` match `vecs` in isotropic_linear & isotropic_2des, and nonzero-time SO(3) invariance holds
+    vecs = np.array([[1.0, 0.25, -0.35], [-0.3, 0.85, 0.5]], dtype=np.float64)
+    _, c_re, _ = isotropic_linear(h, b, vecs, 2, 2.0, degree=4, arm_rank=8, back_rank=8, observability='trace')
+    _, c_im, _ = isotropic_linear(h, b, 1j * vecs, 2, 2.0, degree=4, arm_rank=8, back_rank=8, observability='trace')
+    assert float(np.max(np.abs(c_re - c_im))) < 1e-12
+
+    # Nonzero-time SO(3) rotational invariance on a random proper rotation R in SO(3)
+    rng = np.random.default_rng(123)
+    q_rot, _ = np.linalg.qr(rng.standard_normal((3, 3)))
+    if np.linalg.det(q_rot) < 0:
+        q_rot[:, 0] *= -1.0
+    vecs_rot = vecs @ q_rot.T
+    kw_iso = dict(degree=4, arm_rank=8, back_rank=8, observability='trace', pathways=('R1', 'R2', 'R3'))
+    for pol in ('parallel', 'magic_angle', 'cross'):
+        _, _, _, r_re, _ = isotropic_2des(h, b, vecs, 1, 1, 1, 2.0, polarization=pol, **kw_iso)
+        _, _, _, r_im, _ = isotropic_2des(h, b, 1j * vecs, 1, 1, 1, 2.0, polarization=pol, **kw_iso)
+        _, _, _, r_rt, _ = isotropic_2des(h, b, vecs_rot, 1, 1, 1, 2.0, polarization=pol, **kw_iso)
+        for k in ('R1', 'R2', 'R3'):
+            assert float(np.max(np.abs(r_re[k] - r_im[k]))) < 1e-11, f'complex dipole mismatch {pol} {k}'
+            assert float(np.max(np.abs(r_re[k] - r_rt[k]))) < 1e-11, f'SO(3) mismatch {pol} {k}'
+
+
+# ---------------------------------------------------------------------------
+# 5. Exact vs randomized square-root offline compression tests
+# ---------------------------------------------------------------------------
+
+def test_sketch_basis_sqrt_svd_exact_and_randomized():
+    """Exact square-root SVD resolves sigma=1e-11 without X^H X squaring; randomized path bounds excess error."""
+    rng = np.random.default_rng(77)
+    u_q, _ = np.linalg.qr(rng.standard_normal((12, 12)))
+    v_q, _ = np.linalg.qr(rng.standard_normal((20, 12)))
+    s_vals = np.array([1.0, 1e-5, 1e-11, 1e-13] + [0.0] * 8)
+    x_mat = (u_q * s_vals[None, :]) @ v_q.T
+    # Pack as (terms=3, bond=4, cols=20) with identity left_gram
+    tails = jnp.asarray(x_mat.reshape(3, 4, 20))
+    lg = jnp.broadcast_to(jnp.eye(4, dtype=jnp.float64), (3, 4, 4))
+
+    # Exact path recovers sigma=1e-11 (impossible with X^H X normal equations in float64)
+    basis_ex, head_ex, _ = bt.sketch_basis(tails, lg, cap=3, exact=True)
+    res_ex = float(np.linalg.norm(x_mat - (x_mat @ np.asarray(basis_ex).T) @ np.asarray(basis_ex), ord=2))
+    assert abs(res_ex - 1e-13) < 1e-14
+    assert abs(float(head_ex[2, 2]) - 1e-11) < 1e-14
+
+    # Randomized path on a larger smooth-spectrum matrix achieves near-optimal spectral residual
+    u_big, _ = np.linalg.qr(rng.standard_normal((60, 60)))
+    v_big, _ = np.linalg.qr(rng.standard_normal((80, 60)))
+    sv_big = np.geomspace(1.0, 1e-8, 60)
+    x_big = (u_big * sv_big[None, :]) @ v_big.T
+    tails_b = jnp.asarray(x_big.reshape(10, 6, 80))
+    lg_b = jnp.broadcast_to(jnp.eye(6, dtype=jnp.float64), (10, 6, 6))
+    basis_rnd, _, _ = bt.sketch_basis(tails_b, lg_b, cap=12, key=jax.random.key(0), exact=False)
+    res_rnd = float(np.linalg.norm(x_big - (x_big @ np.asarray(basis_rnd).T) @ np.asarray(basis_rnd), ord=2))
+    assert res_rnd < 5.0 * sv_big[12]

@@ -78,7 +78,7 @@ def bath_spectrum(omega, gamma, c, ws):
     return _schur_resolvent_quad(a, c, c, np.asarray(ws, dtype=np.float64))
 
 
-def esprit_rational(ts, c_vals, m, svd_oversample=None):
+def esprit_rational(ts, c_vals, m):
     """ESPRIT (Hankel shift-invariance) rational fit C(t) ~= sum_k w_k exp(lam_k t)."""
     ts = np.asarray(ts, dtype=np.float64)
     c_vals = np.asarray(c_vals, dtype=np.complex128)
@@ -805,7 +805,8 @@ def fit_unified_thermal_cptp(
     k_free = m - n_zero
     g_tail = float(np.abs(init_ml['ell'][0, -1]) ** 2)
     w_ref = max(float(diag0[-1]), 1e-2)
-    n_b_ref = 1.0 / max(np.expm1(w_ref / max(float(temp), 1e-9)), 1e-6) if temp > 0 else 0.0
+    x_ref = min(w_ref / max(float(temp), 1e-9), 700.0) if temp > 0 else 700.0
+    n_b_ref = 1.0 / max(np.expm1(x_ref), 1e-6) if temp > 0 else 0.0
     l_net0 = np.zeros((r_net, k_free), dtype=np.complex128)
     l_net0[0, -1] = np.sqrt(g_tail)
     l_up0 = np.zeros((r_up, k_free), dtype=np.complex128)
@@ -891,19 +892,38 @@ def fit_unified_thermal_cptp(
         np.asarray(x) for x in _unpack_unified_thermal(jnp.asarray(best_x), m, r_net=r_net, r_up=r_up, rolloff=rolloff)
     ]
     om_u, g_dn_u, g_up_u, c_u, n_bars, u_mat = thermal_natural_gauge(om, g_dn, g_up, c_v)
+    returned_loss = best_f
     # In the effective-vacuum limit (n_bars ~ 0), apply exact ordqz Willems Y_min to minimize Tr(P_mode)!
+    # Because zeroing Gamma_up and applying non-unitary KYP produces a distinct realization, clear `u_gauge`
+    # and recompute `loss` directly on the actually returned model.
     if float(np.max(n_bars)) <= 1e-5:
         try:
             kyp = kyp_willems(-1j * om_u - 0.5 * (g_dn_u - g_up_u), c_u, c_u, eps=1e-12)
-            om_u, g_dn_u, c_u, _, u_kyp = unitary_gauge(kyp['omega'], kyp['gamma'], kyp['c'], kyp['ell'], gauge='natural')
+            om_u, g_dn_u, c_u, _, _ = unitary_gauge(kyp['omega'], kyp['gamma'], kyp['c'], kyp['ell'], gauge='natural')
             g_up_u = np.zeros_like(g_dn_u)
             n_bars = np.zeros(m, dtype=np.float64)
+            u_mat = None
+            c_ret = bath_bcf(om_u, g_dn_u, c_u, ts)
+            diff_c = c_ret - c_target
+            loss_ret = float(np.mean((diff_c.conj() * diff_c).real) / (c_scale * c_scale))
+            sw_ret = bath_spectrum(om_u, g_dn_u, c_u, ws_np)
+            ww_norm = ww_np / max(float(np.mean(ww_np)), 1e-30)
+            loss_ret += float(spec_weight * np.mean(ww_norm * ((sw_ret - sw_np) / sw_scale) ** 2))
+            if use_kms:
+                s_pos = np.maximum(bath_spectrum(om_u, g_dn_u, c_u, w_kms_np), 1e-18 * sw_scale)
+                s_neg = np.maximum(bath_spectrum(om_u, g_dn_u, c_u, -w_kms_np), 1e-18 * sw_scale)
+                loss_ret += float(kms_weight * np.mean((np.log(s_neg / s_pos) - (-w_kms_np / float(temp))) ** 2))
+            if comp_weight > 0.0:
+                a_ret = -1j * om_u - 0.5 * g_dn_u
+                p_ret = solve_continuous_lyapunov(a_ret, -np.outer(c_u, c_u.conj()))
+                loss_ret += float(comp_weight * np.real(np.trace(p_ret)))
+            returned_loss = loss_ret
         except ValueError:
             pass
     return dict(
         omega=om_u, gamma_dn=g_dn_u, gamma_up=g_up_u, c=c_u, n_bars=n_bars,
         omega_lanczos=om, gamma_dn_lanczos=g_dn, gamma_up_lanczos=g_up, c_lanczos=c_v,
-        u_gauge=u_mat, loss=best_f, rolloff=rolloff,
+        u_gauge=u_mat, loss=returned_loss, rolloff=rolloff,
     )
 
 

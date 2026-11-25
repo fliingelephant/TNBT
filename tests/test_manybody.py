@@ -461,9 +461,11 @@ def test_manybody_complex_exciton_observer_and_backbone_metric_invariance():
     s2_pulled = jnp.einsum('qp,tlqab->tlpab', s_rel, proj[2]).reshape(2, 2, -1)
     g_exact = jnp.einsum('tac,tad->cd', s2_pulled, jnp.einsum('tab,tbd->tad', lg2, s2_pulled))
     w_got = (bh_d[2] @ bt_d[2].reshape(bt_d[2].shape[0], -1))
-    assert float(jnp.max(jnp.abs(w_got.T @ w_got - g_exact))) < 1e-12 * float(jnp.max(jnp.abs(g_exact)))
+    g_got = w_got.T @ w_got
+    assert float(jnp.max(jnp.abs(g_got / jnp.linalg.norm(g_got) - g_exact / jnp.linalg.norm(g_exact)))) < 1e-12
     bt_p, bh_p = comb_pauli.compress_backbone(proj, cap=16, seed=0, metric=pm, adjoint_guide=True)
     s2_p = p_ortho[2].reshape(2, 2, -1)
     g_exact_p = jnp.einsum('tac,tad->cd', s2_p, jnp.einsum('tab,tbd->tad', lg2, s2_p))
     w_got_p = (bh_p[2] @ bt_p[2].reshape(bt_p[2].shape[0], -1))
-    assert float(jnp.max(jnp.abs(w_got_p.T @ w_got_p - g_exact_p))) < 1e-12 * float(jnp.max(jnp.abs(g_exact_p)))
+    g_got_p = w_got_p.T @ w_got_p
+    assert float(jnp.max(jnp.abs(g_got_p / jnp.linalg.norm(g_got_p) - g_exact_p / jnp.linalg.norm(g_exact_p)))) < 1e-12

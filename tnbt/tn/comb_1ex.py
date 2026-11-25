@@ -1363,7 +1363,7 @@ def build_future(
         basis, site_params if custom_gates is None else None, shared_bath, degree,
         n_sites=n_sites, custom_metric=custom_metric,
     )
-    t_norms = [float(lm.trace_norm) for lm in leg_metrics]
+    t_norms = [lm.mode_scales for lm in leg_metrics]
     init_vecs = [lm.dual_init_vec if adjoint else None for lm in leg_metrics]
     trace_vecs = [lm.dual_trace_vec if adjoint else lm.trace_vec for lm in leg_metrics]
     arm_exacts = ['e0' if tv is None else tv for tv in trace_vecs]
@@ -1392,6 +1392,7 @@ def build_future(
                  else [observable(jax.random.key(seed + idx), n_sites) for idx in range(observables)])
 
     site_idx = [jnp.asarray(s, dtype=jnp.int64) for s in range(n_sites)]
+    has_bath = any(m > 0 for m in mode_counts)
     for net0 in init_nets:
         roots = canonicalize(net0, exact='e0')
         arms = [
@@ -1399,6 +1400,9 @@ def build_future(
             for s in range(n_sites)
         ]
         roots = pad_roots(roots, dual_arm_rank, dual_back_rank, site_dims, exact='e0')
+        if has_bath:
+            # Opening Strang half-step aligns backward/pilot lags with the forward staggered cut boundary.
+            roots = propagator(roots, 0.5 * dt_signed, 0, dual_back_rank, exact='e0')
         arm_transfers = (
             [jnp.zeros(
                 (g_bundles[s][0][0].shape[0] if (g_bundles is not None and g_bundles[s] is not None) else 0,

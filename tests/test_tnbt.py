@@ -651,7 +651,7 @@ def test_custom_gates_full_bt_identity():
             _, r_ref, _ = solve(case, **kw)
             _, r_got, _ = solve(case, **kw, custom_gates=(gf, gb))
             diff = float(np.max(np.abs(r_got - r_ref)))
-            tol = 1e-13 if name == 'tebd' else 5e-5
+            tol = 1e-14 if name == 'tebd' else 5e-5
             assert diff < tol, f'{name} {obs}: custom_gates diff={diff:.3e}'
 
 

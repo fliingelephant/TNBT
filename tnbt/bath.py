@@ -339,14 +339,18 @@ def fock_mode_gates(parameters, duration_fs, degree=5, adjoint=False):
 
 @partial(jax.jit, static_argnames=('degree',))
 def fock_to_ortho(parameters, degree=5):
-    """Metric transform `(S, S_inv)` mapping thermal-anchored Fock `c` to trace-normalized IdTr `g = S c`."""
+    """Physical Hilbert-Schmidt transform `(S, S_inv)` mapping thermal-anchored Fock `c` to IdTr `g = S c`.
+
+    Each mode is scaled by `1 / ||c_th||` so `||S e_0|| == 1` at every temperature (preventing both
+    `nb^{M/2}` blowup and `Tr(rho_th^2)^{M/2}` underflow in primal->dual passes), while
+    `S^{-H} e_0 = (sqrt(nb) * ||c_th||) e_0` derives per-mode `mode_scales` via `LocalMetric`.
+    """
     nb = degree
     d = nb * nb
     u_dag = jnp.asarray(fock_hermitian_basis(nb)).conj().T
     diag_idx = jnp.arange(nb) * nb + jnp.arange(nb)
     diag_to_idtr = u_dag[:, diag_idx].real
     sqrt_nb = jnp.sqrt(jnp.asarray(float(nb), dtype=jnp.float64))
-    inv_sqrt_nb = jnp.reciprocal(sqrt_nb)
     eye_d = jnp.eye(d, dtype=jnp.float64)
     ns = jnp.arange(nb, dtype=jnp.float64)
 
@@ -357,11 +361,30 @@ def fock_to_ortho(parameters, degree=5):
         pops = jnp.where(ns == 0.0, 1.0, jnp.power(jnp.where(r > 0.0, r, 1.0), ns) * (r > 0.0))
         pops = pops / jnp.sum(pops)
         c_th = diag_to_idtr @ pops
-        s_mat = (sqrt_nb * eye_d).at[:, 0].set(sqrt_nb * c_th)
-        s_inv = (inv_sqrt_nb * eye_d).at[0, 0].set(1.0).at[1:, 0].set(-c_th[1:])
+        c_norm = jnp.linalg.norm(c_th)
+        s_mat = eye_d.at[:, 0].set(c_th) / c_norm
+        s_inv = eye_d.at[0, 0].set(sqrt_nb).at[1:, 0].set(-sqrt_nb * c_th[1:]) * c_norm
         return s_mat, s_inv
 
     return lax.map(one_mode, parameters)
+
+
+def wh_anchored_to_ortho(degree=6):
+    """Exact WH Hilbert-Schmidt transform `(S, S_inv)` mapping `wh_anchored` `c` to trace-aligned WH `g = Q S_ta c`.
+
+    `Q` is the orthogonal Householder reflection mapping `t_wh / ||t_wh|| -> e_0`, so `S^T S == S_ta^T S_ta`
+    (exact WH Hilbert-Schmidt inner product), `||S e_0|| == 1`, `dual_init_vec == e_0` (exact fixed point of
+    `G_dual`), and `||t_wh|| * (S e_0)[0] == 1` — preventing both `||t_wh||^M` blowup and `||t_wh||^{-M}` collapse.
+    """
+    t_wh = wh_trace_vector(degree)
+    d = t_wh.shape[0]
+    u = t_wh / jnp.linalg.norm(t_wh)
+    e0 = jnp.zeros(d, dtype=jnp.float64).at[0].set(1.0)
+    v = u + e0
+    q_rot = -(jnp.eye(d, dtype=jnp.float64) - 2.0 * jnp.outer(v, v) / jnp.dot(v, v))
+    s_ta = jnp.eye(d, dtype=jnp.float64).at[0, 1:].set(-t_wh[1:])
+    si_ta = jnp.eye(d, dtype=jnp.float64).at[0, 1:].set(t_wh[1:])
+    return q_rot @ s_ta, si_ta @ q_rot.T
 
 
 @partial(jax.jit, static_argnames=('degree',))
@@ -427,9 +450,14 @@ def metric(basis, site_params, shared_bath, degree, *, n_sites=None, custom_metr
             s_arg, si_arg = custom_metric
             return [bt.LocalMetric(to_ortho=s_arg, from_ortho=si_arg)] * n_sites
         return list(custom_metric)
+    if basis in ('wh', 'wh_anchored') and degree % 2 != 0:
+        raise ValueError(f"basis={basis!r} requires an even degree for exact trace preservation, got {degree}.")
     if basis == 'wh':
         t_vec = wh_trace_vector(degree)
         return [bt.LocalMetric(trace_vec=t_vec)] * n_sites
+    if basis == 'wh_anchored':
+        s_mat, s_inv = wh_anchored_to_ortho(degree)
+        return [bt.LocalMetric(to_ortho=s_mat, from_ortho=s_inv)] * n_sites
     if basis == 'fock' and site_params is not None:
         if shared_bath:
             s0, si0 = fock_to_ortho(site_params[0], degree)

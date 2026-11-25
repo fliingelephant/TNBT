@@ -272,12 +272,12 @@ def leave_arm(root, factors, centers, charges):
     return out
 
 
-def update_arm(root, arm, gates, cap=16, *, bundle=None, heads=None, exact='e0'):
+def update_arm(root, arm, gates, cap=16, *, bundle=None, heads=None, exact='e0', bundle_scale=1.0):
     charges = tuple(sorted({_local_charge(l, r) for l, r in root}))
     factors, centers = enter_arm(root, charges)
     centers, updated, transfer = arm_ops.advance_gaussian_arm_complex(
         centers, arm, gates, charges, cap,
-        bundle=bundle, heads=heads, exact=exact,
+        bundle=bundle, heads=heads, exact=exact, bundle_scale=bundle_scale,
     )
     return leave_arm(root, factors, centers, charges), updated, transfer
 
@@ -731,15 +731,17 @@ def _arm_overlap(bra_arm, ket_arm, metric_mats=None, mode_scale=1.0):
     if bra_arm.shape[0] == 0:
         return jnp.zeros((bra_arm.shape[1], ket_arm.shape[1]), dtype=jnp.complex128).at[0, 0].set(1.0)
     if metric_mats is not None:
-        ket_arm = jnp.einsum('mpq,mlqr->mlpr', metric_mats, ket_arm)
+        sub = 'pq,mlqr->mlpr' if metric_mats.ndim == 2 else 'mpq,mlqr->mlpr'
+        ket_arm = jnp.einsum(sub, metric_mats, ket_arm)
+    sc_arr = jnp.broadcast_to(jnp.asarray(mode_scale, dtype=jnp.float64), (bra_arm.shape[0],))
     ov = jnp.zeros((bra_arm.shape[1], ket_arm.shape[1]), dtype=jnp.complex128).at[0, 0].set(1.0)
 
     def step(carry, data):
-        b_t, k_t = data
+        b_t, k_t, sc = data
         val = jnp.einsum('bdk,adk->ba', b_t.conj(), jnp.einsum('adr,kr->adk', k_t, carry))
-        return mode_scale * val, None
+        return sc * val, None
 
-    ov, _ = lax.scan(step, ov, (bra_arm, ket_arm), reverse=True)
+    ov, _ = lax.scan(step, ov, (bra_arm, ket_arm, sc_arr), reverse=True)
     return ov
 
 
@@ -748,7 +750,7 @@ def comb_inner(bra_roots, bra_arms, ket_roots, ket_arms, pair_mats=None, mode_sc
     env = {(0, 0): jnp.ones((1, 1), dtype=jnp.complex128)}
     for s in range(n):
         m_mats = None if (pair_mats is None or pair_mats[s] is None) else pair_mats[s]
-        sc = 1.0 if mode_scales is None else float(mode_scales[s])
+        sc = 1.0 if mode_scales is None else mode_scales[s]
         arm_ov = _arm_overlap(bra_arms[s], ket_arms[s], m_mats, mode_scale=sc)
         nxt = {}
         for (l, r), k_core in ket_roots[s].items():
@@ -793,15 +795,17 @@ def prepare_bra_batch(state_list, pair_mats=None, mode_scales=None):
         roots_batch.append(r_site)
 
         m_adj = None if (pair_mats is None or pair_mats[s] is None) else pair_mats[s].conj().swapaxes(-1, -2)
-        sc = 1.0 if mode_scales is None else float(mode_scales[s])
+        sc = None if mode_scales is None else mode_scales[s]
         a_list = []
         for _, arms in state_list:
             padded = bt.pad_chain(arms[s], arm_b[s])
             if padded.shape[0] > 0:
                 if m_adj is not None:
-                    padded = jnp.einsum('mpq,mlqr->mlpr', m_adj, padded)
-                if sc != 1.0:
-                    padded = padded * sc
+                    sub = 'pq,mlqr->mlpr' if m_adj.ndim == 2 else 'mpq,mlqr->mlpr'
+                    padded = jnp.einsum(sub, m_adj, padded)
+                if sc is not None:
+                    sc_arr = jnp.asarray(sc, dtype=jnp.float64)
+                    padded = padded * (sc_arr[:, None, None, None] if sc_arr.ndim == 1 else sc_arr)
             a_list.append(padded)
         arms_batch.append(jnp.stack(a_list, axis=1))
     return tuple(roots_batch), tuple(arms_batch)
@@ -898,37 +902,37 @@ def _v_arm_ops(charges, cap, weighted, exact_mode):
     if exact_mode == 'vec':
         if weighted:
             ad = jax.jit(jax.vmap(
-                lambda c, a, g, b, h, tv: arm_ops._advance_gaussian_arm_complex_jit(c, a, g, charges, cap, b, h, 'vec', tv),
-                in_axes=(0, 0, None, None, None, None),
+                lambda c, a, g, b, h, tv, bs: arm_ops._advance_gaussian_arm_complex_jit(c, a, g, charges, cap, b, h, 'vec', tv, bs),
+                in_axes=(0, 0, None, None, None, None, None),
             ))
         else:
             ad = jax.jit(jax.vmap(
-                lambda c, a, g, tv: arm_ops._advance_gaussian_arm_complex_jit(c, a, g, charges, cap, None, None, 'vec', tv),
+                lambda c, a, g, tv: arm_ops._advance_gaussian_arm_complex_jit(c, a, g, charges, cap, None, None, 'vec', tv, 1.0),
                 in_axes=(0, 0, None, None),
             ))
     elif weighted:
         ad = jax.jit(jax.vmap(
-            lambda c, a, g, b, h: arm_ops._advance_gaussian_arm_complex_jit(c, a, g, charges, cap, b, h, exact_mode, None),
-            in_axes=(0, 0, None, None, None),
+            lambda c, a, g, b, h, bs: arm_ops._advance_gaussian_arm_complex_jit(c, a, g, charges, cap, b, h, exact_mode, None, bs),
+            in_axes=(0, 0, None, None, None, None),
         ))
     else:
         ad = jax.jit(jax.vmap(
-            lambda c, a, g: arm_ops._advance_gaussian_arm_complex_jit(c, a, g, charges, cap, None, None, exact_mode, None),
+            lambda c, a, g: arm_ops._advance_gaussian_arm_complex_jit(c, a, g, charges, cap, None, None, exact_mode, None, 1.0),
             in_axes=(0, 0, None),
         ))
     return en, ad, lv
 
 
-def update_arm_batch(root, arm, gates, cap=16, bundle=None, heads=None, *, exact='e0'):
+def update_arm_batch(root, arm, gates, cap=16, bundle=None, heads=None, *, exact='e0', bundle_scale=1.0):
     charges = tuple(sorted({_local_charge(l, r) for l, r in root}))
     mode, vec = arm_ops._split_exact_arg(exact)
     en, ad, lv = _v_arm_ops(charges, cap, bundle is not None, mode)
     factors, centers = en(root)
     if mode == 'vec':
-        centers, updated, transfer = (ad(centers, arm, gates, bundle, heads, vec)
+        centers, updated, transfer = (ad(centers, arm, gates, bundle, heads, vec, bundle_scale)
                                       if bundle is not None else ad(centers, arm, gates, vec))
     else:
-        centers, updated, transfer = (ad(centers, arm, gates, bundle, heads)
+        centers, updated, transfer = (ad(centers, arm, gates, bundle, heads, bundle_scale)
                                       if bundle is not None else ad(centers, arm, gates))
     return lv(root, factors, centers), updated, transfer
 
@@ -1208,7 +1212,7 @@ def build_observability_from_states(
             arm_overlap = None
         else:
             lm = None if leg_metrics is None else leg_metrics[s]
-            scale = 1.0 if lm is None else float(lm.trace_norm)
+            scale = 1.0 if lm is None else lm.mode_scales
             tensors, factors, arm_overlap = bt.compress_chain(
                 jnp.stack(terms[s][0], axis=1), jnp.stack(terms[s][1]), bundle_rank,
                 seed=seed + 13 * s, scale=scale, metric=lm, adjoint_guide=adjoint_guide,
@@ -1226,7 +1230,7 @@ def build_observability_from_states(
     return dict(bundles=(bundles if any(b is not None for b in bundles) else None), back_bundle=back_bundle, bundle_rank=bundle_rank)
 
 
-def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann'):
+def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann', *, exact='auto'):
     n_sites = hamiltonian.shape[0]
     raw_baths, shared = bath_mod.normalize_bath(bath, n_sites)
     site_params = [bath_mod.bath_parameters(raw) for raw in raw_baths]
@@ -1235,10 +1239,13 @@ def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann'):
     site_dims = tuple(tuple(dim for _ in range(m)) for m in mode_counts)
     mpo = build_mpo(hamiltonian)
     leg_metrics = bath_mod.metric(basis, site_params, shared, degree, n_sites=n_sites)
+    bath_mod.check_wh_limits(
+        basis, degree, site_params, max(float(lm.trace_norm) for lm in leg_metrics), exact=exact,
+    )
     gf = bath_mod.step_gates(basis, site_params, shared, step_fs, degree, n_sites=n_sites, adjoint=False, metrics=leg_metrics)
     gb = [bt.dual_map(g, lm) for g, lm in zip(gf, leg_metrics)]
     pair_mats = None if all(lm.is_ortho for lm in leg_metrics) else [lm.to_ortho for lm in leg_metrics]
-    mode_scales = tuple(float(lm.trace_norm) for lm in leg_metrics)
+    mode_scales = tuple(lm.mode_scales for lm in leg_metrics)
     return dict(
         mpo=mpo, gates_fwd=gf, gates_bwd=gb, mode_counts=mode_counts,
         site_dims=site_dims, site_params=site_params, shared=shared,
@@ -1263,10 +1270,11 @@ def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
                  basis='bargmann', exact='auto'):
     n_sites = hamiltonian.shape[0]
     if prebuilt is None:
-        prebuilt = prepare_propagator(hamiltonian, bath, step_fs, degree=degree, basis=basis)
+        prebuilt = prepare_propagator(hamiltonian, bath, step_fs, degree=degree, basis=basis, exact=exact)
     mpo = prebuilt['mpo']
     gates = tuple(prebuilt['gates_bwd'] if adjoint else prebuilt['gates_fwd'])
     arm_exacts = [_resolve_arm_exact(prebuilt, adjoint, exact, s) for s in range(n_sites)]
+    mode_scales = prebuilt['mode_scales']
     bundles = None if fut is None else fut['bundles']
     back_bundle = None if fut is None else fut['back_bundle']
 
@@ -1290,10 +1298,11 @@ def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
     if save_set is not None and 0 in save_set:
         saved[0] = (roots, tuple(arms))
 
-    pending_half, center = False, 0
+    # Fixed staggered Strang grid decoupled from `save_steps`: intermediate saves close a readout copy only.
+    center = 0
     for step in range(1, n_steps + 1):
-        dt_u = dt_e if pending_half else 0.5 * dt_e
-        use_bb = back_bundle is not None and pending_half
+        dt_u = 0.5 * dt_e if step == 1 else dt_e
+        use_bb = back_bundle is not None and step > 1
         roots = apply_tdvp(
             roots, mpo, dt_u, center, back_rank, k_exp=k_exp, krylov_dim=krylov_dim,
             back_bundle=(back_bundle if use_bb else None),
@@ -1307,24 +1316,31 @@ def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
             if bundles is not None and bundles[s] is not None:
                 roots[s], arms[s], tr = update_arm(
                     roots[s], arms[s], gates[s], arm_rank,
-                    bundle=bundles[s][0], heads=bundles[s][1], exact=arm_exacts[s],
+                    bundle=bundles[s][0], heads=bundles[s][1],
+                    exact=arm_exacts[s], bundle_scale=mode_scales[s],
                 )
                 if arm_transfers is not None:
                     arm_transfers[s] = tr
             else:
-                roots[s], arms[s], _ = update_arm(roots[s], arms[s], gates[s], arm_rank, exact=arm_exacts[s])
+                roots[s], arms[s], _ = update_arm(
+                    roots[s], arms[s], gates[s], arm_rank,
+                    exact=arm_exacts[s], bundle_scale=mode_scales[s],
+                )
         center = n_sites - 1
-        need_close = (step == n_steps) or (save_set is not None and step in save_set)
-        if need_close:
+        if step == n_steps:
             roots = apply_tdvp(
                 roots, mpo, 0.5 * dt_e, center, back_rank, k_exp=k_exp, krylov_dim=krylov_dim,
                 back_bundle=back_bundle, arm_transfers=arm_transfers,
             )
-            center, pending_half = 0, False
+            center = 0
             if save_set is not None and step in save_set:
                 saved[step] = (roots, tuple(arms))
-        else:
-            pending_half = True
+        elif save_set is not None and step in save_set:
+            r_out = apply_tdvp(
+                roots, mpo, 0.5 * dt_e, center, back_rank, k_exp=k_exp, krylov_dim=krylov_dim,
+                back_bundle=back_bundle, arm_transfers=arm_transfers,
+            )
+            saved[step] = (r_out, tuple(arms))
     return saved if save_set is not None else (roots, tuple(arms))
 
 
@@ -1334,10 +1350,11 @@ def evolve_states_batch(roots_b, arms_b, hamiltonian, bath, n_steps, step_fs, *,
                         basis='bargmann', exact='auto'):
     n_sites = hamiltonian.shape[0]
     if prebuilt is None:
-        prebuilt = prepare_propagator(hamiltonian, bath, step_fs, degree=degree, basis=basis)
+        prebuilt = prepare_propagator(hamiltonian, bath, step_fs, degree=degree, basis=basis, exact=exact)
     mpo = prebuilt['mpo']
     gates = tuple(prebuilt['gates_bwd'] if adjoint else prebuilt['gates_fwd'])
     arm_exacts = [_resolve_arm_exact(prebuilt, adjoint, exact, s) for s in range(n_sites)]
+    mode_scales = prebuilt['mode_scales']
     bundles = None if fut is None else fut['bundles']
     back_bundle = None if fut is None else fut['back_bundle']
 
@@ -1358,11 +1375,11 @@ def evolve_states_batch(roots_b, arms_b, hamiltonian, bath, n_steps, step_fs, *,
     if save_set is not None and 0 in save_set:
         saved[0] = (roots, tuple(arms))
 
-    pending_half, center = False, 0
+    center = 0
     shift_r_b = _V_OPS['shift_r']
     for step in range(1, n_steps + 1):
-        dt_u = dt_e if pending_half else 0.5 * dt_e
-        use_bb = back_bundle is not None and pending_half
+        dt_u = 0.5 * dt_e if step == 1 else dt_e
+        use_bb = back_bundle is not None and step > 1
         roots = apply_tdvp_batch(
             roots, mpo, dt_u, center, back_rank, k_exp=k_exp, krylov_dim=krylov_dim,
             back_bundle=(back_bundle if use_bb else None),
@@ -1375,22 +1392,29 @@ def evolve_states_batch(roots_b, arms_b, hamiltonian, bath, n_steps, step_fs, *,
                 continue
             if bundles is not None and bundles[s] is not None:
                 roots[s], arms[s], tr = update_arm_batch(
-                    roots[s], arms[s], gates[s], arm_rank, *bundles[s], exact=arm_exacts[s],
+                    roots[s], arms[s], gates[s], arm_rank, *bundles[s],
+                    exact=arm_exacts[s], bundle_scale=mode_scales[s],
                 )
                 if arm_transfers is not None:
                     arm_transfers[s] = tr
             else:
-                roots[s], arms[s], _ = update_arm_batch(roots[s], arms[s], gates[s], arm_rank, exact=arm_exacts[s])
+                roots[s], arms[s], _ = update_arm_batch(
+                    roots[s], arms[s], gates[s], arm_rank,
+                    exact=arm_exacts[s], bundle_scale=mode_scales[s],
+                )
         center = n_sites - 1
-        need_close = (step == n_steps) or (save_set is not None and step in save_set)
-        if need_close:
+        if step == n_steps:
             roots = apply_tdvp_batch(
                 roots, mpo, 0.5 * dt_e, center, back_rank, k_exp=k_exp, krylov_dim=krylov_dim,
                 back_bundle=back_bundle, arm_transfers=arm_transfers,
             )
-            center, pending_half = 0, False
+            center = 0
             if save_set is not None and step in save_set:
                 saved[step] = (roots, tuple(arms))
-        else:
-            pending_half = True
+        elif save_set is not None and step in save_set:
+            r_out = apply_tdvp_batch(
+                roots, mpo, 0.5 * dt_e, center, back_rank, k_exp=k_exp, krylov_dim=krylov_dim,
+                back_bundle=back_bundle, arm_transfers=arm_transfers,
+            )
+            saved[step] = (r_out, tuple(arms))
     return saved if save_set is not None else (roots, tuple(arms))

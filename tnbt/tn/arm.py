@@ -198,18 +198,19 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
     weighted = bundle is not None
     has_exact = exact_mode != 'none'
     orth_trace = exact_mode == 'vec'
+    b_scales = jnp.broadcast_to(jnp.asarray(bundle_scale, dtype=jnp.float64), (len(arm),))
 
     def backward(state, data):
         if orth_trace:
             if weighted:
                 current, transfer, t_right = state
-                block, b_tensor, head = data
+                block, b_tensor, head, b_sc = data
             else:
                 current, t_right = state
                 block = data
         elif weighted:
             current, transfer = state
-            block, b_tensor, head = data
+            block, b_tensor, head, b_sc = data
         else:
             current, block = state, data
         theta = tuple(bt.contract('adr,rb->adb', branch, center)
@@ -217,7 +218,7 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
         physical, new_right = theta[0].shape[1:]
         columns = physical * new_right
         rows = sum((2 if c == 1 else 1) * v.shape[0] for c, v in zip(charges, theta))
-        reading = (jnp.einsum('lpk,kr->lpr', bundle_scale * b_tensor, transfer)
+        reading = (jnp.einsum('lpk,kr->lpr', b_sc * b_tensor, transfer)
                    if weighted else None)
         t_col = jnp.outer(trace_vec, t_right).reshape(-1) if orth_trace else None
         keep_all = columns <= (min(cap, rows + 1) if has_exact else min(cap, rows))
@@ -293,13 +294,13 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
                    and all(p.shape == c.shape for p, c in zip(branches[start - 1], block))):
                 start -= 1
         if start == index:
-            step_data = (block, bundle[index], heads[index]) if weighted else block
+            step_data = (block, bundle[index], heads[index], b_scales[index]) if weighted else block
             state, updated[index] = backward(state, step_data)
         else:
             packed_branches = tuple(jnp.stack([branches[j][c] for j in range(start, index + 1)])
                                     for c in range(len(charges)))
             step_data = ((packed_branches, jnp.stack(bundle[start:index + 1]),
-                          jnp.stack(heads[start:index + 1]))
+                          jnp.stack(heads[start:index + 1]), b_scales[start:index + 1])
                          if weighted else packed_branches)
             state, tensors = lax.scan(backward, state, step_data, reverse=True)
             for j in range(start, index + 1):
@@ -329,7 +330,7 @@ def advance_gaussian_arm(centers, arm, gates, charges, cap=16, *,
 
 @partial(jax.jit, static_argnames=('charges', 'cap', 'exact_mode'))
 def _advance_gaussian_arm_complex_jit(centers, arm, gates, charges, cap,
-                                      bundle, heads, exact_mode, trace_vec):
+                                      bundle, heads, exact_mode, trace_vec, bundle_scale):
     """Apply conditional mode gates along one static `(M, b, d, b)` complex arm via `lax.scan`."""
     m_cnt, b_in, phys, _ = arm.shape
     b_out = cap
@@ -367,14 +368,15 @@ def _advance_gaussian_arm_complex_jit(centers, arm, gates, charges, cap,
     has_exact = exact_mode != 'none'
     use_trace = exact_mode == 'vec'
     t_vec_c = trace_vec.astype(jnp.complex128) if use_trace else None
+    b_scales = jnp.broadcast_to(jnp.asarray(bundle_scale, dtype=jnp.float64), (m_cnt,))
 
     def backward(state, data):
         if weighted and use_trace:
             current, transfer, t_right = state
-            block, b_tensor, head = data
+            block, b_tensor, head, b_sc = data
         elif weighted:
             current, transfer = state
-            block, b_tensor, head = data
+            block, b_tensor, head, b_sc = data
             t_right = None
         elif use_trace:
             current, t_right = state
@@ -385,7 +387,7 @@ def _advance_gaussian_arm_complex_jit(centers, arm, gates, charges, cap,
         theta = tuple(jnp.einsum('adr,rb->adb', br, c) for br, c in zip(block, current))
         out_d = theta[0].shape[1]
         cols = out_d * b_out
-        reading = jnp.einsum('lpk,kr->lpr', b_tensor, transfer) if weighted else None
+        reading = jnp.einsum('lpk,kr->lpr', b_sc * b_tensor, transfer) if weighted else None
         mat = jnp.concatenate([v.reshape(v.shape[0], cols) for v in theta], axis=0)
         weight = head @ reading.reshape(reading.shape[0], cols) if weighted else None
         t_col = jnp.outer(t_vec_c, t_right).reshape(-1) if use_trace else None
@@ -414,11 +416,11 @@ def _advance_gaussian_arm_complex_jit(centers, arm, gates, charges, cap,
         state = (bwd_init, tr0, t_r0) if use_trace else (bwd_init, tr0)
         if m_cnt > 1:
             state, rest_tensors = lax.scan(
-                backward, state, (branches_rest, bundle[1:], heads[1:]), reverse=True,
+                backward, state, (branches_rest, bundle[1:], heads[1:], b_scales[1:]), reverse=True,
             )
-            state_end, tensor0 = backward(state, (branch0, bundle[0], heads[0]))
+            state_end, tensor0 = backward(state, (branch0, bundle[0], heads[0], b_scales[0]))
         else:
-            state_end, tensor0 = backward(state, (branch0, bundle[0], heads[0]))
+            state_end, tensor0 = backward(state, (branch0, bundle[0], heads[0], b_scales[0]))
             rest_tensors = None
         if use_trace:
             out_centers, transfer, t_root = state_end
@@ -445,11 +447,11 @@ def _advance_gaussian_arm_complex_jit(centers, arm, gates, charges, cap,
 
 
 def advance_gaussian_arm_complex(centers, arm, gates, charges, cap=16, *,
-                                 bundle=None, heads=None, exact='e0'):
+                                 bundle=None, heads=None, exact='e0', bundle_scale=1.0):
     """Apply conditional mode gates along one static `(M, b, d, b)` complex arm via `lax.scan`."""
     mode, vec = _split_exact_arg(exact)
     return _advance_gaussian_arm_complex_jit(
-        centers, arm, gates, charges, cap, bundle, heads, mode, vec,
+        centers, arm, gates, charges, cap, bundle, heads, mode, vec, bundle_scale,
     )
 
 

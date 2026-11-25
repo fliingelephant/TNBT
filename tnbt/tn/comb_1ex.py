@@ -410,28 +410,49 @@ def output_frame(roots, arms=None, trace_vec=None):
 
 @jax.jit
 def contract_matrix(frame):
-    """Contract a site-backbone frame into the dense `(N, N)` electronic density matrix."""
-    carry = {0: jnp.ones((1,), dtype=jnp.float64)}
-    for site, root in enumerate(frame):
-        following = {}
-        for (left, right), matrix in root.items():
-            if left not in carry:
-                continue
-            value = bt.contract('...a,ab->...b', carry[left], matrix)
-            if right not in following:
-                axes = 2 if right == 3 else int(right != 0)
-                dtype = jnp.float64 if right == 0 else jnp.complex128
-                following[right] = jnp.zeros((site + 1,) * axes + (matrix.shape[-1],), dtype=dtype)
-            if left == right:
-                indices = ((slice(None),) if right == 0 else
-                           (slice(0, site),) * (2 if right == 3 else 1))
-            elif left == 0:
-                indices = (site, site) if right == 3 else (site,)
+    """Contract a site-backbone frame into the dense `(N, N)` density matrix in `O(N^2 chi^2)`."""
+    n = len(frame)
+    p0 = [jnp.ones((1,), dtype=jnp.float64)]
+    for s in range(n - 1):
+        p0.append(bt.contract('a,ab->b', p0[-1], frame[s][0, 0])
+                  if (0, 0) in frame[s] else jnp.zeros((1,), dtype=jnp.float64))
+    s3 = [None] * n
+    s3[-1] = jnp.ones((1,), dtype=jnp.float64)
+    for s in range(n - 1, 0, -1):
+        s3[s - 1] = (bt.contract('ab,b->a', frame[s][3, 3], s3[s])
+                     if (3, 3) in frame[s] else jnp.zeros((1,), dtype=jnp.float64))
+
+    rho = jnp.zeros((n, n), dtype=jnp.complex128)
+    open1 = open2 = None
+    for s, root in enumerate(frame):
+        if (0, 3) in root:
+            rho = rho.at[s, s].set(bt.contract('a,a->', p0[s], bt.contract('ab,b->a', root[0, 3], s3[s])))
+        if open1 is not None and (1, 3) in root:
+            rho = rho.at[s, :s].set(bt.contract('ja,a->j', open1, bt.contract('ab,b->a', root[1, 3], s3[s])))
+        if open2 is not None and (2, 3) in root:
+            rho = rho.at[:s, s].set(bt.contract('ia,a->i', open2, bt.contract('ab,b->a', root[2, 3], s3[s])))
+        if s < n - 1:
+            if (1, 1) in root or (0, 1) in root:
+                b1 = root[1, 1].shape[1] if (1, 1) in root else root[0, 1].shape[1]
+                prev1 = (bt.contract('ja,ab->jb', open1, root[1, 1])
+                         if (open1 is not None and (1, 1) in root)
+                         else jnp.zeros((s, b1), dtype=jnp.complex128))
+                cur1 = (bt.contract('a,ab->b', p0[s], root[0, 1])[None, :]
+                        if (0, 1) in root else jnp.zeros((1, b1), dtype=jnp.complex128))
+                open1 = jnp.concatenate((prev1, cur1), axis=0)
             else:
-                indices = (site, slice(0, site)) if left == 1 else (slice(0, site), site)
-            following[right] = following[right].at[indices].set(value)
-        carry = following
-    return carry[3][:, :, 0]
+                open1 = None
+            if (2, 2) in root or (0, 2) in root:
+                b2 = root[2, 2].shape[1] if (2, 2) in root else root[0, 2].shape[1]
+                prev2 = (bt.contract('ia,ab->ib', open2, root[2, 2])
+                         if (open2 is not None and (2, 2) in root)
+                         else jnp.zeros((s, b2), dtype=jnp.complex128))
+                cur2 = (bt.contract('a,ab->b', p0[s], root[0, 2])[None, :]
+                        if (0, 2) in root else jnp.zeros((1, b2), dtype=jnp.complex128))
+                open2 = jnp.concatenate((prev2, cur2), axis=0)
+            else:
+                open2 = None
+    return rho
 
 
 @jax.jit
@@ -484,51 +505,37 @@ def build_mpo(hamiltonian, tol=1e-13):
     h = (h.astype(np.complex128) if np.iscomplexobj(h) else h.astype(np.float64)) * bath.CM_TO_RAD_FS
     n = h.shape[0]
     h = h - (np.trace(h).real / n) * np.eye(n, dtype=h.dtype)
-    cutoff = tol * max(float(np.linalg.norm(h)), 1e-30)
     one = jnp.ones((1, 1), dtype=jnp.float64)
+    factors = tdvp.hopping_mpo_factors(h, tol=tol)
 
-    tail = np.zeros((0, n), dtype=h.dtype)
     sites = []
-    for s in range(n):
+    for s, (r_prev, r_next, start, passed, finish) in enumerate(factors):
         w = {}
         if s < n - 1:
             w[0, 0] = one
         if s > 0:
             w[3, 3] = one
         w[0, 3] = jnp.asarray([[h[s, s].real]], dtype=jnp.float64)
-        r_prev = tail.shape[0]
         if r_prev > 0:
-            finish = tail[:, :1]
             w[2, 3] = jnp.asarray(finish)
             w[1, 3] = jnp.asarray(finish.conj())
-        if s < n - 1:
-            block = np.vstack((tail[:, 1:], h[s:s + 1, s + 1:]))
-            u, sv, vh = np.linalg.svd(block, full_matrices=False)
-            keep = int(np.sum(sv > cutoff))
-            if keep > 0:
-                u, sv, vh = u[:, :keep], sv[:keep], vh[:keep, :]
-                start = u[-1:, :]
-                w[0, 2] = jnp.asarray(start)
-                w[0, 1] = jnp.asarray(start.conj())
-                if r_prev > 0:
-                    passed = u[:-1, :]
-                    w[2, 2] = jnp.asarray(passed)
-                    w[1, 1] = jnp.asarray(passed.conj())
-                tail = sv[:, None] * vh
-            else:
-                tail = np.zeros((0, n - s - 1), dtype=h.dtype)
+        if r_next > 0:
+            w[0, 2] = jnp.asarray(start)
+            w[0, 1] = jnp.asarray(start.conj())
+            if r_prev > 0:
+                w[2, 2] = jnp.asarray(passed)
+                w[1, 1] = jnp.asarray(passed.conj())
         sites.append(w)
     w_max = max((max(v.shape) for w in sites for v in w.values()), default=1)
     if w_max > 1:
-        padded = []
-        for w in sites:
-            pw = {}
-            for (ml, mr), arr in w.items():
-                tl = w_max if ml in (1, 2) else arr.shape[0]
-                tr = w_max if mr in (1, 2) else arr.shape[1]
-                pw[ml, mr] = jnp.pad(arr, ((0, tl - arr.shape[0]), (0, tr - arr.shape[1])))
-            padded.append(pw)
-        sites = padded
+        sites = [
+            {
+                (ml, mr): jnp.pad(arr, ((0, (w_max if ml in (1, 2) else arr.shape[0]) - arr.shape[0]),
+                                        (0, (w_max if mr in (1, 2) else arr.shape[1]) - arr.shape[1])))
+                for (ml, mr), arr in w.items()
+            }
+            for w in sites
+        ]
     return tuple(sites)
 
 
@@ -1180,6 +1187,7 @@ def make_tebd_propagator(hamiltonian, *, n_substeps=1, bt_slack=2):
         absorb_right=absorb_right,
         backbone_prep=backbone_step_prep,
         backbone_carry=backbone_carry,
+        init_back_carry_fn=lambda: {3: jnp.ones((1, 1), dtype=jnp.float64)},
         n_substeps=n_substeps,
         bt_slack=bt_slack,
     )
@@ -1335,20 +1343,6 @@ def build_future(
 ):
     """Run one primal or dual observability pass on `comb_1ex`."""
     n_sites = hamiltonian.shape[0]
-    gate_fn, _ = bath.gate_fn_for(basis)
-    if custom_gates is not None:
-        cg_fwd = custom_gates[0]
-        fwd_list = [cg_fwd] * n_sites if isinstance(cg_fwd, jnp.ndarray) else list(cg_fwd)
-        mode_counts = [int(g.shape[0]) for g in fwd_list]
-        dim = int(fwd_list[0].shape[-1])
-        cg_adj = custom_gates[1] if len(custom_gates) > 1 else None
-        adj_list = (None if cg_adj is None else
-                    ([cg_adj] * n_sites if isinstance(cg_adj, jnp.ndarray) else list(cg_adj)))
-    else:
-        fwd_list = adj_list = None
-        dim = bath.local_dim(basis, degree)
-        mode_counts = [site_params[0].shape[0]] * n_sites if shared_bath else [p.shape[0] for p in site_params]
-
     leg_metrics = bath.metric(
         basis, site_params if custom_gates is None else None, shared_bath, degree,
         n_sites=n_sites, custom_metric=custom_metric,
@@ -1358,31 +1352,13 @@ def build_future(
     init_vec = m0.dual_init_vec if adjoint else None
     trace_vec = m0.dual_trace_vec if adjoint else m0.trace_vec
 
-    raw_shared = None
-    if fwd_list is None and shared_bath:
-        if adjoint:
-            raw_shared = (bt.dual_map(gate_fn(site_params[0], jnp.asarray(step_fs), degree, adjoint=False), m0)
-                          if not m0.is_ortho else gate_fn(site_params[0], jnp.asarray(step_fs), degree, adjoint=True))
-        else:
-            raw_shared = gate_fn(site_params[0], jnp.asarray(step_fs), degree, adjoint=False)
-
-    step_gates = []
-    for site in range(n_sites):
-        lm = leg_metrics[site]
-        if fwd_list is not None:
-            if adjoint:
-                raw_g = (bt.dual_map(fwd_list[site], lm)
-                         if (not lm.is_ortho or adj_list is None) else adj_list[site])
-            else:
-                raw_g = fwd_list[site]
-        elif shared_bath:
-            raw_g = raw_shared
-        elif adjoint:
-            raw_g = (bt.dual_map(gate_fn(site_params[site], jnp.asarray(step_fs), degree, adjoint=False), lm)
-                     if not lm.is_ortho else gate_fn(site_params[site], jnp.asarray(step_fs), degree, adjoint=True))
-        else:
-            raw_g = gate_fn(site_params[site], jnp.asarray(step_fs), degree, adjoint=False)
-        step_gates.append(tuple(raw_g[k] for k in range(raw_g.shape[0])))
+    raw_gates = bath.step_gates(
+        basis, site_params, shared_bath, step_fs, degree,
+        n_sites=n_sites, adjoint=adjoint, metrics=leg_metrics, custom_gates=custom_gates,
+    )
+    step_gates = [tuple(g[k] for k in range(g.shape[0])) for g in raw_gates]
+    mode_counts = [int(g.shape[0]) for g in raw_gates]
+    dim = int(raw_gates[0].shape[-1])
 
     if propagator is None:
         propagator = make_tdvp_propagator(

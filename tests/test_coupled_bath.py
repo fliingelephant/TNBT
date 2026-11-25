@@ -149,3 +149,40 @@ def test_brownian_pair_gate_exact_and_contractive():
     assert float(np.linalg.norm(g_ov[2] - g_ov[1].conj())) < 1e-13
     for q in range(4):
         assert float(np.linalg.norm(g_ov_adj[q] - g_ov[q].conj().T)) < 1e-13
+
+
+def test_wh_single_mode_consistency_fock_thermal_init_and_bath_design_edge_cases():
+    # 1. Gaussian WH and coupled WH free-rotation generator agree to machine precision at deg=2
+    w_rad, g_dn, g_up, n_bar = 1.0, 1.7, 0.7, 0.7
+    b_c = bath.build_coupled_mpos([[w_rad]], [[g_dn]], [0.0], [2], gamma_up=[[g_up]], basis='wh', n_bars=[n_bar])
+    l_coupled = np.asarray(b_c['mpos'][0][0][0, :, :, 0])
+    g_coupled = expm(0.4 * l_coupled)
+    params = jnp.asarray([[w_rad / bath.CM_TO_RAD_FS, (g_dn - g_up) / bath.CM_TO_RAD_FS, 0.0, np.sqrt(2.0 * n_bar + 1.0)]])
+    g_gauss = np.asarray(bath.wh_mode_gates(params, jnp.asarray(0.4), degree=2)[0, 0]).real
+    assert float(np.linalg.norm(g_coupled - g_gauss, ord=2)) < 1e-14
+
+    # 2. Coupled Fock honors `n_bars` thermal equilibrium initial state
+    b_fk = bath.build_coupled_mpos([[1.0]], [[1.0]], [0.0], [4], gamma_up=[[0.5]], basis='fock', n_bars=[1.0])
+    l_fk = np.asarray(b_fk['mpos'][0][0][0, :, :, 0])
+    v_th = np.asarray(b_fk['v_vac'][0])
+    assert float(np.linalg.norm(l_fk @ v_th)) < 1e-14
+
+    # 3. `bath_design` defective Jordan-block BCF & PSD exact (S(1) == 3 / pi)
+    a_def = np.array([[-1.0 - 1j, 1.0], [0.0, -1.0 - 1j]], dtype=np.complex128)
+    om_def = 0.5j * (a_def - a_def.conj().T)
+    gm_def = -(a_def + a_def.conj().T)
+    c_def = np.array([1.0, 1.0], dtype=np.complex128)
+    s_at_1 = float(bath_design.bath_spectrum(om_def, gm_def, c_def, np.array([1.0]))[0])
+    assert abs(s_at_1 - 3.0 / np.pi) < 1e-13
+    bcf_def = bath_design.bath_bcf(om_def, gm_def, c_def, np.array([0.0, 0.5, 1.0]))
+    ref_def = np.array([c_def.conj() @ expm(a_def * t) @ c_def for t in (0.0, 0.5, 1.0)])
+    assert float(np.max(np.abs(bcf_def - ref_def))) < 1e-13
+
+    # 4. `unitary_gauge` & `thermal_natural_gauge` preserve `U^H c == c_u`
+    om2 = np.array([[1.0, 0.2], [0.2, 1.6]], dtype=np.complex128)
+    gm2 = np.array([[0.5, 0.1], [0.1, 0.7]], dtype=np.complex128)
+    c2 = np.array([1j, 2.0], dtype=np.complex128)
+    _, _, c_u, _, u = bath_design.unitary_gauge(om2, gm2, c2, gauge='raw')
+    assert float(np.linalg.norm(u.conj().T @ c2 - c_u)) < 1e-14
+    _, _, _, c_tn, _, u_tn = bath_design.thermal_natural_gauge(om2, gm2, 0.1 * np.eye(2), c2)
+    assert float(np.linalg.norm(u_tn.conj().T @ c2 - c_tn)) < 1e-14

@@ -15,38 +15,49 @@ C(t) = c^H exp((-i Omega - Gamma/2) t) c:
 import jax
 import jax.numpy as jnp
 import numpy as np
-from scipy.linalg import eig, eigh, ordqz, solve_continuous_lyapunov, svd
+from scipy.linalg import eig, eigh, expm, ordqz, schur, solve_continuous_lyapunov, svd
 from scipy.optimize import minimize
 
 jax.config.update('jax_enable_x64', True)
 
 
+def _schur_exp_quad(a, left_vec, right_vec, ts):
+    """Exact `left_vec^H exp(a t) right_vec` for arbitrary (including defective) `a`."""
+    t_mat, u_mat = schur(a, output='complex')
+    lu = u_mat.conj().T @ left_vec
+    ru = u_mat.conj().T @ right_vec
+    diag_t = np.diag(t_mat)
+    off_norm = float(np.linalg.norm(t_mat - np.diag(diag_t)))
+    if off_norm <= 1e-13 * max(float(np.linalg.norm(t_mat)), 1.0):
+        return (lu.conj() * ru) @ np.exp(np.outer(diag_t, ts))
+    return np.array([lu.conj() @ (expm(t_mat * t) @ ru) for t in ts], dtype=np.complex128)
+
+
+def _schur_resolvent_quad(a, left_vec, right_vec, ws):
+    """Exact `Re[left_vec^H (-a - i w I)^{-1} right_vec] / pi` via vectorized triangular solve."""
+    t_mat, u_mat = schur(a, output='complex')
+    lu = u_mat.conj().T @ left_vec
+    ru = u_mat.conj().T @ right_vec
+    m = len(ru)
+    x = np.empty((m, len(ws)), dtype=np.complex128)
+    for k in range(m - 1, -1, -1):
+        rhs = ru[k] + (t_mat[k, k + 1:] @ x[k + 1:] if k + 1 < m else 0.0)
+        x[k] = rhs / (-t_mat[k, k] - 1j * ws)
+    return np.real(lu.conj() @ x) / np.pi
+
+
 def bath_bcf(omega, gamma, c, ts):
     """Exact bath correlation function C(t) = c^H exp((-i Omega - Gamma/2) t) c."""
     a = -1j * np.asarray(omega, dtype=np.complex128) - 0.5 * np.asarray(gamma, dtype=np.complex128)
-    c = np.asarray(c, dtype=np.complex128)
-    evals, evecs = np.linalg.eig(a)
-    coeffs = np.linalg.solve(evecs, c)
-    left = c.conj() @ evecs
-    ts = np.asarray(ts, dtype=np.float64)
-    return (left * coeffs) @ np.exp(np.outer(evals, ts))
+    c = np.asarray(c, dtype=np.complex128).reshape(-1)
+    return _schur_exp_quad(a, c, c, np.asarray(ts, dtype=np.float64))
 
 
 def bath_spectrum(omega, gamma, c, ws):
     """Exact quantum power spectrum S(w) = (1/2pi) int C(t) e^{i w t} dt >= 0."""
     a = -1j * np.asarray(omega, dtype=np.complex128) - 0.5 * np.asarray(gamma, dtype=np.complex128)
-    c = np.asarray(c, dtype=np.complex128)
-    ws = np.asarray(ws, dtype=np.float64)
-    eye = np.eye(len(c), dtype=np.complex128)
-    # Use Schur/eig decomposition for O(m * len(ws)) evaluation
-    evals, evecs = np.linalg.eig(a)
-    v_c = np.linalg.solve(evecs, c)
-    l_v = c.conj() @ evecs
-    w_res = l_v * v_c
-    # int_0^inf e^{(a + i w) t} dt = -1 / (a + i w)
-    # S(w) = (1 / pi) Re sum_k w_res_k / (-evals_k - i w)
-    denom = -evals[:, None] - 1j * ws[None, :]
-    return np.real(np.sum(w_res[:, None] / denom, axis=0)) / np.pi
+    c = np.asarray(c, dtype=np.complex128).reshape(-1)
+    return _schur_resolvent_quad(a, c, c, np.asarray(ws, dtype=np.float64))
 
 
 def esprit_rational(ts, c_vals, m, svd_oversample=None):
@@ -294,18 +305,20 @@ def mode_gramians(omega, gamma, c, ws=None, weight_w=None):
     else:
         ws = np.asarray(ws, dtype=np.float64)
         weight_w = np.asarray(weight_w, dtype=np.float64)
-        evals, evecs = np.linalg.eig(a)
-        v_c = np.linalg.solve(evecs, c)
-        # (-i w - evals_k)^{-1} * v_c_k
-        res = v_c[:, None] / (-1j * ws[None, :] - evals[:, None])
-        # Trapezoidal weights
+        t_mat, u_mat = schur(a, output='complex')
+        ru = u_mat.conj().T @ c
+        m = len(ru)
+        res = np.empty((m, len(ws)), dtype=np.complex128)
+        for k in range(m - 1, -1, -1):
+            rhs = ru[k] + (t_mat[k, k + 1:] @ res[k + 1:] if k + 1 < m else 0.0)
+            res[k] = rhs / (-t_mat[k, k] - 1j * ws)
         dw = np.empty_like(ws)
         dw[0] = 0.5 * (ws[1] - ws[0])
         dw[-1] = 0.5 * (ws[-1] - ws[-2])
         dw[1:-1] = 0.5 * (ws[2:] - ws[:-2])
         w_int = np.maximum(weight_w, 0.0) * dw / (2.0 * np.pi)
-        p_eig = (res * w_int[None, :]) @ res.conj().T
-        p_mode = evecs @ p_eig @ evecs.conj().T
+        p_schur = (res * w_int[None, :]) @ res.conj().T
+        p_mode = u_mat @ p_schur @ u_mat.conj().T
         p_mode = 0.5 * (p_mode + p_mode.conj().T)
     return p_mode, q_mode
 
@@ -392,10 +405,10 @@ def unitary_gauge(omega, gamma, c, ell=None, gauge='natural', ws=None, weight_w=
     gm_u = u.conj().T @ gamma @ u
     gm_u = 0.5 * (gm_u + gm_u.conj().T)
     c_u = u.conj().T @ c
-    # Fix phase of c_u[0] real positive for clean readability
+    # Fix phase of c_u[0] real positive for clean readability (preserving c_u == U^H c)
     if abs(c_u[0]) > 1e-14:
         ph = np.exp(-1j * np.angle(c_u[0]))
-        u = u * ph
+        u = u * ph.conj()
         c_u = c_u * ph
     ell_u = None if ell is None else (np.asarray(ell, dtype=np.complex128) @ u)
     return om_u, gm_u, c_u, ell_u, u
@@ -645,13 +658,8 @@ def unified_thermal_bcf(omega, gamma_dn, gamma_up, c, ts):
     a = -1j * om - 0.5 * (g_dn - g_up)
     n_mat = unified_thermal_steady_state(om, g_dn, g_up)
     eye = np.eye(len(c), dtype=np.complex128)
-    evals, evecs = np.linalg.eig(a)
-    r_plus = np.linalg.solve(evecs, (eye + n_mat) @ c)
-    l_plus = c.conj() @ evecs
-    c_plus = (l_plus * r_plus) @ np.exp(np.outer(evals, ts))
-    r_minus = np.linalg.solve(evecs.conj(), n_mat.T @ c.conj())
-    l_minus = c @ evecs.conj()
-    c_minus = (l_minus * r_minus) @ np.exp(np.outer(evals.conj(), ts))
+    c_plus = _schur_exp_quad(a, c, (eye + n_mat) @ c, ts)
+    c_minus = _schur_exp_quad(a.conj(), c.conj(), n_mat.T @ c.conj(), ts)
     return c_plus + c_minus
 
 
@@ -665,11 +673,8 @@ def unified_thermal_spectrum(omega, gamma_dn, gamma_up, c, ws):
     a = -1j * om - 0.5 * (g_dn - g_up)
     n_mat = unified_thermal_steady_state(om, g_dn, g_up)
     eye = np.eye(len(c), dtype=np.complex128)
-    evals, evecs = np.linalg.eig(a)
-    w_p = (c.conj() @ evecs) * np.linalg.solve(evecs, (eye + n_mat) @ c)
-    w_m = (c @ evecs.conj()) * np.linalg.solve(evecs.conj(), n_mat.T @ c.conj())
-    s_p = np.real(np.sum(w_p[:, None] / (-evals[:, None] - 1j * ws[None, :]), axis=0)) / np.pi
-    s_m = np.real(np.sum(w_m[:, None] / (-evals.conj()[:, None] - 1j * ws[None, :]), axis=0)) / np.pi
+    s_p = _schur_resolvent_quad(a, c, (eye + n_mat) @ c, ws)
+    s_m = _schur_resolvent_quad(a.conj(), c.conj(), n_mat.T @ c.conj(), ws)
     return s_p + s_m
 
 
@@ -702,7 +707,7 @@ def thermal_natural_gauge(omega, gamma_dn, gamma_up, c):
     c_u = u.conj().T @ c
     if abs(c_u[0]) > 1e-14:
         ph = np.exp(-1j * np.angle(c_u[0]))
-        u = u * ph
+        u = u * ph.conj()
         c_u = c_u * ph
     return om_u, g_dn_u, g_up_u, c_u, n_bars, u
 

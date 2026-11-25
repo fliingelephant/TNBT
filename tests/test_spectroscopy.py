@@ -3,7 +3,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tnbt import bath, bt, solve_2des
+from tnbt import bath, bt, linear_absorption, solve_2des, spectrum_2des
 from tnbt.tn import comb_multi
 
 jax.config.update('jax_enable_x64', True)
@@ -183,17 +183,18 @@ def test_2des_all_six_pathways_match_exact_fock_oracle():
     lin_ref, r_ref = _fock_oracle_3site(h, b, dipoles, np.arange(n1 + 1) * dt, np.arange(n2 + 1) * dt, np.arange(n3 + 1) * dt, n_fock=7)
 
     for basis, deg in (('bargmann', 6), ('fock', 6)):
-        _, lin_got, _ = comb_multi.linear_absorption(
+        _, lin_got, _ = linear_absorption(
             h, b, dipoles[0], n1, dt, frame_freq=0.0, observability='full',
             degree=deg, arm_rank=16, back_rank=16, basis=basis,
         )
         assert np.max(np.abs(lin_got - lin_ref)) < 5e-4
 
-    for basis, deg, dual_iters, t1_bs in (
-        ('bargmann', 6, 0, 1), ('bargmann', 6, 1, 1), ('bargmann', 6, 1, 4), ('fock', 6, 1, 4),
+    for basis, deg, obs, dual_iters, t1_bs in (
+        ('bargmann', 6, 'none', 0, 4), ('bargmann', 6, 'full', 0, 1),
+        ('bargmann', 6, 'full', 1, 1), ('bargmann', 6, 'full', 1, 4), ('fock', 6, 'full', 1, 4),
     ):
         _, _, _, r_got, _ = solve_2des(
-            h, b, dipoles, n1, n2, n3, dt, frame_freq=0.0, observability='full',
+            h, b, dipoles, n1, n2, n3, dt, frame_freq=0.0, observability=obs,
             degree=deg, arm_rank=16, back_rank=16, dual_iters=dual_iters, t1_batch_size=t1_bs, basis=basis,
         )
         for k in ('R1', 'R2', 'R3', 'R4', 'R5', 'R6'):
@@ -253,9 +254,53 @@ def test_complex_bt_bundle_and_local_metric_exact():
 def test_dodecahedron_isotropic_average():
     rng = np.random.default_rng(0)
     vecs = rng.normal(size=(4, 3))
-    e = comb_multi.DODECAHEDRON_POLARIZATIONS
-    assert np.allclose(np.linalg.norm(e, axis=1), 1.0, atol=1e-15)
-    num = np.mean(np.prod(vecs @ e.T, axis=0))
     v0, v1, v2, v3 = vecs
     exact = (np.dot(v0, v1) * np.dot(v2, v3) + np.dot(v0, v2) * np.dot(v1, v3) + np.dot(v0, v3) * np.dot(v1, v2)) / 15.0
-    assert abs(num - exact) < 1e-14
+    for e in (comb_multi.ICOSAHEDRON_POLARIZATIONS, comb_multi.DODECAHEDRON_POLARIZATIONS):
+        assert np.allclose(np.linalg.norm(e, axis=1), 1.0, atol=1e-15)
+        num = np.mean(np.prod(vecs @ e.T, axis=0))
+        assert abs(num - exact) < 1e-14
+
+
+def test_spectroscopy_wh_amplitude_monomer_complex_h_and_dark_state_cbe():
+    # 1. WH zero-time amplitude C(0) == R2(0,0,0) == 1.0 (matches Bargmann, scalar == batch)
+    h2 = np.array([[0.0, 0.0], [0.0, 0.0]])
+    b_zero = dict(freq=[150.0], rate=[30.0], hr=[0.0], temp=[300.0])
+    mu = np.array([1.0, 0.0])
+    _, c_wh, _ = linear_absorption(h2, b_zero, mu, 1, 2.0, degree=2, basis='wh', observability='trace')
+    assert abs(c_wh[0] - 1.0) < 1e-13
+    _, _, _, r_wh_1, _ = solve_2des(h2, b_zero, mu, 1, 1, 1, 2.0, degree=2, basis='wh', observability='trace', t1_batch_size=1)
+    _, _, _, r_wh_4, _ = solve_2des(h2, b_zero, mu, 1, 1, 1, 2.0, degree=2, basis='wh', observability='trace', t1_batch_size=4)
+    assert abs(r_wh_1['R2'][0, 0, 0] - 1.0) < 1e-13
+    assert abs(r_wh_4['R2'][0, 0, 0] - 1.0) < 1e-13
+    for k in r_wh_1:
+        assert float(np.max(np.abs(r_wh_1[k] - r_wh_4[k]))) < 1e-13
+
+    # 2. 1-site monomer onsite phase & default 2DES (zero ESA, exact GSB/SE)
+    h1 = np.array([[125.0]])
+    _, c_m, _ = linear_absorption(h1, b_zero, np.array([1.0]), 4, 2.0, frame_freq=0.0, observability='trace', degree=2)
+    ref_m = np.exp(-1j * 125.0 * bath.CM_TO_RAD_FS * 8.0)
+    assert abs(c_m[-1] - ref_m) < 1e-12
+    _, _, _, r1_2d, _ = solve_2des(h1, b_zero, np.array([1.0]), 2, 1, 2, 2.0, frame_freq=0.0, observability='trace', degree=2)
+    assert float(np.max(np.abs(r1_2d['R3']))) == 0.0 and float(np.max(np.abs(r1_2d['R6']))) == 0.0
+    assert abs(r1_2d['R2'][0, 0, -1] - np.exp(-1j * 125.0 * bath.CM_TO_RAD_FS * 4.0)) < 1e-12
+
+    # 3. Complex Hermitian H keeps imaginary hopping
+    h_cx = np.array([[0.0, 170.0j], [-170.0j, 0.0]])
+    _, c_cx, _ = linear_absorption(h_cx, b_zero, np.array([1.0, 0.0]), 5, 3.0, frame_freq=0.0, observability='trace', degree=2)
+    assert abs(c_cx[-1] - np.cos(170.0 * bath.CM_TO_RAD_FS * 15.0)) < 1e-8
+
+    # 4. 3-site dark state interference in multi-exciton CBE right-hop factor
+    h3 = np.array([[0.0, 100.0, 100.0], [100.0, 0.0, 0.0], [100.0, 0.0, 0.0]])
+    mpo3 = comb_multi.build_mpo(h3)
+    psi_d = comb_multi.kick_ket(comb_multi.vacuum_network(3), np.array([0.0, 1.0, -1.0]) / np.sqrt(2.0), create=True)
+    psi_d = comb_multi.canonicalize(comb_multi.ensure_sectors(psi_d))
+    rk2 = comb_multi._update_right_env({}, psi_d[2], mpo3[2], 0)
+    f_r = comb_multi._right_hop_factor_leg(psi_d[1], mpo3[1], rk2, (1, 0), (0, 0), 2, 0)
+    assert f_r is None or float(jnp.linalg.norm(f_r)) < 1e-13
+
+    # 5. spectrum_2des handles dt1 != dt3
+    t1 = np.arange(8, dtype=np.float64) * 2.0
+    t3 = np.arange(8, dtype=np.float64) * 4.0
+    w1, w3, s_abs, _, _ = spectrum_2des(t1, t3, {'R1': np.ones((8, 1, 8), dtype=np.complex128)})
+    assert abs((w1[1] - w1[0]) - 2.0 * (w3[1] - w3[0])) < 1e-10 and np.all(np.isfinite(s_abs))

@@ -430,6 +430,42 @@ def check_wh_limits(basis, degree, site_params, bundle_scale, exact='e0'):
             )
 
 
+def step_gates(
+    basis, site_params, shared_bath, step_fs, degree, *,
+    n_sites=None, adjoint=False, metrics=None, custom_gates=None,
+):
+    """Build per-site `(M_s, 4, d, d)` conditional mode gates honoring `LocalMetric` adjoints."""
+    if n_sites is None:
+        n_sites = len(metrics) if metrics is not None else len(site_params)
+    if metrics is None:
+        metrics = metric(basis, site_params if custom_gates is None else None, shared_bath, degree, n_sites=n_sites)
+    if custom_gates is not None:
+        cg_fwd = custom_gates[0]
+        fwd_list = [cg_fwd] * n_sites if isinstance(cg_fwd, jnp.ndarray) else list(cg_fwd)
+        if not adjoint:
+            return fwd_list
+        cg_adj = custom_gates[1] if len(custom_gates) > 1 else None
+        adj_list = (None if cg_adj is None else
+                    ([cg_adj] * n_sites if isinstance(cg_adj, jnp.ndarray) else list(cg_adj)))
+        return [
+            bt.dual_map(fwd_list[s], metrics[s]) if (not metrics[s].is_ortho or adj_list is None) else adj_list[s]
+            for s in range(n_sites)
+        ]
+    gate_fn, _ = gate_fn_for(basis)
+    step_arr = jnp.asarray(step_fs, dtype=jnp.float64)
+
+    def _one(params, lm):
+        if adjoint:
+            return (bt.dual_map(gate_fn(params, step_arr, degree, adjoint=False), lm)
+                    if not lm.is_ortho else gate_fn(params, step_arr, degree, adjoint=True))
+        return gate_fn(params, step_arr, degree, adjoint=False)
+
+    if shared_bath:
+        g0 = _one(site_params[0], metrics[0])
+        return [g0] * n_sites
+    return [_one(site_params[s], metrics[s]) for s in range(n_sites)]
+
+
 # ---------------------------------------------------------------------------
 # 5. Paired Brownian / rational Bargmann-HEOM local gates
 # ---------------------------------------------------------------------------
@@ -520,7 +556,7 @@ def paired_rational_gates(lams, weights, dt, degrees, eig_vals=(0.0, 1.0), adjoi
 # 6. Coupled bosonic bath Liouville MPOs (`fock` and thermal `wh`)
 # ---------------------------------------------------------------------------
 
-def _fock_mode_ops(nf):
+def _fock_mode_ops(nf, n_bar=0.0):
     u = fock_hermitian_basis(nf)
     uh = u.conj().T
     b = np.diag(np.sqrt(np.arange(1, nf, dtype=np.float64)), 1).astype(np.complex128)
@@ -537,8 +573,15 @@ def _fock_mode_ops(nf):
     num_up_r = uh @ np.kron(eye, (b @ bd).T) @ u
     d_up = (bd_l @ b_r - 0.5 * (num_up_l + num_up_r)).real
     k_num = (-1j * (num_l - num_r)).real
-    rho0 = np.zeros((nf, nf), dtype=np.complex128)
-    rho0[0, 0] = 1.0
+    nb = float(n_bar)
+    if nb > 0.0:
+        r = nb / (nb + 1.0)
+        pops = r ** np.arange(nf, dtype=np.float64)
+        pops /= np.sum(pops)
+        rho0 = np.diag(pops.astype(np.complex128))
+    else:
+        rho0 = np.zeros((nf, nf), dtype=np.complex128)
+        rho0[0, 0] = 1.0
     v_vac = (uh @ rho0.reshape(-1)).real
     t_vec = np.zeros(nf * nf, dtype=np.float64)
     t_vec[0] = np.sqrt(nf)
@@ -592,7 +635,7 @@ def _wh_mode_ops(degree, n_bar=0.0):
     b_r = np.tensordot(coeffs['br'], site_ops, axes=1)
     bd_l = np.tensordot(coeffs['bdl'], site_ops, axes=1)
     bd_r = np.tensordot(coeffs['bdr'], site_ops, axes=1)
-    k_num = (-1j * (bd_l @ b_l - b_r @ bd_r)).real
+    k_num = adu @ av - adv @ au
     d_dn = (0.5 * (b_l - b_r) @ bd_r + 0.5 * (bd_r - bd_l) @ b_l).real
     d_up = (0.5 * (bd_l - bd_r) @ b_r + 0.5 * (b_r - b_l) @ bd_l).real
 
@@ -624,10 +667,10 @@ def build_coupled_mpos(omega, gamma, c, nfs, eig_vals=(0.0, 1.0), tol=1e-13,
     c = np.asarray(c, dtype=np.complex128).reshape(-1)
     m = len(c)
     nfs = [int(nfs)] * m if isinstance(nfs, (int, np.integer)) else [int(x) for x in nfs]
+    nb_arr = np.zeros(m, dtype=np.float64) if n_bars is None else np.asarray(n_bars, dtype=np.float64)
     if basis == 'fock':
-        ops = [_fock_mode_ops(nf) for nf in nfs]
+        ops = [_fock_mode_ops(nf, nb) for nf, nb in zip(nfs, nb_arr)]
     elif basis == 'wh':
-        nb_arr = np.zeros(m, dtype=np.float64) if n_bars is None else np.asarray(n_bars, dtype=np.float64)
         ops = [_wh_mode_ops(deg, nb) for deg, nb in zip(nfs, nb_arr)]
     else:
         raise ValueError(f'Unknown coupled-arm basis: {basis!r}')

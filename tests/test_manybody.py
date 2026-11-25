@@ -281,14 +281,16 @@ def test_ising_closed_and_coupled_bath_exact():
     mpo2_adj = comb_pauli.build_ising_mpo(2, j_zz, delta_x, h_z=h_z, adjoint=True)
     init2 = comb_pauli.all_polarized_roots(2)
     cbath = dict(omega=omega, gamma=gamma, c=c_vec, nfs=nfs)
-    for obs, d_iters in (('trace', 0), ('full', 0), ('full', 1)):
+    for obs, d_iters in (('none', 0), ('trace', 0), ('full', 0), ('full', 1)):
         _, (_, _, _, mz2, czz2, _), info2 = solve_manybody(
             mpo2_fwd, mpo2_adj, init2, t_max=t_max, step=dt, bath=cbath,
             observe=comb_pauli.observe_ising, arm_rank=16, back_rank=16,
             observability=obs, dual_iters=d_iters, max_lags=10, n_substeps=2,
             dual_arm_rank=8, dual_back_rank=8, bundle_rank=8, backbone_bundle_rank=8,
         )
-        assert info2['max_tr_err'] < 1e-12 and info2['dual_iters'] == d_iters
+        if obs != 'none':
+            assert info2['max_tr_err'] < 1e-12
+        assert info2['dual_iters'] == d_iters
         assert float(np.max(np.abs(mz2 - mz_ref))) < 1e-3
         assert float(np.max(np.abs(czz2 - czz_ref))) < 1e-3
 
@@ -350,3 +352,43 @@ def test_manybody_exciton_and_n64_stability():
     assert info64['max_tr_err'] < 1e-12
     assert float(np.min(pops64)) > -1e-2 and float(np.max(pops64)) < 1.0 + 1e-2
     assert nex64[-1] < nex64[0]
+
+
+def test_heterogeneous_empty_site0_arm_bt_false_and_small_coupled_rank():
+    # 1. Heterogeneous Gaussian bath with empty site 0 mirrors (bath_on_0, empty_1)
+    mpo_z = comb_pauli.build_ising_mpo(2, 0.0, 0.0, adjoint=False)
+    init_x = comb_pauli.all_polarized_roots(2, axis='x')
+    b_empty = dict(freq=[], rate=[], hr=[], temp=[])
+    b_one = dict(freq=[150.0], rate=[30.0], hr=[0.12], temp=[300.0])
+    _, (_, _, sx_01, _, _, _), info_01 = solve_manybody(
+        mpo_z, mpo_z, init_x, t_max=10.0, step=5.0, bath=[b_empty, b_one],
+        observe=comb_pauli.observe_ising, degree=4, arm_rank=8, back_rank=8,
+        observability='full', arm_bt=True, backbone_bt=True, max_lags=4,
+    )
+    _, (_, _, sx_10, _, _, _), _ = solve_manybody(
+        mpo_z, mpo_z, init_x, t_max=10.0, step=5.0, bath=[b_one, b_empty],
+        observe=comb_pauli.observe_ising, degree=4, arm_rank=8, back_rank=8,
+        observability='full', arm_bt=True, backbone_bt=True, max_lags=4,
+    )
+    assert abs(float(sx_01[-1, 0]) - 1.0) < 1e-12
+    assert float(sx_01[-1, 1]) < 0.99
+    assert float(np.max(np.abs(sx_01[:, ::-1] - sx_10))) < 1e-10
+
+    # 2. Gaussian `arm_bt=False` skips arm bundles
+    _, _, info_no_arm = solve_manybody(
+        mpo_z, mpo_z, init_x, t_max=10.0, step=5.0, bath=b_one,
+        observe=comb_pauli.observe_ising, degree=4, arm_rank=8, back_rank=8,
+        observability='full', arm_bt=False, backbone_bt=False, max_lags=4,
+    )
+    assert info_no_arm['arm_bt'] is False and info_no_arm['bundle_rank'] is None
+
+    # 3. Coupled bath with single nf=2 mode (dim=4 < default bundle_rank=12) works cleanly
+    mpo_i = comb_pauli.build_ising_mpo(2, 0.5, 0.4, adjoint=False)
+    mpo_ia = comb_pauli.build_ising_mpo(2, 0.5, 0.4, adjoint=True)
+    b_small = dict(omega=[[1.0]], gamma=[[0.4]], c=[0.25], nfs=[2])
+    _, (_, _, _, mz, _, _), info_sm = solve_manybody(
+        mpo_i, mpo_ia, comb_pauli.all_polarized_roots(2), t_max=0.4, step=0.2,
+        bath=b_small, observe=comb_pauli.observe_ising,
+        arm_rank=4, back_rank=6, observability='full', bundle_rank=12, max_lags=3,
+    )
+    assert np.all(np.isfinite(mz)) and info_sm['max_tr_err'] < 1e-12 and info_sm['bundle_rank'] <= 4

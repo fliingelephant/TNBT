@@ -2,16 +2,17 @@
 
 Three general drivers — zero problem-specific wrappers:
   - `solve`:          Single-exciton Hermitian sparse comb (`comb_1ex`).
-  - `solve_2des`:     Multi-sector 2D electronic spectroscopy (`comb_multi`).
+  - `solve_2des` / `linear_absorption`: Multi-sector 1D/2D spectroscopy (`comb_multi`).
   - `solve_manybody`: General `2^N` Pauli comb for any MPO and any bath
                       (`None`, Gaussian `bargmann`/`wh`/`fock`, or coupled bosonic MPOs).
 
-Every solver exposes one observability control:
+Every solver exposes one observability control routed through `bt.build_observability`:
   - `observability='none'`:  Plain SVD (`Q = empty`, unconstrained truncation).
   - `observability='trace'`: Zero-lag BT (`Q = {I}`, exact trace preservation).
   - `observability='full'`:  Full BT (`Q = {I} U Q_future`, or `Q_future` for traceless 2DES),
                              refined with `dual_iters: int = 0` primal-dual iterations.
 """
+from functools import partial
 from math import floor
 import time
 
@@ -53,13 +54,15 @@ def output_schedule(t_max, dt_out, step_fs):
 
 def _unpack_case(case):
     if isinstance(case, dict):
-        hamiltonian = jnp.asarray(case['hamiltonian'], dtype=jnp.float64)
+        raw_h = np.asarray(case['hamiltonian'])
+        hamiltonian = jnp.asarray(raw_h, dtype=jnp.complex128 if np.iscomplexobj(raw_h) else jnp.float64)
         rho0 = jnp.asarray(case['rho0'], dtype=jnp.complex128)
         bath_spec = case['bath']
         times = case.get('times', case)
         dt_out, t_max = float(times['dt_out']), float(times['t_max'])
     else:
-        hamiltonian = jnp.asarray(case.hamiltonian, dtype=jnp.float64)
+        raw_h = np.asarray(case.hamiltonian)
+        hamiltonian = jnp.asarray(raw_h, dtype=jnp.complex128 if np.iscomplexobj(raw_h) else jnp.float64)
         rho0 = jnp.asarray(case.rho0, dtype=jnp.complex128)
         bath_spec = case.bath
         dt_out, t_max = float(case.dt_out), float(case.t_max)
@@ -104,7 +107,7 @@ def solve(
 ):
     """Evolve a single-exciton open quantum system on `comb_1ex`."""
     back_exact = _observability_exact(observability)
-    gate_fn, row_fn = bath_mod.gate_fn_for(basis)
+    _, row_fn = bath_mod.gate_fn_for(basis)
     n_sites, hamiltonian, rho0, bath_spec, dt_out, t_max = _unpack_case(case)
     if custom_gates is not None:
         site_params, shared_bath = None, isinstance(custom_gates[0], jnp.ndarray)
@@ -112,9 +115,10 @@ def solve(
         raw_baths, shared_bath = bath_mod.normalize_bath(bath_spec, n_sites)
         site_params = [bath_mod.bath_parameters(raw) for raw in raw_baths]
 
-    leg_metric0 = bath_mod.metric(
+    leg_metrics = bath_mod.metric(
         basis, site_params, shared_bath, degree, n_sites=n_sites, custom_metric=custom_metric,
-    )[0]
+    )
+    leg_metric0 = leg_metrics[0]
     trace_vec, bundle_scale = leg_metric0.trace_vec, float(leg_metric0.trace_norm)
     arm_exact = None if back_exact is None else ('e0' if trace_vec is None else trace_vec)
     bath_mod.check_wh_limits(basis, degree, site_params, bundle_scale, exact=back_exact)
@@ -128,12 +132,15 @@ def solve(
         fut = future_metric
     else:
         pilot_lags = min(max_lags, max(20, int(round(120.0 / step_fs))))
-        pilot_init = (
-            comb_1ex.matrix_network(rho0),
-            comb_1ex.matrix_network(jnp.eye(n_sites, dtype=jnp.complex128) / n_sites),
-        )
+        pilot_init = None
 
         def _run_pass(adjoint, guide):
+            nonlocal pilot_init
+            if not adjoint and pilot_init is None:
+                pilot_init = (
+                    comb_1ex.matrix_network(rho0),
+                    comb_1ex.matrix_network(jnp.eye(n_sites, dtype=jnp.complex128) / n_sites),
+                )
             return comb_1ex.build_future(
                 hamiltonian, site_params, shared_bath, step_fs,
                 degree=degree, observables=observables,
@@ -154,25 +161,19 @@ def solve(
     schedule = output_schedule(t_max, dt_out, step_fs)
     offsets = tuple(sorted({offset for _, _, offset in schedule if offset > 0.0}))
 
-    step_arr = jnp.asarray(step_fs, dtype=jnp.float64)
+    if custom_gates is not None and offsets:
+        raise ValueError('custom_gates requires dt_out to be an integer multiple of step_fs.')
+    raw_gates_list = bath_mod.step_gates(
+        basis, site_params, shared_bath, step_fs, degree,
+        n_sites=n_sites, adjoint=False, metrics=leg_metrics, custom_gates=custom_gates,
+    )
     offsets_arr = jnp.asarray(offsets, dtype=jnp.float64) if offsets else jnp.zeros((0,), dtype=jnp.float64)
-    if custom_gates is not None:
-        if offsets:
-            raise ValueError('custom_gates requires dt_out to be an integer multiple of step_fs.')
-        cg_fwd = custom_gates[0]
-        raw_gates_list = [cg_fwd] * n_sites if isinstance(cg_fwd, jnp.ndarray) else list(cg_fwd)
+    if custom_gates is not None or not offsets:
         raw_rows_list = [jnp.zeros((0, g.shape[0], g.shape[-1]), dtype=jnp.complex128) for g in raw_gates_list]
     elif shared_bath:
-        raw_g = gate_fn(site_params[0], step_arr, degree, adjoint=False)
-        raw_r = (row_fn(site_params[0], offsets_arr, degree)
-                 if offsets else jnp.zeros((0, site_params[0].shape[0], raw_g.shape[-1]), dtype=jnp.complex128))
-        raw_gates_list, raw_rows_list = [raw_g] * n_sites, [raw_r] * n_sites
+        raw_rows_list = [row_fn(site_params[0], offsets_arr, degree)] * n_sites
     else:
-        raw_gates_list = [gate_fn(p, step_arr, degree, adjoint=False) for p in site_params]
-        raw_rows_list = [
-            row_fn(p, offsets_arr, degree) if offsets else jnp.zeros((0, p.shape[0], g.shape[-1]), dtype=jnp.complex128)
-            for p, g in zip(site_params, raw_gates_list)
-        ]
+        raw_rows_list = [row_fn(p, offsets_arr, degree) for p in site_params]
 
     gates = tuple(tuple(g[k] for k in range(g.shape[0])) for g in raw_gates_list)
     rows = {
@@ -247,15 +248,470 @@ def solve(
 
 
 # ---------------------------------------------------------------------------
-# 2. 2DES multi-exciton spectroscopy entrypoint
+# 2. Multi-exciton 1D linear absorption & 3rd-order 2DES spectroscopy
 # ---------------------------------------------------------------------------
 
-solve_2des = comb_multi.response_2des
+def _shift_hamiltonian(h, frame_freq=None):
+    raw = np.asarray(h)
+    h = raw.astype(np.complex128 if np.iscomplexobj(raw) else np.float64)
+    if frame_freq is None:
+        frame_freq = float(np.trace(h).real / h.shape[0])
+    return h - frame_freq * np.eye(h.shape[0], dtype=h.dtype), float(frame_freq)
+
+
+def _sample_from(steps, count):
+    if len(steps) <= count:
+        return list(steps)
+    idx = sorted(set(int(i) for i in np.linspace(0, len(steps) - 1, count)))
+    return [steps[i] for i in idx]
+
+
+def linear_absorption(
+    hamiltonian, bath, dipole, n_steps, step_fs, *,
+    degree=6, arm_rank=16, back_rank=16, k_exp=2, krylov_dim=6,
+    frame_freq=None, observability='full', bundle_rank=16,
+    q_samples=24, basis='bargmann',
+):
+    """Linear optical response `I(t)` via multi-sector `comb_multi`."""
+    exact_flag = None if _observability_exact(observability) is None else 'auto'
+    h_rot, w_ref = _shift_hamiltonian(hamiltonian, frame_freq)
+    n_sites = h_rot.shape[0]
+    prep = comb_multi.prepare_propagator(h_rot, bath, step_fs, degree=degree, basis=basis)
+
+    mu = np.asarray(dipole, dtype=np.complex128)
+    vac_r = comb_multi.vacuum_network(n_sites)
+    init_r = comb_multi.kick_ket(vac_r, mu, create=True)
+    init_a = comb_multi.initial_arms(prep['site_dims'])
+    init_a_bwd = comb_multi.initial_arms(prep['site_dims'], init_vec=prep['leg_metrics'][0].dual_init_vec)
+
+    fut = None
+    if observability == 'full' and n_steps > 0:
+        bwd_steps = _sample_from(list(range(1, n_steps + 1)), q_samples)
+        bwd_saved = comb_multi.evolve_state(
+            init_r, init_a_bwd, h_rot, bath, max(bwd_steps), step_fs,
+            degree=degree, arm_rank=min(arm_rank, 8), back_rank=min(back_rank, 8),
+            k_exp=k_exp, krylov_dim=krylov_dim, adjoint=True, save_steps=bwd_steps,
+            prebuilt=prep, basis=basis, exact='auto',
+        )
+        fut = comb_multi.build_observability_from_states(
+            [bwd_saved[k] for k in bwd_steps], prep['mode_counts'],
+            observability='full', bundle_rank=bundle_rank, leg_metrics=prep['leg_metrics'],
+        )
+
+    fwd_steps = list(range(n_steps + 1))
+    saved = comb_multi.evolve_state(
+        init_r, init_a, h_rot, bath, n_steps, step_fs,
+        degree=degree, arm_rank=arm_rank, back_rank=back_rank,
+        k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut,
+        save_steps=fwd_steps, prebuilt=prep, basis=basis, exact=exact_flag,
+    )
+    det_scale = prep['det_scale']
+    corr = np.array([
+        det_scale * complex(comb_multi.comb_inner(init_r, init_a_bwd, *saved[k], pair_mats=prep['pair_mats']))
+        for k in fwd_steps
+    ], dtype=np.complex128)
+    return np.arange(n_steps + 1, dtype=np.float64) * step_fs, corr, w_ref
+
+
+def isotropic_linear(hamiltonian, bath, dipole_vectors, n_steps, step_fs, **kwargs):
+    """Orientational average of linear absorption over 3 Cartesian axes."""
+    vecs = np.asarray(dipole_vectors, dtype=np.float64)
+    assert vecs.ndim == 2 and vecs.shape[1] == 3
+    corr_avg = None
+    for axis in range(3):
+        times, corr, w_ref = linear_absorption(hamiltonian, bath, vecs[:, axis], n_steps, step_fs, **kwargs)
+        corr_avg = corr / 3.0 if corr_avg is None else corr_avg + corr / 3.0
+    return times, corr_avg, w_ref
+
+
+def solve_2des(
+    hamiltonian, bath, dipoles, n1, n2, n3, step_fs, *,
+    degree=6, arm_rank=16, back_rank=16, bundle_rank=16,
+    k_exp=2, krylov_dim=6, observability='full', backbone_bt=True,
+    dual_iters=1, frame_freq=None, t2_save=None,
+    pathways=('R1', 'R2', 'R3', 'R4', 'R5', 'R6'),
+    q_samples=24, sample_stride=1, t1_batch_size=16, basis='bargmann',
+):
+    """3rd-order 2DES response functions `R1..R6(t1, t2, t3)` driven by `bt.build_observability`."""
+    exact_flag = None if _observability_exact(observability) is None else 'auto'
+    h_rot, w_ref = _shift_hamiltonian(hamiltonian, frame_freq)
+    n_sites = h_rot.shape[0]
+    if isinstance(dipoles, (tuple, list)) and len(dipoles) == 4 and np.ndim(dipoles[0]) == 1:
+        mu1, mu2, mu3, mu4 = [np.asarray(m, dtype=np.complex128) for m in dipoles]
+    else:
+        m = np.asarray(dipoles, dtype=np.complex128)
+        mu1 = mu2 = mu3 = mu4 = m
+
+    stride = max(1, int(sample_stride))
+    prep = comb_multi.prepare_propagator(h_rot, bath, step_fs, degree=degree, basis=basis)
+    leg_metrics = prep['leg_metrics']
+    t1_steps = list(range(0, n1 + 1, stride))
+    bwd_steps = list(range(0, n3 + 1, stride))
+    t2_steps = list(range(n2 + 1)) if t2_save is None else sorted(set(int(i) for i in t2_save))
+    t2_max = max(t2_steps)
+    p_set = set(pathways)
+    need_eg = bool(p_set & {'R1', 'R2', 'R4', 'R5'})
+    need_fe = bool(p_set & {'R3', 'R6'}) and n_sites >= 2
+    need_gsb = bool(p_set & {'R2', 'R5'})
+    need_reph_se = bool(p_set & {'R1'}) or (bool(p_set & {'R3'}) and need_fe)
+    need_nr_se = bool(p_set & {'R4'}) or (bool(p_set & {'R6'}) and need_fe)
+
+    vac_r = comb_multi.vacuum_network(n_sites)
+    vac_a = comb_multi.initial_arms(prep['site_dims'])
+    vac_a_bwd = comb_multi.initial_arms(prep['site_dims'], init_vec=leg_metrics[0].dual_init_vec)
+    pil_arm, pil_back = min(arm_rank, 6), min(back_rank, 6)
+    pil_t1_idx = _sample_from(t1_steps, min(12, len(t1_steps)))
+    pil_t2_idx = _sample_from(list(range(t2_max + 1)), min(12, t2_max + 1))
+
+    def _run_backward(f_bwd_eg, f_bwd_fe, bwd_exact):
+        b_eg = b_fe = None
+        if need_eg:
+            o_eg0 = comb_multi.kick_ket(vac_r, mu4, create=True)
+            b_eg = comb_multi.evolve_state(
+                o_eg0, vac_a_bwd, h_rot, bath, bwd_steps[-1], step_fs,
+                degree=degree, arm_rank=arm_rank, back_rank=back_rank,
+                k_exp=k_exp, krylov_dim=krylov_dim, adjoint=True,
+                fut=f_bwd_eg, save_steps=bwd_steps, prebuilt=prep, basis=basis, exact=bwd_exact,
+            )
+        if need_fe:
+            o_fe0 = comb_multi.kick_ket(comb_multi.identity_network(n_sites, 1), mu4, create=True)
+            b_fe = comb_multi.evolve_state(
+                o_fe0, vac_a_bwd, h_rot, bath, bwd_steps[-1], step_fs,
+                degree=degree, arm_rank=arm_rank, back_rank=back_rank,
+                k_exp=k_exp, krylov_dim=krylov_dim, adjoint=True,
+                fut=f_bwd_fe, save_steps=bwd_steps, prebuilt=prep, basis=basis, exact=bwd_exact,
+            )
+        return b_eg, b_fe
+
+    def _run_2des_pass(adjoint, guide):
+        if adjoint:
+            f_bwd_eg = None if guide is None else guide['fut_bwd_eg']
+            f_bwd_fe = None if guide is None else guide['fut_bwd_fe']
+            b_eg, b_fe = _run_backward(f_bwd_eg, f_bwd_fe, 'auto')
+            f_t1 = f_t2 = None
+            nz_bwd = [k for k in bwd_steps if k > 0]
+            if b_eg is not None and nz_bwd:
+                q_idx1 = _sample_from(nz_bwd, q_samples)
+                f_t1 = comb_multi.build_observability_from_states(
+                    [b_eg[k] for k in q_idx1], prep['mode_counts'], observability='full',
+                    bundle_rank=bundle_rank, backbone_bt=backbone_bt,
+                    backbone_bundle_rank=bundle_rank, leg_metrics=leg_metrics,
+                )
+            if need_reph_se or need_nr_se:
+                q_idx2 = _sample_from(bwd_steps, q_samples)
+                q_states_2 = []
+                for k in q_idx2:
+                    if b_eg is not None and (p_set & {'R1', 'R4'}):
+                        q_states_2.append((comb_multi.kick_bra(b_eg[k][0], mu3, create=True), b_eg[k][1]))
+                    if b_fe is not None and (p_set & {'R3', 'R6'}):
+                        q_states_2.append((comb_multi.kick_ket(b_fe[k][0], mu3, create=False), b_fe[k][1]))
+                if need_reph_se and need_nr_se:
+                    q_states_2 = q_states_2 + [comb_multi.adjoint_state(*q) for q in q_states_2]
+                f_t2 = comb_multi.build_observability_from_states(
+                    q_states_2, prep['mode_counts'], observability='full',
+                    bundle_rank=bundle_rank, backbone_bt=backbone_bt,
+                    backbone_bundle_rank=bundle_rank, leg_metrics=leg_metrics,
+                )
+            return dict(bwd_eg=b_eg, bwd_fe=b_fe, fut_t1=f_t1, fut_t2=f_t2, info={})
+
+        f_t1 = None if guide is None else guide['fut_t1']
+        f_t2 = None if guide is None else guide['fut_t2']
+        p_eg_states, p_fe_states = [], []
+        if need_eg and pil_t1_idx:
+            a_pil0 = comb_multi.kick_ket(vac_r, mu1, create=True)
+            a_pil = comb_multi.evolve_state(
+                a_pil0, vac_a, h_rot, bath, pil_t1_idx[-1], step_fs,
+                degree=degree, arm_rank=pil_arm, back_rank=pil_back,
+                k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False,
+                fut=f_t1, save_steps=pil_t1_idx, prebuilt=prep, basis=basis, exact='auto',
+            )
+            p_eg_states.extend(a_pil[k] for k in pil_t1_idx)
+        if (need_fe or (need_eg and (need_reph_se or need_nr_se))) and pil_t2_idx:
+            y_pil0 = comb_multi.kick_ket(comb_multi.kick_bra(vac_r, mu1, create=True), mu2, create=True)
+            y_pil = comb_multi.evolve_state(
+                y_pil0, vac_a, h_rot, bath, pil_t2_idx[-1], step_fs,
+                degree=degree, arm_rank=pil_arm, back_rank=pil_back,
+                k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False,
+                fut=f_t2, save_steps=pil_t2_idx, prebuilt=prep, basis=basis, exact='auto',
+            )
+            for k in pil_t2_idx:
+                r_p, a_p = y_pil[k]
+                if need_eg and (p_set & {'R1', 'R4'}):
+                    p_eg_states.append((comb_multi.kick_bra(r_p, mu3, create=False), a_p))
+                if need_fe:
+                    p_fe_states.append((comb_multi.kick_ket(r_p, mu3, create=True), a_p))
+        fut_bwd_eg = (comb_multi.build_observability_from_states(
+            p_eg_states, prep['mode_counts'], observability='full',
+            bundle_rank=bundle_rank, backbone_bt=backbone_bt,
+            backbone_bundle_rank=bundle_rank, leg_metrics=leg_metrics, adjoint_guide=True,
+        ) if (need_eg and p_eg_states) else None)
+        fut_bwd_fe = (comb_multi.build_observability_from_states(
+            p_fe_states, prep['mode_counts'], observability='full',
+            bundle_rank=bundle_rank, backbone_bt=backbone_bt,
+            backbone_bundle_rank=bundle_rank, leg_metrics=leg_metrics, adjoint_guide=True,
+        ) if (need_fe and p_fe_states) else None)
+        return dict(fut_bwd_eg=fut_bwd_eg, fut_bwd_fe=fut_bwd_fe, info={})
+
+    obs_out = bt.build_observability(_run_2des_pass, observability=observability, dual_iters=dual_iters)
+    if observability == 'full':
+        bwd_eg, bwd_fe = obs_out['bwd_eg'], obs_out['bwd_fe']
+        fut_t1, fut_t2 = obs_out['fut_t1'], obs_out['fut_t2']
+    else:
+        bwd_eg, bwd_fe = _run_backward(None, None, exact_flag)
+        fut_t1 = fut_t2 = None
+
+    batch_eg = (comb_multi.prepare_bra_batch([bwd_eg[k] for k in bwd_steps], pair_mats=prep['pair_mats'])
+                if bwd_eg is not None else None)
+    batch_fe = (comb_multi.prepare_bra_batch([bwd_fe[k] for k in bwd_steps], pair_mats=prep['pair_mats'])
+                if bwd_fe is not None else None)
+
+    gsb_gates = None
+    if need_gsb:
+        gsb_gates = [
+            [g[:, 0] for g in bath_mod.step_gates(
+                basis, prep['site_params'], prep['shared'], s2 * step_fs, degree,
+                n_sites=n_sites, adjoint=False, metrics=leg_metrics,
+            )]
+            for s2 in t2_steps
+        ]
+
+    a0_r = comb_multi.kick_ket(vac_r, mu1, create=True)
+    a_saved = comb_multi.evolve_state(
+        a0_r, vac_a, h_rot, bath, t1_steps[-1], step_fs,
+        degree=degree, arm_rank=arm_rank, back_rank=back_rank,
+        k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut_t1,
+        save_steps=t1_steps, prebuilt=prep, basis=basis, exact=exact_flag,
+    )
+
+    out = {k: np.zeros((len(t1_steps), len(t2_steps), len(bwd_steps)), dtype=np.complex128) for k in pathways}
+
+    def _transform_arms(arms, mats):
+        if mats is None:
+            return arms
+        return tuple(jnp.einsum('mpq,mlqr->mlpr', mats[s], arms[s]) for s in range(n_sites))
+
+    def _transform_arms_b(arms_b, mats):
+        if mats is None:
+            return arms_b
+        return tuple(jnp.einsum('mpq,bmlqr->bmlpr', mats[s], arms_b[s]) for s in range(n_sites))
+
+    def _adjoint_batch(roots_b, arms_b):
+        return (
+            [{((l[1], l[0]), (r[1], r[0])): v.conj() for (l, r), v in rs.items()} for rs in roots_b],
+            tuple(a.conj() for a in arms_b),
+        )
+
+    def _kick_batch(roots_b, mu_vec, ket=True, create=True):
+        b_n = next(iter(roots_b[0].values())).shape[0]
+        fn = comb_multi.kick_ket if ket else comb_multi.kick_bra
+        kicked = [fn([{k: v[i] for k, v in rs.items()} for rs in roots_b], mu_vec, create=create) for i in range(b_n)]
+        return [{k: jnp.stack([r[s][k] for r in kicked], axis=0) for k in kicked[0][s]} for s in range(n_sites)]
+
+    bs = max(1, int(t1_batch_size))
+    n_t1 = len(t1_steps)
+    for start in range(0, n_t1, bs):
+        end = min(n_t1, start + bs)
+        chunk_s1 = t1_steps[start:end]
+        actual = len(chunk_s1)
+        pad_s1 = chunk_s1 + [chunk_s1[-1]] * (bs - actual) if (n_t1 > bs and actual < bs) else chunk_s1
+
+        if bs == 1:
+            r1_nr, a1_nr = a_saved[chunk_s1[0]]
+            r1_reph, a1_reph = comb_multi.adjoint_state(r1_nr, a1_nr)
+            if 'R2' in p_set:
+                r2_gsb = comb_multi.kick_ket(comb_multi.kick_bra(r1_reph, mu2, create=False), mu3, create=True)
+                for j2 in range(len(t2_steps)):
+                    out['R2'][start, j2, :] = np.asarray(comb_multi.batch_comb_inner(batch_eg, r2_gsb, _transform_arms(a1_reph, gsb_gates[j2])))
+            if 'R5' in p_set:
+                r5_gsb = comb_multi.kick_ket(comb_multi.kick_ket(r1_nr, mu2, create=False), mu3, create=True)
+                for j2 in range(len(t2_steps)):
+                    out['R5'][start, j2, :] = np.asarray(comb_multi.batch_comb_inner(batch_eg, r5_gsb, _transform_arms(a1_nr, gsb_gates[j2])))
+            if need_reph_se:
+                y0_r = comb_multi.kick_ket(r1_reph, mu2, create=True)
+                y2_saved = comb_multi.evolve_state(
+                    y0_r, a1_reph, h_rot, bath, t2_max, step_fs,
+                    degree=degree, arm_rank=arm_rank, back_rank=back_rank,
+                    k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut_t2,
+                    save_steps=t2_steps, prebuilt=prep, basis=basis, exact=exact_flag,
+                )
+                for j2, s2 in enumerate(t2_steps):
+                    r2, a2 = y2_saved[s2]
+                    if 'R1' in p_set:
+                        out['R1'][start, j2, :] = np.asarray(comb_multi.batch_comb_inner(batch_eg, comb_multi.kick_bra(r2, mu3, create=False), a2))
+                    if 'R3' in p_set and batch_fe is not None:
+                        out['R3'][start, j2, :] = -np.asarray(comb_multi.batch_comb_inner(batch_fe, comb_multi.kick_ket(r2, mu3, create=True), a2))
+                    if need_nr_se:
+                        r2_nr, a2_nr = comb_multi.adjoint_state(r2, a2)
+                        if 'R4' in p_set:
+                            out['R4'][start, j2, :] = np.asarray(comb_multi.batch_comb_inner(batch_eg, comb_multi.kick_bra(r2_nr, mu3, create=False), a2_nr))
+                        if 'R6' in p_set and batch_fe is not None:
+                            out['R6'][start, j2, :] = -np.asarray(comb_multi.batch_comb_inner(batch_fe, comb_multi.kick_ket(r2_nr, mu3, create=True), a2_nr))
+            elif need_nr_se:
+                y0_r = comb_multi.kick_bra(r1_nr, mu2, create=True)
+                y2_saved = comb_multi.evolve_state(
+                    y0_r, a1_nr, h_rot, bath, t2_max, step_fs,
+                    degree=degree, arm_rank=arm_rank, back_rank=back_rank,
+                    k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut_t2,
+                    save_steps=t2_steps, prebuilt=prep, basis=basis, exact=exact_flag,
+                )
+                for j2, s2 in enumerate(t2_steps):
+                    r2, a2 = y2_saved[s2]
+                    if 'R4' in p_set:
+                        out['R4'][start, j2, :] = np.asarray(comb_multi.batch_comb_inner(batch_eg, comb_multi.kick_bra(r2, mu3, create=False), a2))
+                    if 'R6' in p_set and batch_fe is not None:
+                        out['R6'][start, j2, :] = -np.asarray(comb_multi.batch_comb_inner(batch_fe, comb_multi.kick_ket(r2, mu3, create=True), a2))
+            continue
+
+        nr_list = [a_saved[s1] for s1 in pad_s1]
+        reph_list = [comb_multi.adjoint_state(r, a) for r, a in nr_list]
+        if 'R2' in p_set:
+            r2_b, a2_b = comb_multi.stack_states(
+                [(comb_multi.kick_ket(comb_multi.kick_bra(r, mu2, create=False), mu3, create=True), a) for r, a in reph_list],
+                arm_rank=arm_rank,
+            )
+            for j2 in range(len(t2_steps)):
+                out['R2'][start:end, j2, :] = np.asarray(comb_multi.batch_comb_inner_many(batch_eg, r2_b, _transform_arms_b(a2_b, gsb_gates[j2])))[:actual]
+        if 'R5' in p_set:
+            r5_b, a5_b = comb_multi.stack_states(
+                [(comb_multi.kick_ket(comb_multi.kick_ket(r, mu2, create=False), mu3, create=True), a) for r, a in nr_list],
+                arm_rank=arm_rank,
+            )
+            for j2 in range(len(t2_steps)):
+                out['R5'][start:end, j2, :] = np.asarray(comb_multi.batch_comb_inner_many(batch_eg, r5_b, _transform_arms_b(a5_b, gsb_gates[j2])))[:actual]
+        if need_reph_se:
+            y0_b, ay0_b = comb_multi.stack_states([(comb_multi.kick_ket(r, mu2, create=True), a) for r, a in reph_list], arm_rank=arm_rank)
+            y2_saved = comb_multi.evolve_states_batch(
+                y0_b, ay0_b, h_rot, bath, t2_max, step_fs,
+                degree=degree, arm_rank=arm_rank, back_rank=back_rank,
+                k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut_t2,
+                save_steps=t2_steps, prebuilt=prep, basis=basis, exact=exact_flag,
+            )
+            for j2, s2 in enumerate(t2_steps):
+                r2_b, a2_b = y2_saved[s2]
+                if 'R1' in p_set:
+                    out['R1'][start:end, j2, :] = np.asarray(comb_multi.batch_comb_inner_many(batch_eg, _kick_batch(r2_b, mu3, ket=False, create=False), a2_b))[:actual]
+                if 'R3' in p_set and batch_fe is not None:
+                    out['R3'][start:end, j2, :] = -np.asarray(comb_multi.batch_comb_inner_many(batch_fe, _kick_batch(r2_b, mu3, ket=True, create=True), a2_b))[:actual]
+                if need_nr_se:
+                    r2_nrb, a2_nrb = _adjoint_batch(r2_b, a2_b)
+                    if 'R4' in p_set:
+                        out['R4'][start:end, j2, :] = np.asarray(comb_multi.batch_comb_inner_many(batch_eg, _kick_batch(r2_nrb, mu3, ket=False, create=False), a2_nrb))[:actual]
+                    if 'R6' in p_set and batch_fe is not None:
+                        out['R6'][start:end, j2, :] = -np.asarray(comb_multi.batch_comb_inner_many(batch_fe, _kick_batch(r2_nrb, mu3, ket=True, create=True), a2_nrb))[:actual]
+        elif need_nr_se:
+            y0_b, ay0_b = comb_multi.stack_states([(comb_multi.kick_bra(r, mu2, create=True), a) for r, a in nr_list], arm_rank=arm_rank)
+            y2_saved = comb_multi.evolve_states_batch(
+                y0_b, ay0_b, h_rot, bath, t2_max, step_fs,
+                degree=degree, arm_rank=arm_rank, back_rank=back_rank,
+                k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut_t2,
+                save_steps=t2_steps, prebuilt=prep, basis=basis, exact=exact_flag,
+            )
+            for j2, s2 in enumerate(t2_steps):
+                r2_b, a2_b = y2_saved[s2]
+                if 'R4' in p_set:
+                    out['R4'][start:end, j2, :] = np.asarray(comb_multi.batch_comb_inner_many(batch_eg, _kick_batch(r2_b, mu3, ket=False, create=False), a2_b))[:actual]
+                if 'R6' in p_set and batch_fe is not None:
+                    out['R6'][start:end, j2, :] = -np.asarray(comb_multi.batch_comb_inner_many(batch_fe, _kick_batch(r2_b, mu3, ket=True, create=True), a2_b))[:actual]
+
+    det_scale = prep['det_scale']
+    if det_scale != 1.0:
+        for k in out:
+            out[k] *= det_scale
+    t1 = np.asarray(t1_steps, dtype=np.float64) * step_fs
+    t2 = np.asarray(t2_steps, dtype=np.float64) * step_fs
+    t3 = np.asarray(bwd_steps, dtype=np.float64) * step_fs
+    return t1, t2, t3, out, w_ref
+
+
+def isotropic_2des(hamiltonian, bath, dipole_vectors, n1, n2, n3, step_fs, **kwargs):
+    """Exact 6-axis icosahedral (spherical 5-design) orientational average of parallel 2DES."""
+    vecs = np.asarray(dipole_vectors, dtype=np.float64)
+    assert vecs.ndim == 2 and vecs.shape[1] == 3
+    axes = comb_multi.ICOSAHEDRON_POLARIZATIONS
+    out_avg = None
+    for e_vec in axes:
+        mu = vecs @ e_vec
+        t1, t2, t3, res, w_ref = solve_2des(hamiltonian, bath, mu, n1, n2, n3, step_fs, **kwargs)
+        if out_avg is None:
+            out_avg = {k: v / len(axes) for k, v in res.items()}
+        else:
+            for k in out_avg:
+                out_avg[k] += res[k] / len(axes)
+    return t1, t2, t3, out_avg, w_ref
+
+
+def spectrum_2des(t1, t3, responses, w_ref=0.0, *, pad_factor=4, gamma_fs=0.0):
+    """2D Fourier transform of `(R1..R6)` into absorptive `(w1, w3)` spectrum."""
+    dt1 = float(t1[1] - t1[0])
+    dt3 = float(t3[1] - t3[0])
+    n1, n3 = len(t1), len(t3)
+    m1 = int(2 ** np.ceil(np.log2(max(2, n1 * pad_factor))))
+    m3 = int(2 ** np.ceil(np.log2(max(2, n3 * pad_factor))))
+    w1_win = np.ones(n1, dtype=np.float64); w1_win[0] = 0.5
+    w3_win = np.ones(n3, dtype=np.float64); w3_win[0] = 0.5
+    if gamma_fs > 0.0:
+        w1_win *= np.exp(-t1 / gamma_fs)
+        w3_win *= np.exp(-t3 / gamma_fs)
+    r_reph = sum(responses[k] for k in ('R1', 'R2', 'R3') if k in responses)
+    r_nr = sum(responses[k] for k in ('R4', 'R5', 'R6') if k in responses)
+    win = w1_win[:, None, None] * w3_win[None, None, :]
+    s_reph = np.fft.fftshift(np.fft.ifft(np.fft.fft(r_reph * win, n=m1, axis=0), n=m3, axis=2) * (m3 * dt1 * dt3), axes=(0, 2))
+    s_nr = np.fft.fftshift(np.fft.ifft(np.fft.ifft(r_nr * win, n=m1, axis=0), n=m3, axis=2) * (m1 * m3 * dt1 * dt3), axes=(0, 2))
+    w1_cm = np.fft.fftshift(np.fft.fftfreq(m1, d=dt1)) * (2.0 * np.pi / bath_mod.CM_TO_RAD_FS) + w_ref
+    w3_cm = np.fft.fftshift(np.fft.fftfreq(m3, d=dt3)) * (2.0 * np.pi / bath_mod.CM_TO_RAD_FS) + w_ref
+    return w1_cm, w3_cm, (s_reph + s_nr).real, s_reph, s_nr
 
 
 # ---------------------------------------------------------------------------
 # 3. Unified 2^N many-body open comb solver (any MPO, any bath)
 # ---------------------------------------------------------------------------
+
+@partial(
+    jax.jit,
+    static_argnames=(
+        'has_bath', 'back_rank', 'arm_rank', 'k_exp', 'krylov_dim',
+        'sub_half', 'n_substeps', 'back_exact', 'arm_exact_mode',
+        'bundle_scale', 'uniform_arms', 'alpha_sys', 'observe',
+    ),
+)
+def _manybody_step_jit(
+    r_cur, a_cur, at_cur, mpo_fwd, half_step, full_step,
+    gates, bundles, back_tensors, back_heads, arm_exact_vec, trace_vec,
+    *, has_bath, back_rank, arm_rank, k_exp, krylov_dim, sub_half, n_substeps,
+    back_exact, arm_exact_mode, bundle_scale, uniform_arms, alpha_sys, observe,
+):
+    arm_exact = None if arm_exact_mode == 'none' else ('e0' if arm_exact_mode == 'e0' else arm_exact_vec)
+    n_sites = len(r_cur)
+    if has_bath:
+        r_cur = comb_pauli._tdvp_core(
+            r_cur, mpo_fwd, half_step, 0, back_rank, k_exp, krylov_dim, sub_half, True,
+            back_tensors, back_heads, at_cur, back_exact,
+        )
+        r_cur, a_cur, at_cur = comb_pauli._arm_sweep_trace(
+            r_cur, a_cur, at_cur, mpo_fwd, gates, bundles, arm_rank, back_rank, k_exp,
+            arm_exact, bundle_scale, back_exact, uniform_arms, alpha=alpha_sys,
+        )
+        r_cur = comb_pauli._tdvp_core(
+            r_cur, mpo_fwd, half_step, n_sites - 1, back_rank, k_exp, krylov_dim, sub_half, True,
+            back_tensors, back_heads, at_cur, back_exact,
+        )
+    else:
+        r_cur = comb_pauli._tdvp_core(
+            r_cur, mpo_fwd, full_step, 0, back_rank, k_exp, krylov_dim, n_substeps, True,
+            back_tensors, back_heads, at_cur, back_exact,
+        )
+    if back_exact is not None or not has_bath:
+        frame = comb_pauli.vacuum_frame(r_cur)
+    else:
+        frame = tuple(
+            jnp.einsum(
+                'lpib,i->lpb', r_cur[s],
+                arm_ops.contract_arm(a_cur[s], (trace_vec,) * len(a_cur[s]) if trace_vec is not None else ()),
+            )
+            for s in range(n_sites)
+        )
+    return r_cur, a_cur, at_cur, comb_pauli.trace_frame(frame), observe(frame)
+
 
 def solve_manybody(
     mpo_fwd,
@@ -290,22 +746,7 @@ def solve_manybody(
     future_metric=None,
     emit=None,
 ):
-    """Evolve any `2^N` Pauli-comb Liouvillian MPO with no bath, Gaussian bath, or coupled bosonic bath.
-
-    Parameters
-    ----------
-    mpo_fwd, mpo_adj : tuple of 4D MPO cores (primal `B^(alpha)` and dual `Sigma` bases).
-    init_roots : list of initial 4D Pauli-comb roots (normalized trace = 1).
-    t_max, step : total propagation horizon and coarse step size (same time units as MPO).
-    bath : `None`, Gaussian bath dict/list (`freq`, `rate`, `hr`, `temp`), or coupled bosonic bath
-           dict (`omega`, `gamma`, `c`, `nfs`, optional `eig_vals`/`gamma_up`/`basis`/`n_bars`).
-    observables : list of dual target observable roots for `observability='full'` (optional).
-    observe : callable `frame -> PyTree` evaluated at every coarse time point.
-
-    Returns
-    -------
-    `(times, readouts, info)` where `readouts` stacks `observe(frame)` across time.
-    """
+    """Evolve any `2^N` Pauli-comb Liouvillian MPO with no bath, Gaussian bath, or coupled bosonic bath."""
     t_start = time.perf_counter()
     back_exact = _observability_exact(observability)
     n_sites = len(mpo_fwd)
@@ -327,7 +768,7 @@ def solve_manybody(
     elif bath is not None:
         raw_baths, shared_bath = bath_mod.normalize_bath(bath, n_sites)
         site_params = [bath_mod.bath_parameters(raw) for raw in raw_baths]
-        has_bath = site_params[0].shape[0] > 0
+        has_bath = any(p.shape[0] > 0 for p in site_params)
     else:
         has_bath = False
 
@@ -348,11 +789,11 @@ def solve_manybody(
                 )
 
             fut = bt.build_observability(_run_coupled_pass, observability=observability, dual_iters=dual_iters)
-        trace_vec = bundle_scale = arm_exact = None
+        leg_metrics = trace_vec = bundle_scale = arm_exact = None
     else:
-        gate_fn, _ = bath_mod.gate_fn_for(basis)
-        leg_metric0 = (bath_mod.metric(basis, site_params, shared_bath, degree, n_sites=n_sites)[0]
-                       if has_bath else bt.LocalMetric())
+        leg_metrics = (bath_mod.metric(basis, site_params, shared_bath, degree, n_sites=n_sites)
+                       if has_bath else [bt.LocalMetric()] * n_sites)
+        leg_metric0 = leg_metrics[0]
         trace_vec, bundle_scale = leg_metric0.trace_vec, float(leg_metric0.trace_norm)
         arm_exact = None if back_exact is None else ('e0' if trace_vec is None else trace_vec)
         if has_bath:
@@ -366,7 +807,7 @@ def solve_manybody(
                     degree=degree, observables=(observables if adjoint else [init_roots]),
                     max_lags=max_lags, stop_tol=stop_tol,
                     dual_arm_rank=dual_arm_rank, dual_back_rank=dual_back_rank,
-                    bundle_rank=bundle_rank, backbone_bt=backbone_bt,
+                    bundle_rank=bundle_rank, arm_bt=arm_bt, backbone_bt=backbone_bt,
                     backbone_bundle_rank=backbone_bundle_rank,
                     k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=n_substeps, seed=seed,
                     basis=basis, adjoint_bath=adjoint, guide=guide,
@@ -394,12 +835,15 @@ def solve_manybody(
     if is_coupled:
         roots = comb_pauli.canonicalize(init_roots, exact=back_exact)
         arms = [tuple(v[None, :, None] for v in built['v_vac']) for _ in range(n_sites)]
-        eff_b_rank = (fut['info'].get('bundle_rank') or 0) if bundles is not None else 0
         arm_transfers = (
-            [jnp.zeros((eff_b_rank, 1), dtype=jnp.float64) for _ in range(n_sites)]
+            [jnp.zeros(
+                (bundles[s][0][0].shape[0] if (bundles is not None and bundles[s] is not None) else 0, 1),
+                dtype=jnp.float64,
+            ) for s in range(n_sites)]
             if back_bundle is not None else None
         )
         a_tcap = arm_rank if arm_tdvp_rank is None else arm_tdvp_rank
+        arm_t_vecs = built['t_vecs'] if back_exact is not None else None
 
         def _coupled_frame(r_cur, a_cur):
             if back_exact is not None:
@@ -433,7 +877,7 @@ def solve_manybody(
                         left_tr = left_tr @ roots[s - 1][:, 0, 0, :]
                 b_t, b_h = bundles[s] if bundles is not None else (None, None)
                 roots[s], arms[s], tr = comb_pauli.update_coupled_arm(
-                    roots[s], arms[s], built['mpos'], built['t_vecs'], step,
+                    roots[s], arms[s], built['mpos'], arm_t_vecs, step,
                     cap=arm_rank, tdvp_cap=a_tcap, krylov_dim=arm_krylov_dim,
                     bundle=b_t, heads=b_h,
                     bundle_scales=(built['scales'] if bundles is not None else None),
@@ -450,10 +894,9 @@ def solve_manybody(
             _record(step_idx * step, comb_pauli.trace_frame(fk), observe(fk), max(int(t.shape[3]) for t in roots))
     else:
         if has_bath:
-            step_arr = jnp.asarray(step, dtype=jnp.float64)
-            raw_gates_list = (
-                [gate_fn(site_params[0], step_arr, degree, adjoint=False)] * n_sites
-                if shared_bath else [gate_fn(p, step_arr, degree, adjoint=False) for p in site_params]
+            raw_gates_list = bath_mod.step_gates(
+                basis, site_params, shared_bath, step, degree,
+                n_sites=n_sites, adjoint=False, metrics=leg_metrics,
             )
             gates = tuple(tuple(sg[k] for k in range(sg.shape[0])) for sg in raw_gates_list)
             site_dims = tuple(tuple(g.shape[-1] for g in sg) for sg in gates)
@@ -464,61 +907,49 @@ def solve_manybody(
         roots = comb_pauli.canonicalize(init_roots, exact=back_exact)
         roots = comb_pauli.pad_roots(roots, arm_rank if has_bath else 1, back_rank, site_dims, exact=back_exact)
         roots = comb_pauli._pre_expand_cbe(roots, mpo_fwd, back_rank, k_exp, exact=back_exact)
-        eff_b_rank = (fut['info'].get('bundle_rank') or 0) if (has_bath and bundles is not None) else 0
         arm_transfers = (
-            tuple(jnp.zeros((eff_b_rank, roots[s].shape[2]), dtype=jnp.float64) for s in range(n_sites))
+            tuple(
+                jnp.zeros(
+                    (bundles[s][0][0].shape[0] if (bundles is not None and bundles[s] is not None) else 0,
+                     roots[s].shape[2]),
+                    dtype=jnp.float64,
+                )
+                for s in range(n_sites)
+            )
             if back_bundle is not None else None
         )
         back_tensors, back_heads = back_bundle if back_bundle is not None else (None, None)
         half_step = jnp.asarray(0.5 * step, dtype=jnp.float64)
         full_step = jnp.asarray(step, dtype=jnp.float64)
         uniform_arms = (
-            has_bath and n_sites >= 4
+            has_bath and n_sites >= 4 and len(arms[0]) > 0
             and all(len(a) == len(arms[0]) and all(x.shape == y.shape for x, y in zip(a, arms[0])) for a in arms)
         )
-
-        def _eval_obs(r_cur, a_cur):
-            if back_exact is not None or not has_bath:
-                frame = comb_pauli.vacuum_frame(r_cur)
-            else:
-                frame = tuple(
-                    jnp.einsum(
-                        'lpib,i->lpb', r_cur[s],
-                        arm_ops.contract_arm(a_cur[s], (trace_vec,) * len(a_cur[s]) if trace_vec is not None else ()),
-                    )
-                    for s in range(n_sites)
-                )
-            return comb_pauli.trace_frame(frame), observe(frame)
-
-        @jax.jit
-        def _step_fn(r_cur, a_cur, at_cur):
-            if has_bath:
-                r_cur = comb_pauli._tdvp_core(
-                    r_cur, mpo_fwd, half_step, 0, back_rank, k_exp, krylov_dim, sub_half, True,
-                    back_tensors, back_heads, at_cur, back_exact,
-                )
-                r_cur, a_cur, at_cur = comb_pauli._arm_sweep_trace(
-                    r_cur, a_cur, at_cur, mpo_fwd, gates, bundles, arm_rank, back_rank, k_exp,
-                    arm_exact, bundle_scale, back_exact, uniform_arms, alpha=alpha_sys,
-                )
-                r_cur = comb_pauli._tdvp_core(
-                    r_cur, mpo_fwd, half_step, n_sites - 1, back_rank, k_exp, krylov_dim, sub_half, True,
-                    back_tensors, back_heads, at_cur, back_exact,
-                )
-            else:
-                r_cur = comb_pauli._tdvp_core(
-                    r_cur, mpo_fwd, full_step, 0, back_rank, k_exp, krylov_dim, n_substeps, True,
-                    back_tensors, back_heads, at_cur, back_exact,
-                )
-            tr_k, obs_k = _eval_obs(r_cur, a_cur)
-            return r_cur, a_cur, at_cur, tr_k, obs_k
+        arm_exact_mode, arm_exact_vec = arm_ops._split_exact_arg(arm_exact)
 
         roots_t = tuple(roots)
         arms_t = tuple(arms) if arms is not None else None
-        tr0, obs0 = _eval_obs(roots_t, arms_t)
-        _record(0.0, tr0, obs0, max(int(t.shape[3]) for t in roots_t))
+        if back_exact is not None or not has_bath:
+            f0 = comb_pauli.vacuum_frame(roots_t)
+        else:
+            f0 = tuple(
+                jnp.einsum(
+                    'lpib,i->lpb', roots_t[s],
+                    arm_ops.contract_arm(arms_t[s], (trace_vec,) * len(arms_t[s]) if trace_vec is not None else ()),
+                )
+                for s in range(n_sites)
+            )
+        _record(0.0, comb_pauli.trace_frame(f0), observe(f0), max(int(t.shape[3]) for t in roots_t))
         for step_idx in range(1, n_steps + 1):
-            roots_t, arms_t, arm_transfers, tr_k, obs_k = _step_fn(roots_t, arms_t, arm_transfers)
+            roots_t, arms_t, arm_transfers, tr_k, obs_k = _manybody_step_jit(
+                roots_t, arms_t, arm_transfers, mpo_fwd, half_step, full_step,
+                gates, bundles, back_tensors, back_heads, arm_exact_vec, trace_vec,
+                has_bath=has_bath, back_rank=back_rank, arm_rank=arm_rank,
+                k_exp=k_exp, krylov_dim=krylov_dim, sub_half=sub_half, n_substeps=n_substeps,
+                back_exact=back_exact, arm_exact_mode=arm_exact_mode,
+                bundle_scale=bundle_scale, uniform_arms=uniform_arms,
+                alpha_sys=alpha_sys, observe=observe,
+            )
             _record(step_idx * step, tr_k, obs_k, max(int(t.shape[3]) for t in roots_t))
 
     wall_fwd = time.perf_counter() - t_fwd_s

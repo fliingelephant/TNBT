@@ -19,10 +19,14 @@ from tnbt.bt import (
     sketch_basis,
 )
 from tnbt.solve import (
+    isotropic_2des,
+    isotropic_linear,
+    linear_absorption,
     solve,
     solve_2des,
     solve_manybody,
     spectral_maps,
+    spectrum_2des,
 )
 
 __all__ = [
@@ -32,5 +36,6 @@ __all__ = [
     # Layers 2-4: Bath, Evolution, TN
     'bath', 'bath_design', 'evolve', 'tn',
     # Layer 5: Unified Solvers
-    'solve', 'solve_2des', 'solve_manybody', 'spectral_maps',
+    'solve', 'solve_2des', 'solve_manybody', 'linear_absorption',
+    'isotropic_linear', 'isotropic_2des', 'spectrum_2des', 'spectral_maps',
 ]

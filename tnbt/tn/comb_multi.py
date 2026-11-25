@@ -14,6 +14,11 @@ from tnbt.tn import arm as arm_ops
 jax.config.update('jax_enable_x64', True)
 
 _PHI = 0.5 * (1.0 + np.sqrt(5.0))
+ICOSAHEDRON_POLARIZATIONS = np.array([
+    [0.0, 1.0, _PHI], [0.0, -1.0, _PHI],
+    [1.0, _PHI, 0.0], [-1.0, _PHI, 0.0],
+    [_PHI, 0.0, 1.0], [_PHI, 0.0, -1.0],
+], dtype=np.float64) / np.sqrt(1.0 + _PHI ** 2)
 DODECAHEDRON_POLARIZATIONS = np.array([
     [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [-1.0, -1.0, 1.0],
     [0.0, 1.0 / _PHI, _PHI], [0.0, -1.0 / _PHI, _PHI],
@@ -285,50 +290,36 @@ def build_mpo(hamiltonian, tol=1e-13):
     h = np.asarray(hamiltonian)
     h = (h.astype(np.complex128) if np.iscomplexobj(h) else h.astype(np.float64)) * bath_mod.CM_TO_RAD_FS
     n = h.shape[0]
-    cutoff = tol * max(float(np.linalg.norm(h)), 1e-30)
     one = jnp.ones((1, 1), dtype=jnp.complex128)
-    tail = np.zeros((0, n), dtype=np.complex128)
+    factors = tdvp.hopping_mpo_factors(h, tol=tol)
     sites = []
-    for s in range(n):
+    for s, (r_prev, r_next, start, passed, finish) in enumerate(factors):
         w = {}
         if s < n - 1:
             w[0, 0] = one
         if s > 0:
             w[3, 3] = one
         w[0, 3] = jnp.asarray([[h[s, s]]], dtype=jnp.complex128)
-        r_prev = tail.shape[0]
         if r_prev > 0:
-            finish = tail[:, :1]
             w[2, 3] = jnp.asarray(finish, dtype=jnp.complex128)
             w[1, 3] = jnp.asarray(finish.conj(), dtype=jnp.complex128)
-        if s < n - 1:
-            block = np.vstack((tail[:, 1:], h[s:s + 1, s + 1:]))
-            u, sv, vh = np.linalg.svd(block, full_matrices=False)
-            keep = int(np.sum(sv > cutoff))
-            if keep > 0:
-                u, sv, vh = u[:, :keep], sv[:keep], vh[:keep, :]
-                start = u[-1:, :]
-                w[0, 2] = jnp.asarray(start, dtype=jnp.complex128)
-                w[0, 1] = jnp.asarray(start.conj(), dtype=jnp.complex128)
-                if r_prev > 0:
-                    passed = u[:-1, :]
-                    w[2, 2] = jnp.asarray(passed, dtype=jnp.complex128)
-                    w[1, 1] = jnp.asarray(passed.conj(), dtype=jnp.complex128)
-                tail = sv[:, None] * vh
-            else:
-                tail = np.zeros((0, n - s - 1), dtype=np.complex128)
+        if r_next > 0:
+            w[0, 2] = jnp.asarray(start, dtype=jnp.complex128)
+            w[0, 1] = jnp.asarray(start.conj(), dtype=jnp.complex128)
+            if r_prev > 0:
+                w[2, 2] = jnp.asarray(passed, dtype=jnp.complex128)
+                w[1, 1] = jnp.asarray(passed.conj(), dtype=jnp.complex128)
         sites.append(w)
     w_max = max((max(v.shape) for w in sites for v in w.values()), default=1)
     if w_max > 1:
-        padded = []
-        for w in sites:
-            pw = {}
-            for (ml, mr), arr in w.items():
-                tl = w_max if ml in (1, 2) else arr.shape[0]
-                tr = w_max if mr in (1, 2) else arr.shape[1]
-                pw[ml, mr] = jnp.pad(arr, ((0, tl - arr.shape[0]), (0, tr - arr.shape[1])))
-            padded.append(pw)
-        sites = padded
+        sites = [
+            {
+                (ml, mr): jnp.pad(arr, ((0, (w_max if ml in (1, 2) else arr.shape[0]) - arr.shape[0]),
+                                        (0, (w_max if mr in (1, 2) else arr.shape[1]) - arr.shape[1])))
+                for (ml, mr), arr in w.items()
+            }
+            for w in sites
+        ]
     return tuple(sites)
 
 
@@ -521,7 +512,7 @@ def _evolve_bond(bond, lk, lb, rk, rb, dt, krylov_dim, use_ket, use_bra):
 
 def _right_hop_factor_leg(root_r, w_r, env_r_next, q_out, r_in, m_mid, leg):
     other = 1 - leg
-    pieces = []
+    by_out = {}
     for (r_k, rr_in), b_block in root_r.items():
         if r_k != r_in:
             continue
@@ -544,9 +535,10 @@ def _right_hop_factor_leg(root_r, w_r, env_r_next, q_out, r_in, m_mid, leg):
                         continue
                     r1 = jnp.einsum('biu,zvu->bivz', b_block, env_r_next[mr, rr_out, rr_in])
                     r2 = jnp.einsum('wv,bivz->wbiz', wb, r1)
-                pieces.append(r2.reshape(r2.shape[0] * r2.shape[1], -1))
-    if not pieces:
+                by_out[rr_out] = r2 if rr_out not in by_out else by_out[rr_out] + r2
+    if not by_out:
         return None
+    pieces = [val.reshape(val.shape[0] * val.shape[1], -1) for _, val in sorted(by_out.items())]
     return tdvp.right_hop_factor(jnp.concatenate(pieces, axis=1))
 
 
@@ -671,13 +663,14 @@ def _backbone_carry(reading, root_site):
 def apply_tdvp(roots, mpo, duration_fs, center, cap=16, *,
                k_exp=2, krylov_dim=6, back_bundle=None, arm_transfers=None):
     n = len(roots)
-    if n == 1:
-        return list(roots)
     n_k = max(r[0] for _, r in roots[-1])
     n_b = max(r[1] for _, r in roots[-1])
     use_ket, use_bra = n_k > 0, n_b > 0
     if not use_ket and not use_bra:
         return list(roots)
+    if n == 1:
+        dt = jnp.asarray(duration_fs, dtype=jnp.float64)
+        return [_evolve_site(roots[0], {}, {}, mpo[0], {}, {}, dt, krylov_dim, use_ket, use_bra)]
 
     use_bt = back_bundle is not None and arm_transfers is not None
     back_tensors, back_heads = back_bundle if use_bt else (None, None)
@@ -891,102 +884,105 @@ def _v_split_left(cap, weighted):
 
 
 @lru_cache(maxsize=64)
-def _v_arm_ops(charges, cap, weighted):
+def _v_arm_ops(charges, cap, weighted, exact_mode):
     en = jax.jit(jax.vmap(lambda r: enter_arm(r, charges), in_axes=0))
     lv = jax.jit(jax.vmap(lambda r, f, c: leave_arm(r, f, c, charges), in_axes=(0, 0, 0)))
-    if weighted:
+    if exact_mode == 'vec':
+        if weighted:
+            ad = jax.jit(jax.vmap(
+                lambda c, a, g, b, h, tv: arm_ops._advance_gaussian_arm_complex_jit(c, a, g, charges, cap, b, h, 'vec', tv),
+                in_axes=(0, 0, None, None, None, None),
+            ))
+        else:
+            ad = jax.jit(jax.vmap(
+                lambda c, a, g, tv: arm_ops._advance_gaussian_arm_complex_jit(c, a, g, charges, cap, None, None, 'vec', tv),
+                in_axes=(0, 0, None, None),
+            ))
+    elif weighted:
         ad = jax.jit(jax.vmap(
-            lambda c, a, g, b, h: arm_ops.advance_gaussian_arm_complex(c, a, g, charges, cap, bundle=b, heads=h),
+            lambda c, a, g, b, h: arm_ops._advance_gaussian_arm_complex_jit(c, a, g, charges, cap, b, h, exact_mode, None),
             in_axes=(0, 0, None, None, None),
         ))
     else:
         ad = jax.jit(jax.vmap(
-            lambda c, a, g: arm_ops.advance_gaussian_arm_complex(c, a, g, charges, cap),
+            lambda c, a, g: arm_ops._advance_gaussian_arm_complex_jit(c, a, g, charges, cap, None, None, exact_mode, None),
             in_axes=(0, 0, None),
         ))
     return en, ad, lv
 
 
-def update_arm_batch(root, arm, gates, cap=16, bundle=None, heads=None):
+def update_arm_batch(root, arm, gates, cap=16, bundle=None, heads=None, *, exact='e0'):
     charges = tuple(sorted({_local_charge(l, r) for l, r in root}))
-    en, ad, lv = _v_arm_ops(charges, cap, bundle is not None)
+    mode, vec = arm_ops._split_exact_arg(exact)
+    en, ad, lv = _v_arm_ops(charges, cap, bundle is not None, mode)
     factors, centers = en(root)
-    centers, updated, transfer = (ad(centers, arm, gates, bundle, heads)
-                                  if bundle is not None else ad(centers, arm, gates))
+    if mode == 'vec':
+        centers, updated, transfer = (ad(centers, arm, gates, bundle, heads, vec)
+                                      if bundle is not None else ad(centers, arm, gates, vec))
+    else:
+        centers, updated, transfer = (ad(centers, arm, gates, bundle, heads)
+                                      if bundle is not None else ad(centers, arm, gates))
     return lv(root, factors, centers), updated, transfer
 
 
 def apply_tdvp_batch(roots, mpo, duration_fs, center, cap=16, *,
                      k_exp=2, krylov_dim=6, back_bundle=None, arm_transfers=None):
     n = len(roots)
-    roots = list(roots)
-    if n == 1:
-        return roots
     n_k = max(r[0] for _, r in roots[-1])
     n_b = max(r[1] for _, r in roots[-1])
     use_ket, use_bra = n_k > 0, n_b > 0
     if not use_ket and not use_bra:
-        return roots
+        return list(roots)
+    ev_s = _v_evolve_site(krylov_dim, use_ket, use_bra)
+    if n == 1:
+        dt = jnp.asarray(duration_fs, dtype=jnp.float64)
+        return [ev_s(roots[0], {}, {}, mpo[0], {}, {}, dt)]
     batch_n = next(iter(roots[0].values())).shape[0]
     ops = _V_OPS
     upd_lk, upd_lb = _v_upd_left(0), _v_upd_left(1)
     upd_rk, upd_rb = _v_upd_right(0), _v_upd_right(1)
-    ev_s = _v_evolve_site(krylov_dim, use_ket, use_bra)
     ev_b = _v_evolve_bond(krylov_dim, use_ket, use_bra)
     cbe_fn = _v_expand_cbe(cap, k_exp, use_ket, use_bra) if k_exp > 0 else None
-
-    while center > 0:
-        roots[center - 1], roots[center] = ops['shift_l'](roots[center - 1], roots[center])
-        center -= 1
-
-    rk, rb = [{}] * (n + 1), [{}] * (n + 1)
-    for s in range(n - 1, 0, -1):
-        if use_ket:
-            rk[s] = upd_rk(rk[s + 1], roots[s], mpo[s])
-        if use_bra:
-            rb[s] = upd_rb(rb[s + 1], roots[s], mpo[s])
-
-    half_dt = jnp.asarray(0.5 * duration_fs, dtype=jnp.float64)
-    lk, lb = [{}] * (n + 1), [{}] * (n + 1)
+    sp_l_w, sp_l_p = _v_split_left(cap, True), _v_split_left(cap, False)
     use_bt = back_bundle is not None and arm_transfers is not None
     back_tensors, back_heads = back_bundle if use_bt else (None, None)
-
-    for s in range(n):
-        roots[s] = ev_s(roots[s], lk[s], lb[s], mpo[s], rk[s + 1], rb[s + 1], half_dt)
-        if s < n - 1:
-            if k_exp > 0:
-                roots[s], bond = cbe_fn(
-                    roots[s], roots[s + 1], mpo[s], mpo[s + 1],
-                    lk[s], lb[s], rk[s + 2], rb[s + 2], jnp.asarray(101 * s, dtype=jnp.int32),
-                )
-            else:
-                roots[s], bond = ops['split_r'](roots[s])
-            if use_ket:
-                lk[s + 1] = upd_lk(lk[s], roots[s], mpo[s])
-            if use_bra:
-                lb[s + 1] = upd_lb(lb[s], roots[s], mpo[s])
-            bond = ev_b(bond, lk[s + 1], lb[s + 1], rk[s + 1], rb[s + 1], -half_dt)
-            roots[s + 1] = ops['abs_l'](bond, roots[s + 1])
-
     q_end = (n_k, n_b)
-    transfer_back = {q_end: jnp.ones((batch_n, 1, 1), dtype=jnp.complex128)} if use_bt else None
-    sp_l_w, sp_l_p = _v_split_left(cap, True), _v_split_left(cap, False)
-    for s in range(n - 1, -1, -1):
-        roots[s] = ev_s(roots[s], lk[s], lb[s], mpo[s], rk[s + 1], rb[s + 1], half_dt)
-        if s > 0:
-            if use_bt and back_tensors[s] is not None:
-                reading, weights = ops['bb_prep'](back_tensors[s], back_heads[s], arm_transfers[s], transfer_back)
-                bond, roots[s] = sp_l_w(roots[s], weights)
-                transfer_back = ops['bb_carry'](reading, roots[s])
-            else:
-                bond, roots[s] = sp_l_p(roots[s])
-            if use_ket:
-                rk[s] = upd_rk(rk[s + 1], roots[s], mpo[s])
-            if use_bra:
-                rb[s] = upd_rb(rb[s + 1], roots[s], mpo[s])
-            bond = ev_b(bond, lk[s], lb[s], rk[s], rb[s], -half_dt)
-            roots[s - 1] = ops['abs_r'](roots[s - 1], bond)
-    return roots
+
+    def _upd_left(s, el, r):
+        lk, lb = el
+        return (upd_lk(lk, r, mpo[s]) if use_ket else lk, upd_lb(lb, r, mpo[s]) if use_bra else lb)
+
+    def _upd_right(s, er, r):
+        rk, rb = er
+        return (upd_rk(rk, r, mpo[s]) if use_ket else rk, upd_rb(rb, r, mpo[s]) if use_bra else rb)
+
+    def _split_or_expand(s, rl, rr, el, er_next):
+        if k_exp > 0:
+            return cbe_fn(rl, rr, mpo[s], mpo[s + 1], el[0], el[1], er_next[0], er_next[1], jnp.asarray(101 * s, dtype=jnp.int32))
+        return ops['split_r'](rl)
+
+    def _prep_w(s, tb):
+        if back_tensors[s] is None:
+            return None, None
+        return ops['bb_prep'](back_tensors[s], back_heads[s], arm_transfers[s], tb)
+
+    return tdvp.sweep_1site(
+        roots, duration_fs, center,
+        n_substeps=1,
+        empty_env=lambda: ({}, {}),
+        shift_left_fn=lambda _, rl, rr: ops['shift_l'](rl, rr),
+        update_left_env_fn=_upd_left,
+        update_right_env_fn=_upd_right,
+        evolve_site_fn=lambda s, r, el, er, dt: ev_s(r, el[0], el[1], mpo[s], er[0], er[1], dt),
+        split_or_expand_right_fn=_split_or_expand,
+        evolve_bond_fn=lambda _, c, el, er, dt: ev_b(c, el[0], el[1], er[0], er[1], dt),
+        absorb_left_fn=ops['abs_l'],
+        split_left_fn=lambda _, r, w: sp_l_w(r, w) if w is not None else sp_l_p(r),
+        absorb_right_fn=ops['abs_r'],
+        init_back_carry_fn=(lambda: {q_end: jnp.ones((batch_n, 1, 1), dtype=jnp.complex128)}) if use_bt else None,
+        prep_weight_fn=_prep_w if use_bt else None,
+        carry_back_fn=ops['bb_carry'] if use_bt else None,
+    )
 
 
 def batch_comb_inner_many(bra_batch, ket_roots_b, ket_arms_b):
@@ -1215,7 +1211,6 @@ def build_observability_from_states(
 
 
 def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann'):
-    gate_fn, _ = bath_mod.gate_fn_for(basis)
     n_sites = hamiltonian.shape[0]
     raw_baths, shared = bath_mod.normalize_bath(bath, n_sites)
     site_params = [bath_mod.bath_parameters(raw) for raw in raw_baths]
@@ -1223,39 +1218,39 @@ def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann'):
     dim = bath_mod.local_dim(basis, degree)
     site_dims = tuple(tuple(dim for _ in range(m)) for m in mode_counts)
     mpo = build_mpo(hamiltonian)
-    step_arr = jnp.asarray(step_fs, dtype=jnp.float64)
     leg_metrics = bath_mod.metric(basis, site_params, shared, degree, n_sites=n_sites)
-    m0 = leg_metrics[0]
-    if shared:
-        gf0 = gate_fn(site_params[0], step_arr, degree, adjoint=False)
-        gb0 = bt.dual_map(gf0, m0) if not m0.is_ortho else gate_fn(site_params[0], step_arr, degree, adjoint=True)
-        gf, gb = [gf0] * n_sites, [gb0] * n_sites
-    else:
-        gf = [gate_fn(p, step_arr, degree, adjoint=False) for p in site_params]
-        gb = [
-            bt.dual_map(gf[s], leg_metrics[s]) if not leg_metrics[s].is_ortho
-            else gate_fn(site_params[s], step_arr, degree, adjoint=True)
-            for s in range(n_sites)
-        ]
+    gf = bath_mod.step_gates(basis, site_params, shared, step_fs, degree, n_sites=n_sites, adjoint=False, metrics=leg_metrics)
+    gb = [bt.dual_map(g, lm) for g, lm in zip(gf, leg_metrics)]
     pair_mats = None if all(lm.is_ortho for lm in leg_metrics) else [lm.to_ortho for lm in leg_metrics]
+    det_scale = float(np.prod([float(lm.trace_norm) ** m for lm, m in zip(leg_metrics, mode_counts)]))
     return dict(
         mpo=mpo, gates_fwd=gf, gates_bwd=gb, mode_counts=mode_counts,
         site_dims=site_dims, site_params=site_params, shared=shared,
         basis=basis, degree=degree, leg_metrics=leg_metrics,
-        trace_vec=m0.trace_vec, pair_mats=pair_mats,
+        trace_vec=leg_metrics[0].trace_vec, pair_mats=pair_mats, det_scale=det_scale,
     )
+
+
+def _resolve_arm_exact(prebuilt, adjoint, exact):
+    if exact is None:
+        return None
+    if exact != 'auto':
+        return exact
+    m0 = prebuilt['leg_metrics'][0]
+    t_vec = m0.dual_trace_vec if adjoint else m0.trace_vec
+    return 'e0' if t_vec is None else t_vec
 
 
 def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
                  degree=6, arm_rank=16, back_rank=16, k_exp=2, krylov_dim=6,
-                 adjoint=False, fut=None, save_steps=None, prebuilt=None, basis='bargmann'):
+                 adjoint=False, fut=None, save_steps=None, prebuilt=None,
+                 basis='bargmann', exact='auto'):
     n_sites = hamiltonian.shape[0]
     if prebuilt is None:
         prebuilt = prepare_propagator(hamiltonian, bath, step_fs, degree=degree, basis=basis)
     mpo = prebuilt['mpo']
     gates = tuple(prebuilt['gates_bwd'] if adjoint else prebuilt['gates_fwd'])
-    t_vec = None if (adjoint or prebuilt.get('basis', 'bargmann') != 'wh') else prebuilt['trace_vec']
-    arm_exact = 'e0' if t_vec is None else t_vec
+    arm_exact = _resolve_arm_exact(prebuilt, adjoint, exact)
     bundles = None if fut is None else fut['bundles']
     back_bundle = None if fut is None else fut['back_bundle']
 
@@ -1314,12 +1309,14 @@ def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
 
 def evolve_states_batch(roots_b, arms_b, hamiltonian, bath, n_steps, step_fs, *,
                         degree=6, arm_rank=16, back_rank=16, k_exp=2, krylov_dim=6,
-                        adjoint=False, fut=None, save_steps=None, prebuilt=None, basis='bargmann'):
+                        adjoint=False, fut=None, save_steps=None, prebuilt=None,
+                        basis='bargmann', exact='auto'):
     n_sites = hamiltonian.shape[0]
     if prebuilt is None:
         prebuilt = prepare_propagator(hamiltonian, bath, step_fs, degree=degree, basis=basis)
     mpo = prebuilt['mpo']
     gates = tuple(prebuilt['gates_bwd'] if adjoint else prebuilt['gates_fwd'])
+    arm_exact = _resolve_arm_exact(prebuilt, adjoint, exact)
     bundles = None if fut is None else fut['bundles']
     back_bundle = None if fut is None else fut['back_bundle']
 
@@ -1350,11 +1347,13 @@ def evolve_states_batch(roots_b, arms_b, hamiltonian, bath, n_steps, step_fs, *,
             if s:
                 roots[s - 1], roots[s] = shift_r_b(roots[s - 1], roots[s])
             if bundles is not None:
-                roots[s], arms[s], tr = update_arm_batch(roots[s], arms[s], gates[s], arm_rank, *bundles[s])
+                roots[s], arms[s], tr = update_arm_batch(
+                    roots[s], arms[s], gates[s], arm_rank, *bundles[s], exact=arm_exact,
+                )
                 if arm_transfers is not None:
                     arm_transfers[s] = tr
             else:
-                roots[s], arms[s], _ = update_arm_batch(roots[s], arms[s], gates[s], arm_rank)
+                roots[s], arms[s], _ = update_arm_batch(roots[s], arms[s], gates[s], arm_rank, exact=arm_exact)
         center = n_sites - 1
         need_close = (step == n_steps) or (save_set is not None and step in save_set)
         if need_close:
@@ -1368,396 +1367,3 @@ def evolve_states_batch(roots_b, arms_b, hamiltonian, bath, n_steps, step_fs, *,
         else:
             pending_half = True
     return saved if save_set is not None else (roots, tuple(arms))
-
-
-# ---------------------------------------------------------------------------
-# 4. Linear absorption & 3rd-order 2DES spectroscopy
-# ---------------------------------------------------------------------------
-
-def _shift_hamiltonian(h, frame_freq=None):
-    h = np.asarray(h, dtype=np.float64)
-    if frame_freq is None:
-        frame_freq = float(np.trace(h) / h.shape[0])
-    return h - frame_freq * np.eye(h.shape[0]), float(frame_freq)
-
-
-def _sample_from(steps, count):
-    if len(steps) <= count:
-        return list(steps)
-    idx = sorted(set(int(i) for i in np.linspace(0, len(steps) - 1, count)))
-    return [steps[i] for i in idx]
-
-
-def linear_absorption(hamiltonian, bath, dipole, n_steps, step_fs, *,
-                      degree=6, arm_rank=16, back_rank=16, k_exp=2, krylov_dim=6,
-                      frame_freq=None, observability='full', bundle_rank=16,
-                      q_samples=24, basis='bargmann'):
-    h_rot, w_ref = _shift_hamiltonian(hamiltonian, frame_freq)
-    n_sites = h_rot.shape[0]
-    prep = prepare_propagator(h_rot, bath, step_fs, degree=degree, basis=basis)
-
-    mu = np.asarray(dipole, dtype=np.complex128)
-    vac_r = vacuum_network(n_sites)
-    init_r = kick_ket(vac_r, mu, create=True)
-    init_a = initial_arms(prep['site_dims'])
-    init_a_bwd = initial_arms(prep['site_dims'], init_vec=prep['leg_metrics'][0].dual_init_vec)
-
-    fut = None
-    if observability == 'full' and n_steps > 0:
-        bwd_steps = _sample_from(list(range(1, n_steps + 1)), q_samples)
-        bwd_saved = evolve_state(
-            init_r, init_a_bwd, h_rot, bath, max(bwd_steps), step_fs,
-            degree=degree, arm_rank=min(arm_rank, 8), back_rank=min(back_rank, 8),
-            k_exp=k_exp, krylov_dim=krylov_dim, adjoint=True, save_steps=bwd_steps,
-            prebuilt=prep, basis=basis,
-        )
-        fut = build_observability_from_states(
-            [bwd_saved[k] for k in bwd_steps], prep['mode_counts'],
-            observability=observability, bundle_rank=bundle_rank, leg_metrics=prep['leg_metrics'],
-        )
-
-    fwd_steps = list(range(n_steps + 1))
-    saved = evolve_state(
-        init_r, init_a, h_rot, bath, n_steps, step_fs,
-        degree=degree, arm_rank=arm_rank, back_rank=back_rank,
-        k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut,
-        save_steps=fwd_steps, prebuilt=prep, basis=basis,
-    )
-    corr = np.array([
-        complex(comb_inner(init_r, init_a_bwd, *saved[k], pair_mats=prep['pair_mats']))
-        for k in fwd_steps
-    ], dtype=np.complex128)
-    return np.arange(n_steps + 1, dtype=np.float64) * step_fs, corr, w_ref
-
-
-def isotropic_linear(hamiltonian, bath, dipole_vectors, n_steps, step_fs, **kwargs):
-    vecs = np.asarray(dipole_vectors, dtype=np.float64)
-    assert vecs.ndim == 2 and vecs.shape[1] == 3
-    corr_avg = None
-    for axis in range(3):
-        times, corr, w_ref = linear_absorption(hamiltonian, bath, vecs[:, axis], n_steps, step_fs, **kwargs)
-        corr_avg = corr / 3.0 if corr_avg is None else corr_avg + corr / 3.0
-    return times, corr_avg, w_ref
-
-
-def response_2des(hamiltonian, bath, dipoles, n1, n2, n3, step_fs, *,
-                  degree=6, arm_rank=16, back_rank=16, bundle_rank=16,
-                  k_exp=2, krylov_dim=6, observability='full', backbone_bt=True,
-                  dual_iters=1, frame_freq=None, t2_save=None,
-                  pathways=('R1', 'R2', 'R3', 'R4', 'R5', 'R6'),
-                  q_samples=24, sample_stride=1, t1_batch_size=16, basis='bargmann'):
-    if observability not in ('none', 'trace', 'full'):
-        raise ValueError(f"observability must be 'none', 'trace', or 'full', got {observability!r}.")
-    h_rot, w_ref = _shift_hamiltonian(hamiltonian, frame_freq)
-    n_sites = h_rot.shape[0]
-    if isinstance(dipoles, (tuple, list)) and len(dipoles) == 4 and np.ndim(dipoles[0]) == 1:
-        mu1, mu2, mu3, mu4 = [np.asarray(m, dtype=np.complex128) for m in dipoles]
-    else:
-        m = np.asarray(dipoles, dtype=np.complex128)
-        mu1 = mu2 = mu3 = mu4 = m
-
-    stride = max(1, int(sample_stride))
-    prep = prepare_propagator(h_rot, bath, step_fs, degree=degree, basis=basis)
-    leg_metrics = prep['leg_metrics']
-    t1_steps = list(range(0, n1 + 1, stride))
-    bwd_steps = list(range(0, n3 + 1, stride))
-    t2_steps = list(range(n2 + 1)) if t2_save is None else sorted(set(int(i) for i in t2_save))
-    t2_max = max(t2_steps)
-    p_set = set(pathways)
-    need_eg = bool(p_set & {'R1', 'R2', 'R4', 'R5'})
-    need_fe = bool(p_set & {'R3', 'R6'})
-    need_gsb = bool(p_set & {'R2', 'R5'})
-    need_reph_se = bool(p_set & {'R1', 'R3'})
-    need_nr_se = bool(p_set & {'R4', 'R6'})
-
-    vac_r = vacuum_network(n_sites)
-    vac_a = initial_arms(prep['site_dims'])
-    vac_a_bwd = initial_arms(prep['site_dims'], init_vec=leg_metrics[0].dual_init_vec)
-
-    def _transform_arms(arms, mats):
-        if mats is None:
-            return arms
-        return tuple(jnp.einsum('mpq,mlqr->mlpr', mats[s], arms[s]) for s in range(n_sites))
-
-    def _build_q(b_eg, b_fe):
-        f_t1 = f_t2 = None
-        if observability != 'full':
-            return f_t1, f_t2
-        nz_bwd = [k for k in bwd_steps if k > 0]
-        if b_eg is not None and nz_bwd:
-            q_idx1 = _sample_from(nz_bwd, q_samples)
-            f_t1 = build_observability_from_states(
-                [b_eg[k] for k in q_idx1], prep['mode_counts'], observability='full',
-                bundle_rank=bundle_rank, backbone_bt=backbone_bt,
-                backbone_bundle_rank=bundle_rank, leg_metrics=leg_metrics,
-            )
-        if need_reph_se or need_nr_se:
-            q_idx2 = _sample_from(bwd_steps, q_samples)
-            q_states_2 = []
-            for k in q_idx2:
-                if b_eg is not None and (p_set & {'R1', 'R4'}):
-                    q_states_2.append((kick_bra(b_eg[k][0], mu3, create=True), b_eg[k][1]))
-                if b_fe is not None and (p_set & {'R3', 'R6'}):
-                    q_states_2.append((kick_ket(b_fe[k][0], mu3, create=False), b_fe[k][1]))
-            if need_reph_se and need_nr_se:
-                q_states_2 = q_states_2 + [adjoint_state(*q) for q in q_states_2]
-            f_t2 = build_observability_from_states(
-                q_states_2, prep['mode_counts'], observability='full',
-                bundle_rank=bundle_rank, backbone_bt=backbone_bt,
-                backbone_bundle_rank=bundle_rank, leg_metrics=leg_metrics,
-            )
-        return f_t1, f_t2
-
-    def _run_backward(f_bwd_eg, f_bwd_fe):
-        b_eg = b_fe = None
-        if need_eg:
-            o_eg0 = kick_ket(vac_r, mu4, create=True)
-            b_eg = evolve_state(
-                o_eg0, vac_a_bwd, h_rot, bath, bwd_steps[-1], step_fs,
-                degree=degree, arm_rank=arm_rank, back_rank=back_rank,
-                k_exp=k_exp, krylov_dim=krylov_dim, adjoint=True,
-                fut=f_bwd_eg, save_steps=bwd_steps, prebuilt=prep, basis=basis,
-            )
-        if need_fe:
-            o_fe0 = kick_ket(identity_network(n_sites, 1), mu4, create=True)
-            b_fe = evolve_state(
-                o_fe0, vac_a_bwd, h_rot, bath, bwd_steps[-1], step_fs,
-                degree=degree, arm_rank=arm_rank, back_rank=back_rank,
-                k_exp=k_exp, krylov_dim=krylov_dim, adjoint=True,
-                fut=f_bwd_fe, save_steps=bwd_steps, prebuilt=prep, basis=basis,
-            )
-        return b_eg, b_fe
-
-    n_iters = int(dual_iters)
-    if n_iters < 0:
-        raise ValueError(f'dual_iters must be >= 0, got {dual_iters!r}.')
-    fut_t1 = fut_t2 = None
-    bwd_eg = bwd_fe = None
-    if observability != 'full' or n_iters == 0:
-        bwd_eg, bwd_fe = _run_backward(None, None)
-        fut_t1, fut_t2 = _build_q(bwd_eg, bwd_fe)
-    else:
-        pil_arm, pil_back = min(arm_rank, 6), min(back_rank, 6)
-        pil_t1_idx = _sample_from(t1_steps, min(12, len(t1_steps)))
-        pil_t2_idx = _sample_from(list(range(t2_max + 1)), min(12, t2_max + 1))
-        for _ in range(n_iters):
-            p_eg_states, p_fe_states = [], []
-            if need_eg and pil_t1_idx:
-                a_pil0 = kick_ket(vac_r, mu1, create=True)
-                a_pil = evolve_state(
-                    a_pil0, vac_a, h_rot, bath, pil_t1_idx[-1], step_fs,
-                    degree=degree, arm_rank=pil_arm, back_rank=pil_back,
-                    k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False,
-                    fut=fut_t1, save_steps=pil_t1_idx, prebuilt=prep, basis=basis,
-                )
-                p_eg_states.extend(a_pil[k] for k in pil_t1_idx)
-            if (need_fe or (need_eg and (need_reph_se or need_nr_se))) and pil_t2_idx:
-                y_pil0 = kick_ket(kick_bra(vac_r, mu1, create=True), mu2, create=True)
-                y_pil = evolve_state(
-                    y_pil0, vac_a, h_rot, bath, pil_t2_idx[-1], step_fs,
-                    degree=degree, arm_rank=pil_arm, back_rank=pil_back,
-                    k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False,
-                    fut=fut_t2, save_steps=pil_t2_idx, prebuilt=prep, basis=basis,
-                )
-                for k in pil_t2_idx:
-                    r_p, a_p = y_pil[k]
-                    if need_eg and (p_set & {'R1', 'R4'}):
-                        p_eg_states.append((kick_bra(r_p, mu3, create=False), a_p))
-                    if need_fe:
-                        p_fe_states.append((kick_ket(r_p, mu3, create=True), a_p))
-            fut_bwd_eg = (build_observability_from_states(
-                p_eg_states, prep['mode_counts'], observability='full',
-                bundle_rank=bundle_rank, backbone_bt=backbone_bt,
-                backbone_bundle_rank=bundle_rank, leg_metrics=leg_metrics, adjoint_guide=True,
-            ) if (need_eg and p_eg_states) else None)
-            fut_bwd_fe = (build_observability_from_states(
-                p_fe_states, prep['mode_counts'], observability='full',
-                bundle_rank=bundle_rank, backbone_bt=backbone_bt,
-                backbone_bundle_rank=bundle_rank, leg_metrics=leg_metrics, adjoint_guide=True,
-            ) if (need_fe and p_fe_states) else None)
-            bwd_eg, bwd_fe = _run_backward(fut_bwd_eg, fut_bwd_fe)
-            fut_t1, fut_t2 = _build_q(bwd_eg, bwd_fe)
-
-    batch_eg = (prepare_bra_batch([bwd_eg[k] for k in bwd_steps], pair_mats=prep['pair_mats'])
-                if bwd_eg is not None else None)
-    batch_fe = (prepare_bra_batch([bwd_fe[k] for k in bwd_steps], pair_mats=prep['pair_mats'])
-                if bwd_fe is not None else None)
-
-    gsb_gates = None
-    if need_gsb:
-        gate_fn, _ = bath_mod.gate_fn_for(basis)
-        gsb_gates = []
-        for s2 in t2_steps:
-            t2_arr = jnp.asarray(s2 * step_fs, dtype=jnp.float64)
-            if prep['shared']:
-                g0 = gate_fn(prep['site_params'][0], t2_arr, degree, adjoint=False)[:, 0]
-                gsb_gates.append([g0] * n_sites)
-            else:
-                gsb_gates.append([gate_fn(p, t2_arr, degree, adjoint=False)[:, 0] for p in prep['site_params']])
-
-    a0_r = kick_ket(vac_r, mu1, create=True)
-    a_saved = evolve_state(
-        a0_r, vac_a, h_rot, bath, t1_steps[-1], step_fs,
-        degree=degree, arm_rank=arm_rank, back_rank=back_rank,
-        k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut_t1,
-        save_steps=t1_steps, prebuilt=prep, basis=basis,
-    )
-
-    out = {k: np.zeros((len(t1_steps), len(t2_steps), len(bwd_steps)), dtype=np.complex128) for k in pathways}
-
-    def _transform_arms_b(arms_b, mats):
-        if mats is None:
-            return arms_b
-        return tuple(jnp.einsum('mpq,bmlqr->bmlpr', mats[s], arms_b[s]) for s in range(n_sites))
-
-    def _adjoint_batch(roots_b, arms_b):
-        return (
-            [{((l[1], l[0]), (r[1], r[0])): v.conj() for (l, r), v in rs.items()} for rs in roots_b],
-            tuple(a.conj() for a in arms_b),
-        )
-
-    def _kick_batch(roots_b, mu_vec, ket=True, create=True):
-        b_n = next(iter(roots_b[0].values())).shape[0]
-        fn = kick_ket if ket else kick_bra
-        kicked = [fn([{k: v[i] for k, v in rs.items()} for rs in roots_b], mu_vec, create=create) for i in range(b_n)]
-        return [{k: jnp.stack([r[s][k] for r in kicked], axis=0) for k in kicked[0][s]} for s in range(n_sites)]
-
-    bs = max(1, int(t1_batch_size))
-    n_t1 = len(t1_steps)
-    for start in range(0, n_t1, bs):
-        end = min(n_t1, start + bs)
-        chunk_s1 = t1_steps[start:end]
-        actual = len(chunk_s1)
-        pad_s1 = chunk_s1 + [chunk_s1[-1]] * (bs - actual) if (n_t1 > bs and actual < bs) else chunk_s1
-
-        if bs == 1:
-            r1_nr, a1_nr = a_saved[chunk_s1[0]]
-            r1_reph, a1_reph = adjoint_state(r1_nr, a1_nr)
-            if 'R2' in p_set:
-                r2_gsb = kick_ket(kick_bra(r1_reph, mu2, create=False), mu3, create=True)
-                for j2 in range(len(t2_steps)):
-                    out['R2'][start, j2, :] = np.asarray(batch_comb_inner(batch_eg, r2_gsb, _transform_arms(a1_reph, gsb_gates[j2])))
-            if 'R5' in p_set:
-                r5_gsb = kick_ket(kick_ket(r1_nr, mu2, create=False), mu3, create=True)
-                for j2 in range(len(t2_steps)):
-                    out['R5'][start, j2, :] = np.asarray(batch_comb_inner(batch_eg, r5_gsb, _transform_arms(a1_nr, gsb_gates[j2])))
-            if need_reph_se:
-                y0_r = kick_ket(r1_reph, mu2, create=True)
-                y2_saved = evolve_state(
-                    y0_r, a1_reph, h_rot, bath, t2_max, step_fs,
-                    degree=degree, arm_rank=arm_rank, back_rank=back_rank,
-                    k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut_t2,
-                    save_steps=t2_steps, prebuilt=prep, basis=basis,
-                )
-                for j2, s2 in enumerate(t2_steps):
-                    r2, a2 = y2_saved[s2]
-                    if 'R1' in p_set:
-                        out['R1'][start, j2, :] = np.asarray(batch_comb_inner(batch_eg, kick_bra(r2, mu3, create=False), a2))
-                    if 'R3' in p_set:
-                        out['R3'][start, j2, :] = -np.asarray(batch_comb_inner(batch_fe, kick_ket(r2, mu3, create=True), a2))
-                    if need_nr_se:
-                        r2_nr, a2_nr = adjoint_state(r2, a2)
-                        if 'R4' in p_set:
-                            out['R4'][start, j2, :] = np.asarray(batch_comb_inner(batch_eg, kick_bra(r2_nr, mu3, create=False), a2_nr))
-                        if 'R6' in p_set:
-                            out['R6'][start, j2, :] = -np.asarray(batch_comb_inner(batch_fe, kick_ket(r2_nr, mu3, create=True), a2_nr))
-            elif need_nr_se:
-                y0_r = kick_bra(r1_nr, mu2, create=True)
-                y2_saved = evolve_state(
-                    y0_r, a1_nr, h_rot, bath, t2_max, step_fs,
-                    degree=degree, arm_rank=arm_rank, back_rank=back_rank,
-                    k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut_t2,
-                    save_steps=t2_steps, prebuilt=prep, basis=basis,
-                )
-                for j2, s2 in enumerate(t2_steps):
-                    r2, a2 = y2_saved[s2]
-                    if 'R4' in p_set:
-                        out['R4'][start, j2, :] = np.asarray(batch_comb_inner(batch_eg, kick_bra(r2, mu3, create=False), a2))
-                    if 'R6' in p_set:
-                        out['R6'][start, j2, :] = -np.asarray(batch_comb_inner(batch_fe, kick_ket(r2, mu3, create=True), a2))
-            continue
-
-        nr_list = [a_saved[s1] for s1 in pad_s1]
-        reph_list = [adjoint_state(r, a) for r, a in nr_list]
-        if 'R2' in p_set:
-            r2_b, a2_b = stack_states([(kick_ket(kick_bra(r, mu2, create=False), mu3, create=True), a) for r, a in reph_list], arm_rank=arm_rank)
-            for j2 in range(len(t2_steps)):
-                out['R2'][start:end, j2, :] = np.asarray(batch_comb_inner_many(batch_eg, r2_b, _transform_arms_b(a2_b, gsb_gates[j2])))[:actual]
-        if 'R5' in p_set:
-            r5_b, a5_b = stack_states([(kick_ket(kick_ket(r, mu2, create=False), mu3, create=True), a) for r, a in nr_list], arm_rank=arm_rank)
-            for j2 in range(len(t2_steps)):
-                out['R5'][start:end, j2, :] = np.asarray(batch_comb_inner_many(batch_eg, r5_b, _transform_arms_b(a5_b, gsb_gates[j2])))[:actual]
-        if need_reph_se:
-            y0_b, ay0_b = stack_states([(kick_ket(r, mu2, create=True), a) for r, a in reph_list], arm_rank=arm_rank)
-            y2_saved = evolve_states_batch(
-                y0_b, ay0_b, h_rot, bath, t2_max, step_fs,
-                degree=degree, arm_rank=arm_rank, back_rank=back_rank,
-                k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut_t2,
-                save_steps=t2_steps, prebuilt=prep, basis=basis,
-            )
-            for j2, s2 in enumerate(t2_steps):
-                r2_b, a2_b = y2_saved[s2]
-                if 'R1' in p_set:
-                    out['R1'][start:end, j2, :] = np.asarray(batch_comb_inner_many(batch_eg, _kick_batch(r2_b, mu3, ket=False, create=False), a2_b))[:actual]
-                if 'R3' in p_set:
-                    out['R3'][start:end, j2, :] = -np.asarray(batch_comb_inner_many(batch_fe, _kick_batch(r2_b, mu3, ket=True, create=True), a2_b))[:actual]
-                if need_nr_se:
-                    r2_nrb, a2_nrb = _adjoint_batch(r2_b, a2_b)
-                    if 'R4' in p_set:
-                        out['R4'][start:end, j2, :] = np.asarray(batch_comb_inner_many(batch_eg, _kick_batch(r2_nrb, mu3, ket=False, create=False), a2_nrb))[:actual]
-                    if 'R6' in p_set:
-                        out['R6'][start:end, j2, :] = -np.asarray(batch_comb_inner_many(batch_fe, _kick_batch(r2_nrb, mu3, ket=True, create=True), a2_nrb))[:actual]
-        elif need_nr_se:
-            y0_b, ay0_b = stack_states([(kick_bra(r, mu2, create=True), a) for r, a in nr_list], arm_rank=arm_rank)
-            y2_saved = evolve_states_batch(
-                y0_b, ay0_b, h_rot, bath, t2_max, step_fs,
-                degree=degree, arm_rank=arm_rank, back_rank=back_rank,
-                k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut_t2,
-                save_steps=t2_steps, prebuilt=prep, basis=basis,
-            )
-            for j2, s2 in enumerate(t2_steps):
-                r2_b, a2_b = y2_saved[s2]
-                if 'R4' in p_set:
-                    out['R4'][start:end, j2, :] = np.asarray(batch_comb_inner_many(batch_eg, _kick_batch(r2_b, mu3, ket=False, create=False), a2_b))[:actual]
-                if 'R6' in p_set:
-                    out['R6'][start:end, j2, :] = -np.asarray(batch_comb_inner_many(batch_fe, _kick_batch(r2_b, mu3, ket=True, create=True), a2_b))[:actual]
-
-    t1 = np.asarray(t1_steps, dtype=np.float64) * step_fs
-    t2 = np.asarray(t2_steps, dtype=np.float64) * step_fs
-    t3 = np.asarray(bwd_steps, dtype=np.float64) * step_fs
-    return t1, t2, t3, out, w_ref
-
-
-def isotropic_2des(hamiltonian, bath, dipole_vectors, n1, n2, n3, step_fs, **kwargs):
-    vecs = np.asarray(dipole_vectors, dtype=np.float64)
-    assert vecs.ndim == 2 and vecs.shape[1] == 3
-    out_avg = None
-    for e_vec in DODECAHEDRON_POLARIZATIONS:
-        mu = vecs @ e_vec
-        t1, t2, t3, res, w_ref = response_2des(hamiltonian, bath, mu, n1, n2, n3, step_fs, **kwargs)
-        if out_avg is None:
-            out_avg = {k: v / len(DODECAHEDRON_POLARIZATIONS) for k, v in res.items()}
-        else:
-            for k in out_avg:
-                out_avg[k] += res[k] / len(DODECAHEDRON_POLARIZATIONS)
-    return t1, t2, t3, out_avg, w_ref
-
-
-def spectrum_2des(t1, t3, responses, w_ref=0.0, *, pad_factor=4, gamma_fs=0.0):
-    dt = float(t1[1] - t1[0])
-    n1, n3 = len(t1), len(t3)
-    m1 = int(2 ** np.ceil(np.log2(max(2, n1 * pad_factor))))
-    m3 = int(2 ** np.ceil(np.log2(max(2, n3 * pad_factor))))
-    w1_win = np.ones(n1, dtype=np.float64); w1_win[0] = 0.5
-    w3_win = np.ones(n3, dtype=np.float64); w3_win[0] = 0.5
-    if gamma_fs > 0.0:
-        w1_win *= np.exp(-t1 / gamma_fs)
-        w3_win *= np.exp(-t3 / gamma_fs)
-    r_reph = sum(responses[k] for k in ('R1', 'R2', 'R3') if k in responses)
-    r_nr = sum(responses[k] for k in ('R4', 'R5', 'R6') if k in responses)
-    win = w1_win[:, None, None] * w3_win[None, None, :]
-    s_reph = np.fft.fftshift(np.fft.ifft(np.fft.fft(r_reph * win, n=m1, axis=0), n=m3, axis=2) * (m3 * dt * dt), axes=(0, 2))
-    s_nr = np.fft.fftshift(np.fft.ifft(np.fft.ifft(r_nr * win, n=m1, axis=0), n=m3, axis=2) * (m1 * m3 * dt * dt), axes=(0, 2))
-    w1_cm = np.fft.fftshift(np.fft.fftfreq(m1, d=dt)) * (2.0 * np.pi / bath_mod.CM_TO_RAD_FS) + w_ref
-    w3_cm = np.fft.fftshift(np.fft.fftfreq(m3, d=dt)) * (2.0 * np.pi / bath_mod.CM_TO_RAD_FS) + w_ref
-    return w1_cm, w3_cm, (s_reph + s_nr).real, s_reph, s_nr

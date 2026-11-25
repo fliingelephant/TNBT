@@ -93,6 +93,8 @@ def initial_arms(dimensions, n_sites, *, init_vec=None, bond=1, stacked=False):
 
 def contract_arm(arm, rows=()):
     """Contract a 1D arm with vacuum `e_0` (`rows=()`) or per-mode covectors `rows`."""
+    if not arm:
+        return jnp.ones((1,), dtype=jnp.float64)
     vacuum = not rows
     value = jnp.ones((1,), dtype=jnp.result_type(arm[0], *rows))
 
@@ -489,25 +491,30 @@ def _evolve_one_site(core, el, w_site, er, dt, krylov_dim=10):
 
 
 @partial(jax.jit, static_argnames=('cap',))
-def _split_lr_trace(theta, trace_vec_l, t_left, trace_vec_r, t_right, cap):
+def _split_lr(theta, trace_vec_l, t_left, trace_vec_r, t_right, cap):
     al, p1, p2, ar = theta.shape
+    mat = theta.reshape(al * p1, p2 * ar)
+    if trace_vec_l is None and trace_vec_r is None:
+        us_t, vh_t = bt.cut(mat.T.conj(), cap, exact=None)
+        u_l, sv_r = vh_t.T.conj(), us_t.T.conj()
+        return u_l.reshape(al, p1, u_l.shape[1]), sv_r.reshape(sv_r.shape[0], p2, ar), None
     if t_left is not None:
         t_row = jnp.outer(t_left, trace_vec_l.astype(theta.dtype)).reshape(-1)
-        us_t, vh_t = bt.cut(theta.reshape(al * p1, p2 * ar).T.conj(), cap, exact=t_row.conj())
+        us_t, vh_t = bt.cut(mat.T.conj(), cap, exact=t_row.conj())
         u_l, sv_r = vh_t.T.conj(), us_t.T.conj()
         next_t_l = u_l.T @ t_row
         return u_l.reshape(al, p1, u_l.shape[1]), sv_r.reshape(sv_r.shape[0], p2, ar), next_t_l
     t_col = jnp.outer(trace_vec_r.astype(theta.dtype), t_right).reshape(-1)
-    left, right = bt.cut(theta.reshape(al * p1, p2 * ar), cap, exact=t_col)
+    left, right = bt.cut(mat, cap, exact=t_col)
     q_l, r_l = bt.qr(left)
     sv_r = r_l @ right
     return q_l.reshape(al, p1, q_l.shape[1]), sv_r.reshape(sv_r.shape[0], p2, ar), None
 
 
 @partial(jax.jit, static_argnames=('cap',))
-def _split_rl_trace(theta, trace_vec, t_right, cap, b_tensor=None, head=None, transfer=None, b_scale=1.0):
+def _split_rl(theta, trace_vec, t_right, cap, b_tensor=None, head=None, transfer=None, b_scale=1.0):
     al, p1, p2, ar = theta.shape
-    t_col = jnp.outer(trace_vec.astype(theta.dtype), t_right).reshape(-1)
+    t_col = None if trace_vec is None else jnp.outer(trace_vec.astype(theta.dtype), t_right).reshape(-1)
     if b_tensor is not None:
         reading = jnp.einsum('lpk,kr->lpr', (b_scale * b_tensor).astype(theta.dtype), transfer)
         weight = head.astype(theta.dtype) @ reading.reshape(reading.shape[0], p2 * ar)
@@ -516,7 +523,8 @@ def _split_rl_trace(theta, trace_vec, t_right, cap, b_tensor=None, head=None, tr
     us, vh = bt.cut(theta.reshape(al * p1, p2 * ar), cap, exact=t_col, weight=weight)
     core_r = vh.reshape(vh.shape[0], p2, ar)
     next_tr = jnp.einsum('lpr,spr->ls', reading, core_r.conj()) if b_tensor is not None else None
-    return us.reshape(al, p1, us.shape[1]), core_r, vh @ t_col, next_tr
+    next_t = None if t_col is None else vh @ t_col
+    return us.reshape(al, p1, us.shape[1]), core_r, next_t, next_tr
 
 
 @jax.jit
@@ -539,7 +547,7 @@ def _compress_coupled_site(br_j_tuple, cur_centers, trace_vec, t_right, charges,
     phys, new_r = theta[0].shape[1:]
     cols = phys * new_r
     rows = sum((2 if cpx else 1) * v.shape[0] for cpx, v in zip(is_cplx, theta))
-    t_col = jnp.outer(trace_vec, t_right).reshape(-1)
+    t_col = None if trace_vec is None else jnp.outer(trace_vec, t_right).reshape(-1)
     reading = jnp.einsum('lpk,kr->lpr', b_scale * b_tensor, transfer) if weighted else None
 
     if cols <= min(cap, rows):
@@ -571,7 +579,7 @@ def _compress_coupled_site(br_j_tuple, cur_centers, trace_vec, t_right, charges,
             following[idx] = val
         next_centers = tuple(following)
         tensor = right.reshape(right.shape[0], phys, new_r)
-        next_t = right @ t_col
+        next_t = None if t_col is None else right @ t_col
     next_transfer = jnp.einsum('lpr,spr->ls', reading, tensor) if weighted else None
     return next_centers, tensor, next_t, next_transfer
 
@@ -580,71 +588,81 @@ def _tdvp2_branch(psi, mpo, trace_vecs, dt, cap=16, krylov_dim=10,
                   bundle=None, heads=None, bundle_scales=None, lr_expand=0,
                   t_left_init=None):
     m = len(psi)
-    psi = list(psi)
-    if m == 1:
-        g = jax_expm(dt * mpo[0][0, :, :, 0])
-        psi[0] = bt.contract('apb,qp->aqb', psi[0], g)
-        return psi
-
-    half_dt = jnp.asarray(0.5 * dt, dtype=jnp.float64)
-    er = [None] * m
-    er[m - 1] = jnp.ones((1, 1, 1), dtype=psi[0].dtype)
-    t_rights = [None] * m
-    t_rights[m - 1] = jnp.ones((1,), dtype=psi[0].dtype)
-    for j in range(m - 1, 0, -1):
-        er[j - 1] = _env_right_step(er[j], psi[j], mpo[j])
-        t_rights[j - 1] = jnp.einsum('apb,p,b->a', psi[j], trace_vecs[j].astype(psi[0].dtype), t_rights[j])
-
-    r_q = psi[0].shape[0]
-    el = [None] * m
-    el[0] = jnp.eye(r_q, dtype=psi[0].dtype)[:, None, :]
-    if t_left_init is not None:
-        t_left = t_left_init.astype(psi[0].dtype)
-    else:
-        t_left = jnp.ones((1,), dtype=psi[0].dtype) if r_q == 1 else None
+    dtype = psi[0].dtype
+    has_trace = trace_vecs is not None
     weighted = bundle is not None
     lr_cap = (cap + lr_expand) if weighted else cap
 
-    for j in range(m - 1):
-        theta = bt.contract('apb,bqc->apqc', psi[j], psi[j + 1])
-        theta = _evolve_two_site(theta, el[j], mpo[j], mpo[j + 1], er[j + 1], half_dt, krylov_dim)
-        psi[j], psi[j + 1], t_left = _split_lr_trace(
-            theta, trace_vecs[j], t_left, trace_vecs[j + 1], t_rights[j + 1], lr_cap,
-        )
-        el[j + 1] = _env_left_step(el[j], psi[j], mpo[j])
-        if j < m - 2:
-            psi[j + 1] = _evolve_one_site(psi[j + 1], el[j + 1], mpo[j + 1], er[j + 1], -half_dt, krylov_dim)
+    t_rights = [None] * m
+    if has_trace:
+        t_rights[m - 1] = jnp.ones((1,), dtype=dtype)
+        for j in range(m - 1, 0, -1):
+            t_rights[j - 1] = jnp.einsum('apb,p,b->a', psi[j], trace_vecs[j].astype(dtype), t_rights[j])
 
-    t_right = jnp.ones((1,), dtype=psi[0].dtype)
-    transfer = jnp.ones((bundle[-1].shape[-1], 1), dtype=psi[0].dtype) if weighted else None
-    for j in range(m - 2, -1, -1):
-        theta = bt.contract('apb,bqc->apqc', psi[j], psi[j + 1])
-        theta = _evolve_two_site(theta, el[j], mpo[j], mpo[j + 1], er[j + 1], half_dt, krylov_dim)
+    r_q = psi[0].shape[0]
+    if not has_trace:
+        t_left0 = None
+    elif t_left_init is not None:
+        t_left0 = t_left_init.astype(dtype)
+    else:
+        t_left0 = jnp.ones((1,), dtype=dtype) if r_q == 1 else None
+
+    def _split_lr_hook(j, theta, t_left):
+        return _split_lr(
+            theta,
+            trace_vecs[j] if has_trace else None,
+            t_left,
+            trace_vecs[j + 1] if has_trace else None,
+            t_rights[j + 1] if has_trace else None,
+            lr_cap,
+        )
+
+    def _split_rl_hook(j, theta, state):
+        t_right, transfer = state
         b_sc = 1.0 if (not weighted or bundle_scales is None) else bundle_scales[j + 1]
-        psi[j], psi[j + 1], t_right, transfer = _split_rl_trace(
-            theta, trace_vecs[j + 1], t_right, cap,
+        cl, cr, nxt_t, nxt_tr = _split_rl(
+            theta,
+            trace_vecs[j + 1] if has_trace else None,
+            t_right,
+            cap,
             b_tensor=(bundle[j + 1] if weighted else None),
             head=(heads[j + 1] if weighted else None),
             transfer=transfer,
             b_scale=b_sc,
         )
-        er[j] = _env_right_step(er[j + 1], psi[j + 1], mpo[j + 1])
-        if j > 0:
-            psi[j] = _evolve_one_site(psi[j], el[j], mpo[j], er[j], -half_dt, krylov_dim)
+        return cl, cr, (nxt_t, nxt_tr)
 
-    return psi
+    return tdvp.sweep_2site(
+        psi, dt,
+        init_left_env=jnp.eye(r_q, dtype=dtype)[:, None, :],
+        init_right_env=jnp.ones((1, 1, 1), dtype=dtype),
+        update_left_env_fn=lambda j, el, c: _env_left_step(el, c, mpo[j]),
+        update_right_env_fn=lambda j, er, c: _env_right_step(er, c, mpo[j]),
+        merge_two_site_fn=lambda a, b: bt.contract('apb,bqc->apqc', a, b),
+        evolve_two_site_fn=lambda j, th, el, er, hdt: _evolve_two_site(th, el, mpo[j], mpo[j + 1], er, hdt, krylov_dim),
+        evolve_one_site_fn=lambda j, c, el, er, hdt: _evolve_one_site(c, el, mpo[j], er, hdt, krylov_dim),
+        split_lr_fn=_split_lr_hook,
+        split_rl_fn=_split_rl_hook,
+        init_lr_state=t_left0,
+        init_rl_state=(
+            jnp.ones((1,), dtype=dtype) if has_trace else None,
+            jnp.ones((bundle[-1].shape[-1], 1), dtype=dtype) if weighted else None,
+        ),
+        single_site_fn=lambda c0, d: bt.contract('apb,qp->aqb', c0, jax_expm(d * mpo[0][0, :, :, 0])),
+    )
 
 
 def advance_coupled_arm(centers, arm, mpos, trace_vecs, charges, dt, cap=16,
                         tdvp_cap=16, krylov_dim=10, bundle=None, heads=None,
                         bundle_scales=None, root_t_lefts=None):
-    """Coupled-arm 2-site Arnoldi TDVP + trace-exact BT compression."""
+    """Coupled-arm 2-site Arnoldi TDVP + BT compression (`trace_vecs=None` runs unconstrained SVD)."""
     m = len(arm)
+    has_trace = trace_vecs is not None
     branch_mps = []
     for idx, (center, q) in enumerate(zip(centers, charges)):
         c0 = bt.contract('ra,apb->rpb', center, arm[0])
         psi_q = [c0] + [a.astype(c0.dtype) for a in arm[1:]]
-        tl_init = None if root_t_lefts is None else root_t_lefts[idx]
+        tl_init = None if (not has_trace or root_t_lefts is None) else root_t_lefts[idx]
         psi_q = _tdvp2_branch(
             psi_q, mpos[q], trace_vecs, dt, cap=tdvp_cap, krylov_dim=krylov_dim,
             bundle=bundle, heads=heads, bundle_scales=bundle_scales,
@@ -657,76 +675,20 @@ def advance_coupled_arm(centers, arm, mpos, trace_vecs, charges, dt, cap=16,
     weighted = bundle is not None
     cur_centers = tuple(jnp.ones((psi[-1].shape[-1], 1), dtype=psi[-1].dtype) for psi in branch_mps)
     updated = [None] * m
-    t_right = jnp.ones((1,), dtype=jnp.float64)
+    t_right = jnp.ones((1,), dtype=jnp.float64) if has_trace else None
     transfer = jnp.ones((bundle[-1].shape[-1], 1), dtype=jnp.float64) if weighted else None
 
     for j in range(m - 1, -1, -1):
         br_j = tuple(psi[j] for psi in branch_mps)
         b_sc = 1.0 if (not weighted or bundle_scales is None) else bundle_scales[j]
         cur_centers, updated[j], t_right, transfer = _compress_coupled_site(
-            br_j, cur_centers, trace_vecs[j], t_right, charges, cap,
+            br_j, cur_centers, trace_vecs[j] if has_trace else None, t_right, charges, cap,
             b_tensor=(bundle[j] if weighted else None),
             head=(heads[j] if weighted else None),
             transfer=transfer,
             b_scale=b_sc,
         )
 
-    cur_centers, updated[0], transfer = _align_root_covector(cur_centers, updated[0], t_right, transfer)
+    if has_trace:
+        cur_centers, updated[0], transfer = _align_root_covector(cur_centers, updated[0], t_right, transfer)
     return cur_centers, tuple(updated), transfer
-
-
-def compress_coupled_bundle(arm_terms, gram_terms, cap):
-    """Exact variable-dim BT arm bundle compression + Hilbert-Schmidt head factors."""
-    n_terms = len(arm_terms)
-    m = len(arm_terms[0])
-    max_b = [1] * (m + 1)
-    for arm in arm_terms:
-        for j in range(m):
-            max_b[j] = max(max_b[j], arm[j].shape[0])
-            max_b[j + 1] = max(max_b[j + 1], arm[j].shape[2])
-
-    padded = []
-    for j in range(m):
-        bl, br = max_b[j], max_b[j + 1]
-        padded.append(jnp.stack([
-            jnp.pad(arm[j], ((0, bl - arm[j].shape[0]), (0, 0), (0, br - arm[j].shape[2])))
-            for arm in arm_terms
-        ], axis=0))
-
-    b0 = max_b[0]
-    grams = jnp.stack([
-        jnp.pad(g, ((0, b0 - g.shape[0]), (0, b0 - g.shape[1])))
-        for g in gram_terms
-    ], axis=0)
-    grams = grams.at[:, 0, :].set(0.0).at[:, :, 0].set(0.0)
-
-    lefts = [grams]
-    g_cur = grams
-    for j in range(m - 1):
-        moved = jnp.einsum('tij,tjps->tips', g_cur, padded[j])
-        g_cur = jnp.einsum('tipr,tips->trs', padded[j], moved)
-        lefts.append(g_cur)
-
-    overlap = jnp.ones((n_terms, 1, 1), dtype=jnp.float64)
-    tensors = [None] * m
-    for j in range(m - 1, -1, -1):
-        t_j = padded[j]
-        d_j = t_j.shape[2]
-        cap_r = overlap.shape[2]
-        tails = jnp.einsum('tipr,trk->tipk', t_j, overlap).reshape(n_terms, max_b[j], d_j * cap_r)
-        basis, overlap = bt.sketch_basis(tails, lefts[j], cap, exact=True, return_head=False)
-        tensors[j] = basis.reshape(basis.shape[0], d_j, cap_r)
-
-    weight = jnp.einsum('tik,til->kl', overlap, jnp.einsum('tij,tjl->til', grams, overlap))
-    weight = 0.5 * (weight + weight.T)
-
-    heads = []
-    g_h = weight
-    for j in range(m):
-        vals, vecs = jnp.linalg.eigh(g_h)
-        heads.append(jnp.sqrt(jnp.clip(vals, 0.0))[:, None] * vecs.T)
-        moved = jnp.einsum('ab,bpk->apk', g_h, tensors[j])
-        g_h = jnp.einsum('apl,apk->lk', tensors[j], moved)
-        g_h = 0.5 * (g_h + g_h.T)
-
-    return tuple(tensors), tuple(heads), overlap

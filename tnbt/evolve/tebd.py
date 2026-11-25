@@ -37,6 +37,7 @@ def make_swap_propagator(
     absorb_right,
     backbone_prep,
     backbone_carry,
+    init_back_carry_fn=None,
     n_substeps=1,
     bt_slack=2,
 ):
@@ -103,7 +104,7 @@ def make_swap_propagator(
 
             if use_bt:
                 cur = _move_center(roots, cur, n_sites - 1, exact)
-                transfer_back = {3: jnp.ones((1, 1), dtype=jnp.float64)}
+                transfer_back = init_back_carry_fn()
                 for s in range(n_sites - 1, 0, -1):
                     reading, weights = backbone_prep(
                         back_tensors[s], back_heads[s], arm_transfers[s], transfer_back,

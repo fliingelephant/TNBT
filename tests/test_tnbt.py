@@ -145,6 +145,69 @@ def test_bt_unified_cut_local_metric_and_qr_hop():
     s_got = np.linalg.svd(np.asarray(f_r), compute_uv=False)
     assert abs(s_got[1] - 1e-11) < 1e-15
 
+    # Factored CBE `cand @ cand_r` matches dense `cand` to machine precision (zero A@B matmul)
+    q_test, _ = bt.qr(jnp.asarray(rng.standard_normal((32, 6))))
+    cand_a = jnp.asarray(rng.standard_normal((32, 16)))
+    cand_b = jnp.asarray(rng.standard_normal((16, 16)))
+    u_dense = evolve.tdvp.orthogonal_expand(q_test, cand_a @ cand_b, 3, jax.random.key(7))
+    u_fact = evolve.tdvp.orthogonal_expand(q_test, cand_a, 3, jax.random.key(7), cand_r=cand_b)
+    assert float(jnp.linalg.norm(u_dense @ u_dense.T - u_fact @ u_fact.T)) < 1e-12
+
+    # Multi-constraint 2D `bt.cut`: rank-deficient, duplicate rows, and complex constraint on real M
+    m_rk1 = jnp.diag(jnp.asarray([1.0, 0.0, 0.0]))
+    l_rk1, q_rk1 = bt.cut(m_rk1, cap=3, exact=jnp.asarray([[1.0, 0.0, 0.0]]))
+    assert float(jnp.linalg.norm(q_rk1 @ q_rk1.conj().T - jnp.eye(q_rk1.shape[0]))) < 1e-13
+    assert float(jnp.linalg.norm(l_rk1 @ q_rk1 - m_rk1)) < 1e-13
+
+    m_dup = jnp.diag(jnp.asarray([4.0, 0.0, 3.0]))
+    l_dup, q_dup = bt.cut(m_dup, cap=2, exact=jnp.asarray([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]))
+    assert float(jnp.linalg.norm(q_dup @ q_dup.conj().T - jnp.eye(q_dup.shape[0]))) < 1e-13
+    assert float(jnp.linalg.norm(l_dup @ q_dup - m_dup)) < 1e-13
+
+    t_cplx = jnp.asarray([[0.0, 1j, 0.0]])
+    l_cx, q_cx = bt.cut(m_dup, cap=2, exact=t_cplx)
+    assert jnp.iscomplexobj(q_cx)
+    assert float(jnp.linalg.norm((l_cx @ q_cx) @ t_cplx.conj().T - m_dup @ t_cplx.conj().T)) < 1e-13
+
+    # `bt.compress_chain` truncation subspace is invariant to storage-coordinate scaling (exact=True)
+    # 2 physical samples: 2*e_1 and e_2 in d=3, cap=1 must keep e_1 even under S = diag(1, 1, 10)
+    chain_5d = jnp.zeros((1, 2, 2, 3, 2), dtype=jnp.float64)
+    chain_5d = chain_5d.at[0, 0, 1, 1, 0].set(2.0).at[0, 1, 1, 2, 0].set(1.0)
+    grams_2 = jnp.broadcast_to(jnp.diag(jnp.asarray([0.0, 1.0])), (2, 2, 2))
+    s_scale = jnp.diag(jnp.asarray([1.0, 1.0, 10.0]))
+    lm_sc = bt.LocalMetric(to_ortho=s_scale[None], from_ortho=jnp.linalg.inv(s_scale)[None])
+    t_id, f_id, _ = bt.compress_chain(chain_5d, grams_2, 1, exact=True)
+    t_sc, f_sc, _ = bt.compress_chain(chain_5d, grams_2, 1, metric=lm_sc, exact=True)
+    g_id = (f_id[0] @ t_id[0, :, :, 0]).T @ (f_id[0] @ t_id[0, :, :, 0])
+    b_sc_phys = (f_sc[0] @ t_sc[0, :, :, 0]) @ jnp.linalg.inv(s_scale)
+    g_sc = b_sc_phys.T @ b_sc_phys
+    assert float(jnp.max(jnp.abs(g_id - g_sc))) < 1e-13
+    assert abs(float(g_sc[1, 1]) - 4.0) < 1e-13 and abs(float(g_sc[2, 2])) < 1e-13
+
+    # Variable-dim list `compress_chain` matches uniform 5D invariance
+    chain_list = [chain_5d[0, :, :, :, :1]]
+    tl_sc, fl_sc, _ = bt.compress_chain(chain_list, grams_2, 1, metric=lm_sc, exact=True)
+    bl_phys = (fl_sc[0] @ tl_sc[0][:, :, 0]) @ jnp.linalg.inv(s_scale)
+    assert float(jnp.max(jnp.abs(bl_phys.T @ bl_phys - g_id))) < 1e-13
+
+    # Scale-invariant Krylov breakdown across all 3 kernels: (L, dt) == (1e-15 L, 1e15 dt)
+    j_rot = jnp.asarray([[0.0, -1.0], [1.0, 0.0]], dtype=jnp.float64)
+    x0_2 = jnp.asarray([1.0, 0.0], dtype=jnp.float64)
+    for fn, mat, x_in in (
+        (evolve.tdvp.lanczos_skew_expm, j_rot, x0_2),
+        (evolve.tdvp.arnoldi_expm, j_rot, x0_2),
+        (evolve.tdvp.lanczos_hermitian_expm, 1j * j_rot, x0_2.astype(jnp.complex128)),
+    ):
+        y1 = fn(lambda v, m=mat: m @ v, x_in, 1.0, 4)
+        y2 = fn(lambda v, m=mat: (1e-15 * m) @ v, x_in, 1e15, 4)
+        assert float(jnp.linalg.norm(y1 - y2)) < 1e-13
+
+    # O(N^2) `comb_1ex.contract_matrix` exact on 8-site random Hermitian network
+    a8 = rng.standard_normal((8, 8)) + 1j * rng.standard_normal((8, 8))
+    h8 = 0.5 * (a8 + a8.conj().T)
+    r8 = comb_1ex.canonicalize(comb_1ex.matrix_network(jnp.asarray(h8)))
+    assert float(jnp.max(jnp.abs(np.asarray(comb_1ex.contract_matrix(comb_1ex.output_frame(r8))) - h8))) < 1e-13
+
     # 5. PyTree `LocalMetric` (jit/vmap) + Pauli B^(alpha) metric + `build_observability`
     for n in (2, 8, 64, 256):
         a = comb_pauli.pauli_alpha(n)

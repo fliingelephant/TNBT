@@ -27,6 +27,5 @@ Two coupled mechanisms on any bond whose active Schmidt rank $r$ is smaller than
    - Reduces TDVP perturbation diff to $\sim 10^{-11}$, but deterministic SVD on `(rows, w * b)` (e.g. `192 x 48` at $N=12$) costs ~7× more FLOPs than narrow sketch even after bonds saturate, causing **+33–35% wall-time regression** (`50.9 ms` vs `38.3 ms` per warm step on $N=12$) plus symmetric R→L CBE complexity for left-moving wavefronts.
 2. **Physical-space TT random probe** (Daas et al., arXiv:2110.04393):
    - Sample-wise gauge-invariant $(RU)(U^\dagger \Omega) = R\Omega$, but low-rank TT probes suffer exponential variance in $N$ (requiring high probe rank / extra right environments at $N=12\text{--}64$), must also contract through every bath arm to survive arm-bond gauge flips, and still require active-support masking + bidirectional CBE.
-3. **Zero-cost partial cleanup (recommended next)**:
-   - Remove random `backup` injection in `orthogonal_expand` when `cand == 0` / residual $R = 0$ (zero FLOPs added; eliminates spurious expansion on decoupled bonds).
-   - Add a surgical unit test that fixes identical gates and $\rho$ and only rotates the zero-weight complement $U_{\text{null}}$ to measure gauge sensitivity directly.
+3. **Zero-filling `backup` in `orthogonal_expand` (evaluated & rejected)**:
+   - Replacing the random `backup` block with zeros when `cand == 0` provides zero speedup (identical static tensor shapes) and degrades left-moving wavefront accuracy under 1-sided (L→R only) CBE because empty bonds left of a localized excitation remain unexpanded during the R→L half-step. Retaining `backup` is both simpler and more accurate for 1-sided CBE.

@@ -304,3 +304,22 @@ def test_spectroscopy_wh_amplitude_monomer_complex_h_and_dark_state_cbe():
     t3 = np.arange(8, dtype=np.float64) * 4.0
     w1, w3, s_abs, _, _ = spectrum_2des(t1, t3, {'R1': np.ones((8, 1, 8), dtype=np.complex128)})
     assert abs((w1[1] - w1[0]) - 2.0 * (w3[1] - w3[0])) < 1e-10 and np.all(np.isfinite(s_abs))
+
+    # 6. Large 64-site x 16-mode WH local mode_scales avoids det_scale overflow (2^1024 -> NaN)
+    h64 = np.zeros((64, 64), dtype=np.float64)
+    b16 = dict(freq=[150.0] * 16, rate=[30.0] * 16, hr=[0.01] * 16, temp=[300.0] * 16)
+    mu64 = np.zeros(64); mu64[0] = 1.0
+    _, c64, _ = linear_absorption(h64, b16, mu64, 0, 2.0, degree=6, basis='wh', observability='trace')
+    assert np.isfinite(c64[0]) and abs(c64[0] - 1.0) < 1e-11
+
+    # 7. Empty-arm heterogeneous bath [empty, bath] works in linear_absorption and solve_2des (bs=1 and bs=4)
+    b_empty = dict(freq=[], rate=[], hr=[], temp=[])
+    b_one = dict(freq=[150.0], rate=[30.0], hr=[0.08], temp=[300.0])
+    h_mix = np.array([[0.0, 50.0], [50.0, 80.0]])
+    mu_mix = np.array([1.0, 0.5])
+    _, c_eb, _ = linear_absorption(h_mix, [b_empty, b_one], mu_mix, 2, 2.0, degree=4, observability='full')
+    assert np.all(np.isfinite(c_eb)) and abs(c_eb[0] - np.dot(mu_mix, mu_mix)) < 1e-12
+    _, _, _, r_eb1, _ = solve_2des(h_mix, [b_empty, b_one], mu_mix, 2, 1, 2, 2.0, degree=4, observability='full', t1_batch_size=1)
+    _, _, _, r_eb4, _ = solve_2des(h_mix, [b_empty, b_one], mu_mix, 2, 1, 2, 2.0, degree=4, observability='full', t1_batch_size=4)
+    for k in r_eb1:
+        assert np.all(np.isfinite(r_eb1[k])) and float(np.max(np.abs(r_eb1[k] - r_eb4[k]))) < 1e-12

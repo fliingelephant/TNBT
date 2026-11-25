@@ -84,7 +84,7 @@ def make_swap_propagator(
             for layer in fwd_layers:
                 for s, i, j in layer:
                     cur = _move_center(roots, cur, s, exact)
-                    phi = jnp.asarray(off_rad[i, j] * half_dt, dtype=jnp.float64)
+                    phi = jnp.asarray(off_rad[i, j] * half_dt)
                     roots[s], roots[s + 1] = apply_pair(
                         roots[s], roots[s + 1], phi, swap_cap, exact, True,
                         idx_arr[s + 1], idx_arr[n_sites - (s + 1)],
@@ -93,7 +93,7 @@ def make_swap_propagator(
             for layer in bwd_layers:
                 for s, i, j in layer:
                     cur = _move_center(roots, cur, s + 1, exact)
-                    phi = jnp.asarray(off_rad[i, j] * half_dt, dtype=jnp.float64)
+                    phi = jnp.asarray(off_rad[i, j] * half_dt)
                     roots[s], roots[s + 1] = apply_pair(
                         roots[s], roots[s + 1], phi, swap_cap, exact, False,
                         idx_arr[s + 1], idx_arr[n_sites - (s + 1)],

@@ -392,3 +392,72 @@ def test_heterogeneous_empty_site0_arm_bt_false_and_small_coupled_rank():
         arm_rank=4, back_rank=6, observability='full', bundle_rank=12, max_lags=3,
     )
     assert np.all(np.isfinite(mz)) and info_sm['max_tr_err'] < 1e-12 and info_sm['bundle_rank'] <= 4
+
+    # 4. Coupled `arm_bt=False, backbone_bt=True` works for both `dual_iters=0` and `dual_iters=1`
+    for d_it in (0, 1):
+        _, (_, _, _, mz_nb, _, _), info_nb = solve_manybody(
+            mpo_i, mpo_ia, comb_pauli.all_polarized_roots(2), t_max=0.4, step=0.2,
+            bath=b_small, observe=comb_pauli.observe_ising,
+            arm_rank=4, back_rank=6, observability='full', dual_iters=d_it,
+            arm_bt=False, backbone_bt=True, max_lags=3,
+        )
+        assert np.all(np.isfinite(mz_nb)) and info_nb['max_tr_err'] < 1e-12 and info_nb['arm_bt'] is False
+
+
+def test_manybody_complex_exciton_observer_and_backbone_metric_invariance():
+    from dataclasses import dataclass
+    import jax.numpy as jnp
+
+    # 1. Complex Hermitian H in `comb_pauli.build_exciton_mpo` matches exact unitary exp(-i H t)
+    h_cx = np.array([[0.0, 100.0j], [-100.0j, 0.0]], dtype=np.complex128)
+    r0 = np.array([[1.0, 0.0], [0.0, 0.0]], dtype=np.complex128)
+    u = expm(-1j * h_cx * bath.CM_TO_RAD_FS * 20.0)
+    ref = u @ r0 @ u.conj().T
+    mpo_f = comb_pauli.build_exciton_mpo(h_cx, adjoint=False)
+    mpo_a = comb_pauli.build_exciton_mpo(h_cx, adjoint=True)
+    _, (_, rhos), info = solve_manybody(
+        mpo_f, mpo_a, comb_pauli.single_exciton_roots(r0), t_max=20.0, step=10.0,
+        observe=comb_pauli.observe_single_exciton, back_rank=8, observability='trace', n_substeps=4,
+    )
+    assert info['max_tr_err'] < 1e-13 and float(np.max(np.abs(rhos[-1] - ref))) < 1e-5
+
+    # 2. Mutable stateful observer and unhashable `@dataclass` observer are never stale or rejected
+    mpo_z = comb_pauli.build_ising_mpo(2, 0.0, 0.0, adjoint=False)
+    init_z = comb_pauli.all_polarized_roots(2)
+    scale = [1.0]
+    def stateful_obs(frame):
+        return scale[0] * comb_pauli.trace_frame(frame)
+    _, out1, _ = solve_manybody(mpo_z, mpo_z, init_z, t_max=0.2, step=0.2, observe=stateful_obs, observability='trace')
+    scale[0] = 2.0
+    _, out2, _ = solve_manybody(mpo_z, mpo_z, init_z, t_max=0.2, step=0.2, observe=stateful_obs, observability='trace')
+    assert np.allclose(out1, [1.0, 1.0]) and np.allclose(out2, [2.0, 2.0])
+
+    @dataclass
+    class MutableObs:
+        factor: float
+        def __call__(self, frame):
+            return self.factor * comb_pauli.trace_frame(frame)
+    _, out_dc, _ = solve_manybody(mpo_z, mpo_z, init_z, t_max=0.2, step=0.2, observe=MutableObs(3.0), observability='trace')
+    assert np.allclose(out_dc, [3.0, 3.0])
+
+    # 3. `comb_pauli.compress_backbone` physical-norm invariance under `pauli_metric(16)` (both primal & dual)
+    rng = np.random.default_rng(29)
+    pm = comb_pauli.pauli_metric(16)
+    s_rel = pm.to_ortho
+    proj = [jnp.asarray(rng.standard_normal((2, 1 if s == 0 else 2, 4, 1, 1 if s == 2 else 2))) for s in range(3)]
+    bt_d, bh_d = comb_pauli.compress_backbone(proj, cap=16, seed=0, metric=pm, adjoint_guide=False)
+    p_ortho = [jnp.einsum('pq,tlqab->tlpab', s_rel, x) for x in proj]
+    lg0 = jnp.ones((2, 1, 1), dtype=jnp.float64)
+    lg1 = comb_pauli._backbone_left_gram_step(lg0, proj[0])
+    lg2 = comb_pauli._backbone_left_gram_step(lg1, proj[1])
+    s2_pulled = jnp.einsum('qp,tlqab->tlpab', s_rel, proj[2]).reshape(2, 2, -1)
+    g_exact = jnp.einsum('tac,tad->cd', s2_pulled, jnp.einsum('tab,tbd->tad', lg2, s2_pulled))
+    w_got = (bh_d[2] @ bt_d[2].reshape(bt_d[2].shape[0], -1))
+    assert float(jnp.max(jnp.abs(w_got.T @ w_got - g_exact))) < 1e-11
+    bt_p, bh_p = comb_pauli.compress_backbone(proj, cap=16, seed=0, metric=pm, adjoint_guide=True)
+    lg1_p = comb_pauli._backbone_left_gram_step(lg0, p_ortho[0])
+    lg2_p = comb_pauli._backbone_left_gram_step(lg1_p, p_ortho[1])
+    s2_p = p_ortho[2].reshape(2, 2, -1)
+    g_exact_p = jnp.einsum('tac,tad->cd', s2_p, jnp.einsum('tab,tbd->tad', lg2_p, s2_p))
+    w_got_p = (bh_p[2] @ bt_p[2].reshape(bt_p[2].shape[0], -1))
+    assert float(jnp.max(jnp.abs(w_got_p.T @ w_got_p - g_exact_p))) < 1e-12 * float(jnp.max(jnp.abs(g_exact_p)))

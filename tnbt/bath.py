@@ -441,12 +441,14 @@ def step_gates(
         metrics = metric(basis, site_params if custom_gates is None else None, shared_bath, degree, n_sites=n_sites)
     if custom_gates is not None:
         cg_fwd = custom_gates[0]
-        fwd_list = [cg_fwd] * n_sites if isinstance(cg_fwd, jnp.ndarray) else list(cg_fwd)
+        fwd_list = ([jnp.asarray(cg_fwd)] * n_sites
+                    if isinstance(cg_fwd, (jnp.ndarray, np.ndarray)) else [jnp.asarray(g) for g in cg_fwd])
         if not adjoint:
             return fwd_list
         cg_adj = custom_gates[1] if len(custom_gates) > 1 else None
         adj_list = (None if cg_adj is None else
-                    ([cg_adj] * n_sites if isinstance(cg_adj, jnp.ndarray) else list(cg_adj)))
+                    ([jnp.asarray(cg_adj)] * n_sites
+                     if isinstance(cg_adj, (jnp.ndarray, np.ndarray)) else [jnp.asarray(g) for g in cg_adj]))
         return [
             bt.dual_map(fwd_list[s], metrics[s]) if (not metrics[s].is_ortho or adj_list is None) else adj_list[s]
             for s in range(n_sites)
@@ -461,8 +463,14 @@ def step_gates(
         return gate_fn(params, step_arr, degree, adjoint=False)
 
     if shared_bath:
-        g0 = _one(site_params[0], metrics[0])
-        return [g0] * n_sites
+        if not adjoint:
+            g0 = gate_fn(site_params[0], step_arr, degree, adjoint=False)
+            return [g0] * n_sites
+        if all(lm.is_ortho for lm in metrics):
+            g0 = gate_fn(site_params[0], step_arr, degree, adjoint=True)
+            return [g0] * n_sites
+        g0_fwd = gate_fn(site_params[0], step_arr, degree, adjoint=False)
+        return [bt.dual_map(g0_fwd, lm) for lm in metrics]
     return [_one(site_params[s], metrics[s]) for s in range(n_sites)]
 
 

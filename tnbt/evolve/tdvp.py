@@ -55,6 +55,8 @@ def hopping_mpo_factors(h, tol=1e-13):
 
 def lanczos_skew_expm(matvec, x0, dt, krylov_dim):
     """Skew-symmetric Lanczos `exp(dt * L) x0` on a Hermitian-gauge PyTree."""
+    if krylov_dim <= 1:
+        return x0
     leaves0, treedef = jax.tree_util.tree_flatten(x0)
 
     def _dot(a, b):
@@ -109,6 +111,10 @@ def lanczos_hermitian_expm(h_matvec, x0, dt, krylov_dim):
     norm0 = jnp.sqrt(jnp.maximum(_dot(leaves0, leaves0).real, 0.0))
     safe_n0 = jnp.where(norm0 > 0.0, norm0, 1.0)
     v0 = [jnp.where(norm0 > 0.0, l / safe_n0, jnp.zeros_like(l)) for l in leaves0]
+    if krylov_dim <= 1:
+        w0 = jax.tree_util.tree_leaves(h_matvec(jax.tree_util.tree_unflatten(treedef, v0)))
+        phase = jnp.exp(-1j * dt * _dot(v0, w0).real)
+        return jax.tree_util.tree_unflatten(treedef, [phase * l for l in leaves0])
     basis = [jnp.zeros((krylov_dim,) + l.shape, dtype=l.dtype).at[0].set(v) for l, v in zip(leaves0, v0)]
     alphas = jnp.zeros((krylov_dim,), dtype=jnp.float64)
     betas = jnp.zeros((krylov_dim - 1,), dtype=jnp.float64)

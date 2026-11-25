@@ -110,7 +110,7 @@ def solve(
     _, row_fn = bath_mod.gate_fn_for(basis)
     n_sites, hamiltonian, rho0, bath_spec, dt_out, t_max = _unpack_case(case)
     if custom_gates is not None:
-        site_params, shared_bath = None, isinstance(custom_gates[0], jnp.ndarray)
+        site_params, shared_bath = None, isinstance(custom_gates[0], (jnp.ndarray, np.ndarray))
     else:
         raw_baths, shared_bath = bath_mod.normalize_bath(bath_spec, n_sites)
         site_params = [bath_mod.bath_parameters(raw) for raw in raw_baths]
@@ -118,10 +118,10 @@ def solve(
     leg_metrics = bath_mod.metric(
         basis, site_params, shared_bath, degree, n_sites=n_sites, custom_metric=custom_metric,
     )
-    leg_metric0 = leg_metrics[0]
-    trace_vec, bundle_scale = leg_metric0.trace_vec, float(leg_metric0.trace_norm)
-    arm_exact = None if back_exact is None else ('e0' if trace_vec is None else trace_vec)
-    bath_mod.check_wh_limits(basis, degree, site_params, bundle_scale, exact=back_exact)
+    trace_vecs = [lm.trace_vec for lm in leg_metrics]
+    bundle_scales = [float(lm.trace_norm) for lm in leg_metrics]
+    arm_exacts = [None if back_exact is None else ('e0' if tv is None else tv) for tv in trace_vecs]
+    bath_mod.check_wh_limits(basis, degree, site_params, max(bundle_scales), exact=back_exact)
 
     if propagator is None:
         propagator = comb_1ex.make_tdvp_propagator(
@@ -193,10 +193,15 @@ def solve(
     site_dims = tuple(tuple(g.shape[-1] for g in site_gates) for site_gates in gates)
     arms = arm_ops.initial_arms(site_dims, n_sites, bond=arm_rank)
     roots = comb_1ex.pad_roots(roots, arm_rank, back_rank, site_dims, exact=back_exact)
-    eff_bundle_rank = fut['info'].get('bundle_rank') or 0
-    arm_transfers = ([jnp.zeros((eff_bundle_rank, arms[s][0].shape[0]), dtype=jnp.float64) for s in range(n_sites)]
-                     if back_bundle is not None else None)
-    frame = comb_1ex.output_frame(roots) if back_exact is not None else comb_1ex.output_frame(roots, arms, trace_vec)
+    arm_transfers = (
+        [jnp.zeros(
+            (bundles[s][0][0].shape[0] if (bundles is not None and bundles[s] is not None) else 0,
+             arms[s][0].shape[0] if len(arms[s]) > 0 else next(iter(roots[s].values())).shape[1]),
+            dtype=jnp.float64,
+        ) for s in range(n_sites)]
+        if back_bundle is not None else None
+    )
+    frame = comb_1ex.output_frame(roots) if back_exact is not None else comb_1ex.output_frame(roots, arms, trace_vecs)
 
     site_idx = [jnp.asarray(s, dtype=jnp.int64) for s in range(n_sites)]
     times, rhos = [], []
@@ -214,16 +219,18 @@ def solve(
                     roots[site - 1], roots[site] = comb_1ex.shift_right(
                         roots[site - 1], roots[site], exact=back_exact, prefix_sites=site_idx[site],
                     )
-                b_s, h_s = bundles[site] if bundles is not None else (None, None)
+                if len(arms[site]) == 0:
+                    continue
+                b_s, h_s = bundles[site] if (bundles is not None and bundles[site] is not None) else (None, None)
                 roots[site], arms[site], tr = comb_1ex.update_arm(
                     roots[site], arms[site], gates[site], arm_rank,
-                    bundle=b_s, heads=h_s, exact=arm_exact, bundle_scale=bundle_scale, pad_arm=True,
+                    bundle=b_s, heads=h_s, exact=arm_exacts[site], bundle_scale=bundle_scales[site], pad_arm=True,
                 )
-                if arm_transfers is not None and bundles is not None:
+                if arm_transfers is not None and b_s is not None:
                     arm_transfers[site] = tr
             center, coarse = n_sites - 1, coarse + 1
         if advanced:
-            frame = comb_1ex.output_frame(roots) if back_exact is not None else comb_1ex.output_frame(roots, arms, trace_vec)
+            frame = comb_1ex.output_frame(roots) if back_exact is not None else comb_1ex.output_frame(roots, arms, trace_vecs)
         if offset == 0.0:
             rotation = rotations[0.0] if coarse == 0 else rotations[step_fs / 2]
             rho = comb_1ex.observe(frame, rotation)
@@ -282,7 +289,10 @@ def linear_absorption(
     vac_r = comb_multi.vacuum_network(n_sites)
     init_r = comb_multi.kick_ket(vac_r, mu, create=True)
     init_a = comb_multi.initial_arms(prep['site_dims'])
-    init_a_bwd = comb_multi.initial_arms(prep['site_dims'], init_vec=prep['leg_metrics'][0].dual_init_vec)
+    init_a_bwd = [
+        arm_ops.initial_arms((dims,), 1, init_vec=lm.dual_init_vec, stacked=True)[0]
+        for dims, lm in zip(prep['site_dims'], prep['leg_metrics'])
+    ]
 
     fut = None
     if observability == 'full' and n_steps > 0:
@@ -305,9 +315,10 @@ def linear_absorption(
         k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut,
         save_steps=fwd_steps, prebuilt=prep, basis=basis, exact=exact_flag,
     )
-    det_scale = prep['det_scale']
     corr = np.array([
-        det_scale * complex(comb_multi.comb_inner(init_r, init_a_bwd, *saved[k], pair_mats=prep['pair_mats']))
+        complex(comb_multi.comb_inner(
+            init_r, init_a_bwd, *saved[k], pair_mats=prep['pair_mats'], mode_scales=prep['mode_scales'],
+        ))
         for k in fwd_steps
     ], dtype=np.complex128)
     return np.arange(n_steps + 1, dtype=np.float64) * step_fs, corr, w_ref
@@ -358,7 +369,10 @@ def solve_2des(
 
     vac_r = comb_multi.vacuum_network(n_sites)
     vac_a = comb_multi.initial_arms(prep['site_dims'])
-    vac_a_bwd = comb_multi.initial_arms(prep['site_dims'], init_vec=leg_metrics[0].dual_init_vec)
+    vac_a_bwd = [
+        arm_ops.initial_arms((dims,), 1, init_vec=lm.dual_init_vec, stacked=True)[0]
+        for dims, lm in zip(prep['site_dims'], leg_metrics)
+    ]
     pil_arm, pil_back = min(arm_rank, 6), min(back_rank, 6)
     pil_t1_idx = _sample_from(t1_steps, min(12, len(t1_steps)))
     pil_t2_idx = _sample_from(list(range(t2_max + 1)), min(12, t2_max + 1))
@@ -460,10 +474,12 @@ def solve_2des(
         bwd_eg, bwd_fe = _run_backward(None, None, exact_flag)
         fut_t1 = fut_t2 = None
 
-    batch_eg = (comb_multi.prepare_bra_batch([bwd_eg[k] for k in bwd_steps], pair_mats=prep['pair_mats'])
-                if bwd_eg is not None else None)
-    batch_fe = (comb_multi.prepare_bra_batch([bwd_fe[k] for k in bwd_steps], pair_mats=prep['pair_mats'])
-                if bwd_fe is not None else None)
+    batch_eg = (comb_multi.prepare_bra_batch(
+        [bwd_eg[k] for k in bwd_steps], pair_mats=prep['pair_mats'], mode_scales=prep['mode_scales'],
+    ) if bwd_eg is not None else None)
+    batch_fe = (comb_multi.prepare_bra_batch(
+        [bwd_fe[k] for k in bwd_steps], pair_mats=prep['pair_mats'], mode_scales=prep['mode_scales'],
+    ) if bwd_fe is not None else None)
 
     gsb_gates = None
     if need_gsb:
@@ -488,12 +504,18 @@ def solve_2des(
     def _transform_arms(arms, mats):
         if mats is None:
             return arms
-        return tuple(jnp.einsum('mpq,mlqr->mlpr', mats[s], arms[s]) for s in range(n_sites))
+        return tuple(
+            arms[s] if arms[s].shape[0] == 0 else jnp.einsum('mpq,mlqr->mlpr', mats[s], arms[s])
+            for s in range(n_sites)
+        )
 
     def _transform_arms_b(arms_b, mats):
         if mats is None:
             return arms_b
-        return tuple(jnp.einsum('mpq,bmlqr->bmlpr', mats[s], arms_b[s]) for s in range(n_sites))
+        return tuple(
+            arms_b[s] if arms_b[s].shape[1] == 0 else jnp.einsum('mpq,bmlqr->bmlpr', mats[s], arms_b[s])
+            for s in range(n_sites)
+        )
 
     def _adjoint_batch(roots_b, arms_b):
         return (
@@ -613,10 +635,6 @@ def solve_2des(
                 if 'R6' in p_set and batch_fe is not None:
                     out['R6'][start:end, j2, :] = -np.asarray(comb_multi.batch_comb_inner_many(batch_fe, _kick_batch(r2_b, mu3, ket=True, create=True), a2_b))[:actual]
 
-    det_scale = prep['det_scale']
-    if det_scale != 1.0:
-        for k in out:
-            out[k] *= det_scale
     t1 = np.asarray(t1_steps, dtype=np.float64) * step_fs
     t2 = np.asarray(t2_steps, dtype=np.float64) * step_fs
     t3 = np.asarray(bwd_steps, dtype=np.float64) * step_fs
@@ -671,14 +689,14 @@ def spectrum_2des(t1, t3, responses, w_ref=0.0, *, pad_factor=4, gamma_fs=0.0):
     static_argnames=(
         'has_bath', 'back_rank', 'arm_rank', 'k_exp', 'krylov_dim',
         'sub_half', 'n_substeps', 'back_exact', 'arm_exact_mode',
-        'bundle_scale', 'uniform_arms', 'alpha_sys', 'observe',
+        'bundle_scale', 'uniform_arms', 'alpha_sys',
     ),
 )
 def _manybody_step_jit(
     r_cur, a_cur, at_cur, mpo_fwd, half_step, full_step,
     gates, bundles, back_tensors, back_heads, arm_exact_vec, trace_vec,
     *, has_bath, back_rank, arm_rank, k_exp, krylov_dim, sub_half, n_substeps,
-    back_exact, arm_exact_mode, bundle_scale, uniform_arms, alpha_sys, observe,
+    back_exact, arm_exact_mode, bundle_scale, uniform_arms, alpha_sys,
 ):
     arm_exact = None if arm_exact_mode == 'none' else ('e0' if arm_exact_mode == 'e0' else arm_exact_vec)
     n_sites = len(r_cur)
@@ -710,7 +728,7 @@ def _manybody_step_jit(
             )
             for s in range(n_sites)
         )
-    return r_cur, a_cur, at_cur, comb_pauli.trace_frame(frame), observe(frame)
+    return r_cur, a_cur, at_cur, frame, comb_pauli.trace_frame(frame)
 
 
 def solve_manybody(
@@ -883,8 +901,11 @@ def solve_manybody(
                     bundle_scales=(built['scales'] if bundles is not None else None),
                     left_tr=left_tr, right_tr=right_trs[s], alpha=alpha_sys,
                 )
-                if arm_transfers is not None and bundles is not None:
-                    arm_transfers[s] = tr / scale_prod
+                if arm_transfers is not None:
+                    arm_transfers[s] = (
+                        tr / scale_prod if (bundles is not None and bundles[s] is not None)
+                        else jnp.zeros((0, roots[s].shape[2]), dtype=jnp.float64)
+                    )
             roots = comb_pauli.apply_tdvp(
                 roots, mpo_fwd, 0.5 * step, n_sites - 1, back_rank,
                 k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=sub_half,
@@ -941,16 +962,16 @@ def solve_manybody(
             )
         _record(0.0, comb_pauli.trace_frame(f0), observe(f0), max(int(t.shape[3]) for t in roots_t))
         for step_idx in range(1, n_steps + 1):
-            roots_t, arms_t, arm_transfers, tr_k, obs_k = _manybody_step_jit(
+            roots_t, arms_t, arm_transfers, fk, tr_k = _manybody_step_jit(
                 roots_t, arms_t, arm_transfers, mpo_fwd, half_step, full_step,
                 gates, bundles, back_tensors, back_heads, arm_exact_vec, trace_vec,
                 has_bath=has_bath, back_rank=back_rank, arm_rank=arm_rank,
                 k_exp=k_exp, krylov_dim=krylov_dim, sub_half=sub_half, n_substeps=n_substeps,
                 back_exact=back_exact, arm_exact_mode=arm_exact_mode,
                 bundle_scale=bundle_scale, uniform_arms=uniform_arms,
-                alpha_sys=alpha_sys, observe=observe,
+                alpha_sys=alpha_sys,
             )
-            _record(step_idx * step, tr_k, obs_k, max(int(t.shape[3]) for t in roots_t))
+            _record(step_idx * step, tr_k, observe(fk), max(int(t.shape[3]) for t in roots_t))
 
     wall_fwd = time.perf_counter() - t_fwd_s
     readouts = jax.tree_util.tree_map(lambda *xs: np.stack(xs), *obs_hist)

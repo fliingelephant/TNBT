@@ -686,3 +686,129 @@ def test_biorthogonal_dual_basis_invariants():
         custom_gates=(gf1, gb1), custom_metric=bt.LocalMetric(to_ortho=s1, from_ortho=si1),
     )
     assert float(np.max(np.abs(r_auto - r_custom))) < 1e-12
+
+
+def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
+    """Verify canonical 2D weighted `bt.cut`, `compress_chain` primal/dual symmetry, per-site metrics, empty arms, and complex TEBD."""
+    # 1. 2D weighted `bt.cut` matches 1D exact weighted error (< 1e-14, never 0.5), real M + complex W, tiny row, k_ind > cap, and JIT
+    m = jnp.asarray([[0.0, 1.0, 1.0], [1.0, 0.0, 1.0]])
+    w = jnp.asarray([[0.0, 1.0, 0.0]])
+    l1, q1 = bt.cut(m, cap=2, exact=jnp.asarray([1.0, 0.0, 0.0]), weight=w, reg=0.0)
+    l2, q2 = bt.cut(m, cap=2, exact=jnp.asarray([[1.0, 0.0, 0.0]]), weight=w, reg=0.0)
+    assert float(jnp.linalg.norm((m - l1 @ q1) @ w.conj().T)) < 1e-14
+    assert float(jnp.linalg.norm((m - l2 @ q2) @ w.conj().T)) < 1e-14
+
+    w_cx = jnp.asarray([[0.0, 1.0j, 0.0]])
+    lcx, qcx = bt.cut(m, cap=2, exact=jnp.asarray([[1.0, 0.0, 0.0]]), weight=w_cx, reg=0.0)
+    assert jnp.iscomplexobj(qcx) and float(jnp.linalg.norm((m - lcx @ qcx) @ w_cx.conj().T)) < 1e-14
+
+    tiny_ex = jnp.asarray([[1e-15, 0.0, 0.0]])
+    lt, qt = bt.cut(m, cap=2, exact=tiny_ex, weight=w, reg=0.0)
+    assert float(jnp.linalg.norm(((lt @ qt) - m) @ jnp.asarray([1.0, 0.0, 0.0]))) < 1e-13
+
+    with pytest.raises(ValueError):
+        bt.cut(jnp.eye(3), cap=1, exact=jnp.asarray([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
+
+    cut_jit = jax.jit(bt.cut, static_argnames=('cap', 'pad'))
+    lj, qj = cut_jit(m, 2, exact=jnp.asarray([[1.0, 0.0, 0.0]]), weight=w, reg=0.0, pad=True)
+    assert lj.shape == (2, 2) and qj.shape == (2, 3)
+    assert float(jnp.linalg.norm((m - lj @ qj) @ w.conj().T)) < 1e-14
+
+    # 2. `bt.compress_chain` `adjoint_guide=True` invariance (5D & list) + `head_mode='hs'` with non-unitary metric
+    s_scale = jnp.diag(jnp.asarray([1.0, 10.0, 1.0]))
+    s_inv = jnp.linalg.inv(s_scale)
+    lm_sc = bt.LocalMetric(to_ortho=s_scale[None], from_ortho=s_inv[None])
+    grams_2 = jnp.broadcast_to(jnp.diag(jnp.asarray([0.0, 1.0])), (2, 2, 2))
+    c_g = jnp.zeros((1, 2, 2, 3, 2), dtype=jnp.float64)
+    c_g = c_g.at[0, 0, 1, 1, 0].set(2.0).at[0, 1, 1, 2, 0].set(1.0)
+    c_c = jnp.einsum('ab,ltibj->ltiaj', s_inv, c_g)
+    tg_id, fg_id, _ = bt.compress_chain(c_g, grams_2, 1, adjoint_guide=True, exact=True)
+    tg_sc, fg_sc, _ = bt.compress_chain(c_c, grams_2, 1, metric=lm_sc, adjoint_guide=True, exact=True)
+    gg_id = (fg_id[0] @ tg_id[0, :, :, 0]).T @ (fg_id[0] @ tg_id[0, :, :, 0])
+    gg_sc = (fg_sc[0] @ tg_sc[0, :, :, 0]).T @ (fg_sc[0] @ tg_sc[0, :, :, 0])
+    assert float(jnp.max(jnp.abs(gg_id - gg_sc))) < 1e-13
+
+    tgl_sc, fgl_sc, _ = bt.compress_chain([c_c[0, :, :, :, :1]], grams_2, 1, metric=lm_sc, adjoint_guide=True, exact=True)
+    ggl_sc = (fgl_sc[0] @ tgl_sc[0][:, :, 0]).T @ (fgl_sc[0] @ tgl_sc[0][:, :, 0])
+    assert float(jnp.max(jnp.abs(gg_id - ggl_sc))) < 1e-13
+
+    rng = np.random.default_rng(13)
+    c_hs = jnp.asarray(rng.standard_normal((2, 2, 1, 3, 1)))
+    s_hs = jnp.asarray([[1.0, 0.3, -0.2], [0.0, 2.0, 0.4], [0.0, 0.0, 0.5]])
+    lm_hs = bt.LocalMetric(to_ortho=s_hs, from_ortho=jnp.linalg.inv(s_hs))
+    t_hs, f_hs, _ = bt.compress_chain(c_hs, jnp.ones((2, 1, 1)), 3, metric=lm_hs, skip_zero=False, head_mode='hs', exact=True)
+    w0_hs = jnp.sum(c_hs[0, :, 0, :, 0] ** 2, axis=1)
+    c1_pulled = c_hs[1, :, 0, :, 0] @ s_hs
+    g1_exact = jnp.einsum('t,tp,tq->pq', w0_hs, c1_pulled, c1_pulled)
+    b1_got = f_hs[1] @ t_hs[1, :, :, 0]
+    assert float(jnp.max(jnp.abs(b1_got.T @ b1_got - g1_exact))) < 1e-12
+
+    # 3. Per-site LocalMetric (Bargmann site 0 + WH site 1, Bargmann + Fock, shared_bath + per-site metrics)
+    h2 = [[0.0, 60.0], [60.0, 90.0]]
+    rho2 = [[0.7, 0.25 + 0.1j], [0.25 - 0.1j, 0.3]]
+    b_site = dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0])
+    p_site = bath.bath_parameters(jnp.asarray([[150.0], [40.0], [0.08], [77.0]], dtype=jnp.float64))
+    case2 = dict(hamiltonian=h2, rho0=rho2, bath=b_site, dt_out=4.0, t_max=16.0)
+    _, r_ref2, _ = solve(
+        case2, step_fs=4.0, degree=6, arm_rank=12, back_rank=12, k_exp=0,
+        observability='full', dual_iters=1, max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
+    )
+    gf_bg = bath.mode_gates(p_site, jnp.asarray(4.0), degree=6, adjoint=False)
+    gb_bg = bath.mode_gates(p_site, jnp.asarray(4.0), degree=6, adjoint=True)
+    gf_wh = bath.wh_mode_gates(p_site, jnp.asarray(4.0), degree=6, adjoint=False)
+    gb_wh = bath.wh_mode_gates(p_site, jnp.asarray(4.0), degree=6, adjoint=True)
+    lm_wh = bt.LocalMetric(trace_vec=bath.wh_trace_vector(6))
+    _, r_mix_wh, _ = solve(
+        case2, step_fs=4.0, degree=6, arm_rank=12, back_rank=12, k_exp=0,
+        observability='full', dual_iters=1, max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
+        custom_gates=([gf_bg, gf_wh], [gb_bg, gb_wh]), custom_metric=[bt.LocalMetric(), lm_wh],
+    )
+    assert float(np.max(np.abs(np.trace(r_mix_wh, axis1=1, axis2=2) - 1.0))) < 1e-13
+    assert float(np.max(np.abs(r_mix_wh - r_ref2))) < 2e-3
+
+    # Shared custom_gates array + per-site metrics in `bath.step_gates` (adjoint=True computes per-site dual)
+    d_loc = gf_bg.shape[-1]
+    s_non = jnp.eye(d_loc).at[1, 1].set(2.0).at[1, 2].set(0.3)
+    lm_non = bt.LocalMetric(to_ortho=s_non[None], from_ortho=jnp.linalg.inv(s_non)[None])
+    g_dual_mix = bath.step_gates('bargmann', None, True, 4.0, 6, n_sites=2, adjoint=True,
+                                 metrics=[bt.LocalMetric(), lm_non], custom_gates=(np.asarray(gf_bg), None))
+    assert float(jnp.max(jnp.abs(g_dual_mix[0] - bt.dual_map(gf_bg)))) < 1e-13
+    assert float(jnp.max(jnp.abs(g_dual_mix[1] - bt.dual_map(gf_bg, lm_non)))) < 1e-13
+
+    # 4. Empty arm [empty, bath], heterogeneous custom-gate dims (2, 3) with NumPy arrays, stacked `contract_arm`
+    b_empty = dict(freq=[], rate=[], hr=[], temp=[])
+    _, r_eb, _ = solve(
+        dict(hamiltonian=h2, rho0=rho2, bath=[b_empty, b_site], dt_out=4.0, t_max=12.0),
+        step_fs=4.0, degree=4, arm_rank=8, back_rank=8, observability='full', max_lags=4,
+    )
+    assert np.all(np.isfinite(r_eb)) and float(np.max(np.abs(np.trace(r_eb, axis1=1, axis2=2) - 1.0))) < 1e-13
+
+    g_d2 = np.broadcast_to(np.eye(2, dtype=np.complex128), (1, 4, 2, 2)).copy()
+    g_d3 = np.broadcast_to(np.eye(3, dtype=np.complex128), (1, 4, 3, 3)).copy()
+    _, r_het, _ = solve(
+        dict(hamiltonian=h2, rho0=rho2, bath=b_site, dt_out=4.0, t_max=8.0),
+        step_fs=4.0, arm_rank=6, back_rank=6, observability='full', max_lags=3,
+        custom_gates=([g_d2, g_d3], [g_d2, g_d3]),
+    )
+    assert np.all(np.isfinite(r_het)) and float(np.max(np.abs(np.trace(r_het, axis1=1, axis2=2) - 1.0))) < 1e-13
+
+    stacked_arm = jnp.zeros((2, 1, 3, 1), dtype=jnp.complex128).at[:, 0, 0, 0].set(1.0)
+    assert abs(float(arm_ops.contract_arm(stacked_arm)[0].real) - 1.0) < 1e-14
+
+    # 5. Complex Hermitian H in `comb_1ex.make_tebd_propagator` & `krylov_dim=1` Lanczos
+    h_cx = np.array([[0.0, 100.0j], [-100.0j, 0.0]], dtype=np.complex128)
+    r0_cx = np.array([[1.0, 0.0], [0.0, 0.0]], dtype=np.complex128)
+    u_cx = expm(-1j * h_cx * bath.CM_TO_RAD_FS * 8.0)
+    ref_cx = u_cx @ r0_cx @ u_cx.conj().T
+    prop_cx = comb_1ex.make_tebd_propagator(h_cx, n_substeps=1)
+    got_cx = np.asarray(comb_1ex.observe(
+        comb_1ex.output_frame(prop_cx(comb_1ex.canonicalize(comb_1ex.matrix_network(r0_cx)), 8.0, 0, cap=8)),
+        jnp.eye(2, dtype=jnp.complex128),
+    ))
+    assert float(np.max(np.abs(got_cx - ref_cx))) < 1e-12
+
+    v1 = jnp.asarray([1.0, 0.0], dtype=jnp.float64)
+    y_sk = evolve.tdvp.lanczos_skew_expm(lambda x: jnp.asarray([[0.0, -1.0], [1.0, 0.0]]) @ x, v1, 0.5, 1)
+    y_hm = evolve.tdvp.lanczos_hermitian_expm(lambda x: jnp.diag(jnp.asarray([2.0, 3.0])) @ x, v1.astype(jnp.complex128), 0.5, 1)
+    assert float(jnp.linalg.norm(y_sk - v1)) < 1e-14
+    assert float(jnp.abs(y_hm[0] - jnp.exp(-1.0j))) < 1e-14

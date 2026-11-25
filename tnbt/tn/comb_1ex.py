@@ -400,9 +400,11 @@ def output_frame(roots, arms=None, trace_vec=None):
     """Exact bath-traced readout frame; trace-anchored arms read index 0 directly."""
     if arms is None:
         return [{key: value[:, 0, :] for key, value in root.items()} for root in roots]
+    per_site_tv = isinstance(trace_vec, (list, tuple))
     frame = []
-    for root, arm in zip(roots, arms):
-        rows = (trace_vec,) * len(arm) if trace_vec is not None else ()
+    for s, (root, arm) in enumerate(zip(roots, arms)):
+        tv = trace_vec[s] if per_site_tv else trace_vec
+        rows = (tv,) * len(arm) if (tv is not None and len(arm) > 0) else ()
         t_arm = arm_ops.contract_arm(arm, rows)
         frame.append({key: bt.contract('aib,i->ab', value, t_arm) for key, value in root.items()})
     return frame
@@ -1028,9 +1030,17 @@ def _apply_onsite_phase(root, phase):
 
 @partial(jax.jit, static_argnames=('cap', 'exact', 'center_right'))
 def _pair_gate_swap(root_l, root_r, phi, cap, exact, center_right, prefix_sites, suffix_sites):
-    """Exact 2-site unitary `exp(-i phi (|A><B| + |B><A|))` composed with site SWAP and split."""
-    c, s = jnp.cos(phi), jnp.sin(phi)
-    c2, s2, cs, is_ = c * c, s * s, c * s, 1j * s
+    """Exact 2-site unitary `exp(-i (phi |A><B| + phi^* |B><A|))` composed with site SWAP and split."""
+    if jnp.iscomplexobj(phi):
+        mag = jnp.abs(phi)
+        phase = jnp.where(mag > 0.0, phi / jnp.where(mag > 0.0, mag, 1.0), 1.0 + 0.0j)
+        phase_c = phase.conj()
+        c, s = jnp.cos(mag), jnp.sin(mag)
+    else:
+        phase = phase_c = 1.0
+        c, s = jnp.cos(phi), jnp.sin(phi)
+    c2, s2, cs = c * c, s * s, c * s
+    is_p, is_m = 1j * s * phase, 1j * s * phase_c
 
     raw = {}
     for (l, m), vl in root_l.items():
@@ -1047,24 +1057,26 @@ def _pair_gate_swap(root_l, root_r, phi, cap, exact, center_right, prefix_sites,
 
     if (0, 1, 1) in raw or (0, 0, 1) in raw:
         t_a, t_b = raw[0, 1, 1], raw[0, 0, 1]
-        swapped[0, 1, 1] = jnp.swapaxes(is_ * t_a + c * t_b, 1, 2)
-        swapped[0, 0, 1] = jnp.swapaxes(c * t_a + is_ * t_b, 1, 2)
+        swapped[0, 1, 1] = jnp.swapaxes(is_p * t_a + c * t_b, 1, 2)
+        swapped[0, 0, 1] = jnp.swapaxes(c * t_a + is_m * t_b, 1, 2)
         swapped[0, 2, 2] = swapped[0, 1, 1].conj()
         swapped[0, 0, 2] = swapped[0, 0, 1].conj()
 
     if (1, 3, 3) in raw or (1, 1, 3) in raw:
         t_a, t_b = raw[1, 3, 3], raw[1, 1, 3]
-        swapped[1, 3, 3] = jnp.swapaxes(-is_ * t_a + c * t_b, 1, 2)
-        swapped[1, 1, 3] = jnp.swapaxes(c * t_a - is_ * t_b, 1, 2)
+        swapped[1, 3, 3] = jnp.swapaxes(-is_m * t_a + c * t_b, 1, 2)
+        swapped[1, 1, 3] = jnp.swapaxes(c * t_a - is_p * t_b, 1, 2)
         swapped[2, 3, 3] = swapped[1, 3, 3].conj()
         swapped[2, 2, 3] = swapped[1, 1, 3].conj()
 
     if (0, 3, 3) in raw:
         t_aa, t_bb, t_ba = raw[0, 3, 3], raw[0, 0, 3], raw[0, 1, 3]
-        imag_ba = t_ba.imag
+        imag_ba = (phase * t_ba).imag
         swapped[0, 3, 3] = jnp.swapaxes(s2 * t_aa + c2 * t_bb - 2.0 * cs * imag_ba, 1, 2)
         swapped[0, 0, 3] = jnp.swapaxes(c2 * t_aa + s2 * t_bb + 2.0 * cs * imag_ba, 1, 2)
-        swapped[0, 1, 3] = jnp.swapaxes(1j * cs * (t_aa - t_bb) + c2 * t_ba.conj() + s2 * t_ba, 1, 2)
+        swapped[0, 1, 3] = jnp.swapaxes(
+            1j * cs * phase * (t_aa - t_bb) + c2 * t_ba.conj() + s2 * (phase * phase) * t_ba, 1, 2,
+        )
         swapped[0, 2, 3] = swapped[0, 1, 3].conj()
 
     new_l, new_r = {}, {}
@@ -1172,12 +1184,13 @@ def _pair_gate_swap(root_l, root_r, phi, cap, exact, center_right, prefix_sites,
 
 def make_tebd_propagator(hamiltonian, *, n_substeps=1, bt_slack=2):
     """Build a pluggable 2nd-order swap-network TEBD propagator for `comb_1ex`."""
-    h = np.asarray(hamiltonian, dtype=np.float64)
+    raw_h = np.asarray(hamiltonian)
+    h = raw_h.astype(np.complex128 if np.iscomplexobj(raw_h) else np.float64)
     n = h.shape[0]
-    h_shift = h - (np.trace(h) / n) * np.eye(n, dtype=np.float64)
+    h_shift = h - (np.trace(h).real / n) * np.eye(n, dtype=h.dtype)
     return tebd.make_swap_propagator(
         n,
-        diag_rad=h_shift.diagonal() * bath.CM_TO_RAD_FS,
+        diag_rad=h_shift.diagonal().real * bath.CM_TO_RAD_FS,
         off_rad=h_shift * bath.CM_TO_RAD_FS,
         apply_onsite=_apply_onsite_phase,
         apply_pair=_pair_gate_swap,
@@ -1258,13 +1271,16 @@ def root_grams(roots, pad_bond, return_active=False):
 def _pad_and_project_root(root, arm_overlap, left_dims, right_dims):
     out = {}
     for (l, r), val in root.items():
-        b_arm = val.shape[1]
         vac = val[:, :1, :]
-        if b_arm > 1:
-            mem = bt.contract('aib,ik->akb', val[:, 1:, :], arm_overlap[1:b_arm, :])
+        if arm_overlap is None:
+            proj = vac
         else:
-            mem = jnp.zeros((val.shape[0], arm_overlap.shape[1], val.shape[2]), dtype=val.dtype)
-        proj = jnp.concatenate((vac, mem), axis=1)
+            b_arm = val.shape[1]
+            if b_arm > 1:
+                mem = bt.contract('aib,ik->akb', val[:, 1:, :], arm_overlap[1:b_arm, :])
+            else:
+                mem = jnp.zeros((val.shape[0], arm_overlap.shape[1], val.shape[2]), dtype=val.dtype)
+            proj = jnp.concatenate((vac, mem), axis=1)
         out[l, r] = jnp.pad(
             proj, ((0, left_dims[l] - proj.shape[0]), (0, 0), (0, right_dims[r] - proj.shape[2])),
         )
@@ -1347,10 +1363,10 @@ def build_future(
         basis, site_params if custom_gates is None else None, shared_bath, degree,
         n_sites=n_sites, custom_metric=custom_metric,
     )
-    m0 = leg_metrics[0]
-    t_norm = float(m0.trace_norm)
-    init_vec = m0.dual_init_vec if adjoint else None
-    trace_vec = m0.dual_trace_vec if adjoint else m0.trace_vec
+    t_norms = [float(lm.trace_norm) for lm in leg_metrics]
+    init_vecs = [lm.dual_init_vec if adjoint else None for lm in leg_metrics]
+    trace_vecs = [lm.dual_trace_vec if adjoint else lm.trace_vec for lm in leg_metrics]
+    arm_exacts = ['e0' if tv is None else tv for tv in trace_vecs]
 
     raw_gates = bath.step_gates(
         basis, site_params, shared_bath, step_fs, degree,
@@ -1358,33 +1374,37 @@ def build_future(
     )
     step_gates = [tuple(g[k] for k in range(g.shape[0])) for g in raw_gates]
     mode_counts = [int(g.shape[0]) for g in raw_gates]
-    dim = int(raw_gates[0].shape[-1])
 
     if propagator is None:
         propagator = make_tdvp_propagator(
             hamiltonian, k_exp=k_exp, krylov_dim=krylov_dim, expander=expander,
         )
-    site_dims = tuple(tuple(dim for _ in range(m)) for m in mode_counts)
+    site_dims = tuple(tuple(int(g.shape[-1]) for _ in range(int(g.shape[0]))) for g in raw_gates)
     g_bundles = guide['bundles'] if guide is not None else None
     g_back = guide['back_bundle'] if guide is not None else None
     dt_signed = -step_fs if adjoint else step_fs
 
     with_backbone = backbone_bt and n_sites > 1
-    terms = [([], []) for _ in range(n_sites)]
+    terms = [([], []) if m > 0 else None for m in mode_counts]
     root_terms = [[] for _ in range(n_sites)] if with_backbone else None
     lags_used = []
     init_nets = (list(initial) if initial is not None
                  else [observable(jax.random.key(seed + idx), n_sites) for idx in range(observables)])
 
-    arm_exact = 'e0' if trace_vec is None else trace_vec
     site_idx = [jnp.asarray(s, dtype=jnp.int64) for s in range(n_sites)]
     for net0 in init_nets:
         roots = canonicalize(net0, exact='e0')
-        arms = arm_ops.initial_arms(site_dims, n_sites, init_vec=init_vec, bond=dual_arm_rank)
+        arms = [
+            arm_ops.initial_arms((site_dims[s],), 1, init_vec=init_vecs[s], bond=dual_arm_rank)[0]
+            for s in range(n_sites)
+        ]
         roots = pad_roots(roots, dual_arm_rank, dual_back_rank, site_dims, exact='e0')
         arm_transfers = (
-            [jnp.zeros((guide['info']['bundle_rank'], arms[s][0].shape[0]), dtype=jnp.float64)
-             for s in range(n_sites)]
+            [jnp.zeros(
+                (g_bundles[s][0][0].shape[0] if (g_bundles is not None and g_bundles[s] is not None) else 0,
+                 arms[s][0].shape[0] if mode_counts[s] > 0 else next(iter(roots[s].values())).shape[1]),
+                dtype=jnp.float64,
+            ) for s in range(n_sites)]
             if g_back is not None else None
         )
         cum_mem, quiet, used, av_init = 0.0, 0, 0, 0.0
@@ -1394,18 +1414,20 @@ def build_future(
                     roots[site - 1], roots[site] = shift_right(
                         roots[site - 1], roots[site], exact='e0', prefix_sites=site_idx[site],
                     )
-                if g_bundles is not None:
+                if mode_counts[site] == 0:
+                    continue
+                if g_bundles is not None and g_bundles[site] is not None:
                     roots[site], arms[site], tr = update_arm(
                         roots[site], arms[site], step_gates[site], dual_arm_rank,
                         bundle=g_bundles[site][0], heads=g_bundles[site][1],
-                        exact=arm_exact, bundle_scale=t_norm, pad_arm=True,
+                        exact=arm_exacts[site], bundle_scale=t_norms[site], pad_arm=True,
                     )
                     if arm_transfers is not None:
                         arm_transfers[site] = tr
                 else:
                     roots[site], arms[site], _ = update_arm(
                         roots[site], arms[site], step_gates[site], dual_arm_rank,
-                        exact=arm_exact, bundle_scale=t_norm, pad_arm=True,
+                        exact=arm_exacts[site], bundle_scale=t_norms[site], pad_arm=True,
                     )
             roots = propagator(
                 roots, dt_signed, n_sites - 1, dual_back_rank,
@@ -1419,11 +1441,12 @@ def build_future(
                 break
             lag_mem = 0.0
             for site in range(n_sites):
-                padded = bt.pad_chain(arms[site], dual_arm_rank)
-                if stop_tol > 0.0:
-                    lag_mem += float(jnp.sum(jnp.diagonal(grams[site])[1:]))
-                terms[site][0].append(padded)
-                terms[site][1].append(grams[site])
+                if mode_counts[site] > 0:
+                    padded = bt.pad_chain(arms[site], dual_arm_rank)
+                    if stop_tol > 0.0:
+                        lag_mem += float(jnp.sum(jnp.diagonal(grams[site])[1:]))
+                    terms[site][0].append(padded)
+                    terms[site][1].append(grams[site])
                 if with_backbone:
                     root_terms[site].append(roots[site])
             used = lag + 1
@@ -1446,25 +1469,29 @@ def build_future(
     proj_roots = [] if with_backbone else None
 
     for site in range(n_sites):
-        padded_list, gram_list = terms[site]
         m = mode_counts[site]
-        tensors, factors, arm_overlap = bt.compress_chain(
-            jnp.stack(padded_list, axis=1),
-            jnp.stack(gram_list),
-            bundle_rank,
-            seed=seed + site,
-            scale=t_norm,
-            metric=leg_metrics[site],
-            adjoint_guide=not adjoint,
-        )
-        terms[site] = None
-        bundles.append((
-            tuple(tensors[k] for k in range(m - 1)) + (tensors[-1][:, :, :1],),
-            tuple(factors[k] for k in range(m)),
-        ))
+        if m == 0:
+            bundles.append(None)
+            arm_overlap = None
+        else:
+            padded_list, gram_list = terms[site]
+            tensors, factors, arm_overlap = bt.compress_chain(
+                jnp.stack(padded_list, axis=1),
+                jnp.stack(gram_list),
+                bundle_rank,
+                seed=seed + site,
+                scale=t_norms[site],
+                metric=leg_metrics[site],
+                adjoint_guide=not adjoint,
+            )
+            terms[site] = None
+            bundles.append((
+                tuple(tensors[k] for k in range(m - 1)) + (tensors[-1][:, :, :1],),
+                tuple(factors[k] for k in range(m)),
+            ))
         if with_backbone:
             projected = [
-                _pad_and_project_root(r_t, arm_overlap[t], bond_dims[site], bond_dims[site + 1])
+                _pad_and_project_root(r_t, (None if arm_overlap is None else arm_overlap[t]), bond_dims[site], bond_dims[site + 1])
                 for t, r_t in enumerate(root_terms[site])
             ]
             root_terms[site] = None
@@ -1475,13 +1502,14 @@ def build_future(
     if with_backbone:
         back_bundle = compress_backbone(proj_roots, backbone_bundle_rank, seed=seed)
 
+    eff_rank = max((b[0][0].shape[0] for b in bundles if b is not None), default=None)
     info = dict(
         basis=basis,
         observables=len(init_nets),
         lags_used=lags_used,
-        bundle_rank=bundle_rank,
+        bundle_rank=eff_rank,
         backbone_bt=with_backbone,
         backbone_bundle_rank=backbone_bundle_rank if with_backbone else None,
         bundle_terms_per_site=sum(lags_used),
     )
-    return dict(bundles=bundles, back_bundle=back_bundle, info=info)
+    return dict(bundles=(bundles if any(b is not None for b in bundles) else None), back_bundle=back_bundle, info=info)

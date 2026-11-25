@@ -23,14 +23,32 @@ jax.config.update('jax_enable_x64', True)
 
 def _schur_exp_quad(a, left_vec, right_vec, ts):
     """Exact `left_vec^H exp(a t) right_vec` for arbitrary (including defective) `a`."""
+    ts = np.asarray(ts, dtype=np.float64)
+    if ts.size == 0:
+        return np.zeros((0,), dtype=np.complex128)
     t_mat, u_mat = schur(a, output='complex')
     lu = u_mat.conj().T @ left_vec
     ru = u_mat.conj().T @ right_vec
     diag_t = np.diag(t_mat)
     off_norm = float(np.linalg.norm(t_mat - np.diag(diag_t)))
-    if off_norm <= 1e-13 * max(float(np.linalg.norm(t_mat)), 1.0):
+    t_norm = float(np.linalg.norm(t_mat))
+    max_t = float(np.max(np.abs(ts)))
+    if off_norm <= 1e-14 * t_norm and off_norm * max_t <= 1e-13:
         return (lu.conj() * ru) @ np.exp(np.outer(diag_t, ts))
-    return np.array([lu.conj() @ (expm(t_mat * t) @ ru) for t in ts], dtype=np.complex128)
+    if ts.size >= 2:
+        diffs = np.diff(ts)
+        dt = float(diffs[0])
+        if np.max(np.abs(diffs - dt)) <= 1e-11 * max(abs(dt), 1e-30):
+            e_dt = expm(t_mat * dt)
+            v = ru.copy() if ts[0] == 0.0 else (expm(t_mat * float(ts[0])) @ ru)
+            out = np.empty(ts.size, dtype=np.complex128)
+            lc = lu.conj()
+            for idx in range(ts.size):
+                out[idx] = lc @ v
+                if idx + 1 < ts.size:
+                    v = e_dt @ v
+            return out
+    return np.array([lu.conj() @ (expm(t_mat * float(t)) @ ru) for t in ts], dtype=np.complex128)
 
 
 def _schur_resolvent_quad(a, left_vec, right_vec, ws):

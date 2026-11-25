@@ -186,3 +186,12 @@ def test_wh_single_mode_consistency_fock_thermal_init_and_bath_design_edge_cases
     assert float(np.linalg.norm(u.conj().T @ c2 - c_u)) < 1e-14
     _, _, _, c_tn, _, u_tn = bath_design.thermal_natural_gauge(om2, gm2, 0.1 * np.eye(2), c2)
     assert float(np.linalg.norm(u_tn.conj().T @ c2 - c_tn)) < 1e-14
+
+    # 5. `_schur_exp_quad` scale invariance (A, t) == (1e-15 A, 1e15 t) & uniform vs non-uniform grid
+    ts_u = np.array([0.0, 0.5, 1.0, 1.5])
+    ts_nu = np.array([0.0, 0.5, 1.0, 1.500001])
+    q1 = bath_design._schur_exp_quad(a_def, c_def, c_def, ts_u)
+    q2 = bath_design._schur_exp_quad(1e-15 * a_def, c_def, c_def, 1e15 * ts_u)
+    q_nu = bath_design._schur_exp_quad(a_def, c_def, c_def, ts_nu)
+    assert float(np.max(np.abs(q1 - q2))) < 1e-13
+    assert float(np.max(np.abs(q1[:3] - q_nu[:3]))) < 1e-13

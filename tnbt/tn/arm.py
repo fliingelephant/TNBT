@@ -60,12 +60,14 @@ def initial_arms(dimensions, n_sites, *, init_vec=None, bond=1, stacked=False):
     if stacked:
         if init_vec is None:
             return [
-                jnp.zeros((len(dims), 1, dims[0], 1), dtype=jnp.complex128).at[:, 0, 0, 0].set(1.0)
+                (jnp.zeros((len(dims), 1, dims[0], 1), dtype=jnp.complex128).at[:, 0, 0, 0].set(1.0)
+                 if dims else jnp.zeros((0, 1, 1, 1), dtype=jnp.complex128))
                 for dims in dimensions
             ]
         v = jnp.asarray(init_vec, dtype=jnp.complex128)
         return [
-            jnp.broadcast_to(v[None, None, :, None], (len(dims), 1, dims[0], 1)).copy()
+            (jnp.broadcast_to(v[None, None, :, None], (len(dims), 1, dims[0], 1)).copy()
+             if dims else jnp.zeros((0, 1, 1, 1), dtype=jnp.complex128))
             for dims in dimensions
         ]
 
@@ -93,9 +95,9 @@ def initial_arms(dimensions, n_sites, *, init_vec=None, bond=1, stacked=False):
 
 def contract_arm(arm, rows=()):
     """Contract a 1D arm with vacuum `e_0` (`rows=()`) or per-mode covectors `rows`."""
-    if not arm:
+    if len(arm) == 0:
         return jnp.ones((1,), dtype=jnp.float64)
-    vacuum = not rows
+    vacuum = len(rows) == 0
     value = jnp.ones((1,), dtype=jnp.result_type(arm[0], *rows))
 
     def step(value, data):

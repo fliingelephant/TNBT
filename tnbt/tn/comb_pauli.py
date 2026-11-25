@@ -146,48 +146,64 @@ def build_ising_mpo(n_sites, j_zz, delta_x, *, h_z=0.0, gamma_deph=0.0, adjoint=
 
 
 def build_exciton_mpo(hamiltonian, *, adjoint=False, tol=1e-13):
-    h = np.asarray(hamiltonian, dtype=np.float64) * bath.CM_TO_RAD_FS
+    raw_h = np.asarray(hamiltonian)
+    is_cplx = np.iscomplexobj(raw_h)
+    h = raw_h.astype(np.complex128 if is_cplx else np.float64) * bath.CM_TO_RAD_FS
     n = h.shape[0]
-    h = h - (np.trace(h) / n) * np.eye(n, dtype=np.float64)
+    h = h - (np.trace(h).real / n) * np.eye(n, dtype=h.dtype)
     eye, px, py, pz, qx, qy = _OPS['eye'], _OPS['px'], _OPS['py'], _OPS['pz'], _OPS['qx'], _OPS['qy']
-    ch_ops, comp_ops = (px, py, qx, qy), (qx, qy, px, py)
+    ch_ops = (px, py, qx, qy)
+    comp_re = (qx, qy, px, py)
+    comp_im = (qy, -qx, py, -px)
 
-    factors = tdvp.hopping_mpo_factors(h, tol=tol)
+    parts = [(tdvp.hopping_mpo_factors(h.real, tol=tol), comp_re)]
+    if is_cplx and np.max(np.abs(h.imag)) > 0.0:
+        parts.append((tdvp.hopping_mpo_factors(h.imag, tol=tol), comp_im))
+
     alpha = pauli_alpha(n)
     sites = []
-    for s, (rl, rr, start, passed, finish) in enumerate(factors):
-        m_loc = h[s, s] * pz
-        start_v = start[0]
-        finish_v = finish[:, 0]
+    for s in range(n):
+        m_loc = h[s, s].real * pz
+        rl_tot = sum(4 * p[0][s][0] for p in parts)
+        rr_tot = sum(4 * p[0][s][1] for p in parts)
         if n == 1:
             w = m_loc[None, None, :, :]
         elif s == 0:
-            w = np.zeros((1, 2 + 4 * rr, 4, 4), dtype=np.float64)
-            w[0, 0] = eye
-            for c_idx, op in enumerate(ch_ops):
-                for k in range(rr):
-                    w[0, 1 + c_idx * rr + k] = start_v[k] * op
-            w[0, 1 + 4 * rr] = m_loc
+            w = np.zeros((1, 2 + rr_tot, 4, 4), dtype=np.float64)
+            w[0, 0], w[0, 1 + rr_tot] = eye, m_loc
+            off_r = 1
+            for factors, _ in parts:
+                _, rr, start, _, _ = factors[s]
+                for op in ch_ops:
+                    for k in range(rr):
+                        w[0, off_r + k] = start[0, k] * op
+                    off_r += rr
         elif s == n - 1:
-            w = np.zeros((2 + 4 * rl, 1, 4, 4), dtype=np.float64)
-            w[0, 0] = m_loc
-            for c_idx, op in enumerate(comp_ops):
-                for k in range(rl):
-                    w[1 + c_idx * rl + k, 0] = finish_v[k] * op
-            w[1 + 4 * rl, 0] = eye
+            w = np.zeros((2 + rl_tot, 1, 4, 4), dtype=np.float64)
+            w[0, 0], w[1 + rl_tot, 0] = m_loc, eye
+            off_l = 1
+            for factors, comp_ops in parts:
+                rl, _, _, _, finish = factors[s]
+                for op in comp_ops:
+                    for k in range(rl):
+                        w[off_l + k, 0] = finish[k, 0] * op
+                    off_l += rl
         else:
-            w = np.zeros((2 + 4 * rl, 2 + 4 * rr, 4, 4), dtype=np.float64)
-            w[0, 0] = eye
-            w[0, 1 + 4 * rr] = m_loc
-            w[1 + 4 * rl, 1 + 4 * rr] = eye
-            for c_idx in range(4):
-                for k in range(rr):
-                    w[0, 1 + c_idx * rr + k] = start_v[k] * ch_ops[c_idx]
-                for k in range(rl):
-                    w[1 + c_idx * rl + k, 1 + 4 * rr] = finish_v[k] * comp_ops[c_idx]
-                for a in range(rl):
-                    for b in range(rr):
-                        w[1 + c_idx * rl + a, 1 + c_idx * rr + b] = passed[a, b] * eye
+            w = np.zeros((2 + rl_tot, 2 + rr_tot, 4, 4), dtype=np.float64)
+            w[0, 0], w[0, 1 + rr_tot], w[1 + rl_tot, 1 + rr_tot] = eye, m_loc, eye
+            off_l, off_r = 1, 1
+            for factors, comp_ops in parts:
+                rl, rr, start, passed, finish = factors[s]
+                for c_idx in range(4):
+                    for k in range(rr):
+                        w[0, off_r + k] = start[0, k] * ch_ops[c_idx]
+                    for k in range(rl):
+                        w[off_l + k, 1 + rr_tot] = finish[k, 0] * comp_ops[c_idx]
+                    for a in range(rl):
+                        for b in range(rr):
+                            w[off_l + a, off_r + b] = passed[a, b] * eye
+                    off_l += rl
+                    off_r += rr
         w = np.swapaxes(w, 2, 3) if adjoint else _apply_pauli_scale(w, alpha)
         sites.append(jnp.asarray(w, dtype=jnp.float64))
     return tuple(sites)
@@ -1151,8 +1167,8 @@ def _compress_backbone_site(site_core, left_gram, right_overlap, site, cap, seed
 
 
 def compress_backbone(proj_roots, cap, seed=0, *, metric=None, adjoint_guide=False):
-    if metric is not None:
-        proj_roots = [bt.pullback_leg(p, metric, axis=2, adjoint_guide=adjoint_guide) for p in proj_roots]
+    if metric is not None and adjoint_guide:
+        proj_roots = [bt.pullback_leg(p, metric, axis=2, adjoint_guide=True) for p in proj_roots]
     n = len(proj_roots)
     terms = proj_roots[0].shape[0]
     left_grams = [jnp.ones((terms, 1, 1), dtype=jnp.float64)]
@@ -1161,9 +1177,11 @@ def compress_backbone(proj_roots, cap, seed=0, *, metric=None, adjoint_guide=Fal
     back_tensors, back_heads = [None] * n, [None] * n
     overlap = jnp.ones((terms, 1, 1), dtype=jnp.float64)
     for s in range(n - 1, 0, -1):
-        back_tensors[s], back_heads[s], overlap = _compress_backbone_site(
+        t_s, back_heads[s], overlap = _compress_backbone_site(
             proj_roots[s], left_grams[s], overlap, s, cap, seed,
         )
+        back_tensors[s] = (bt.pullback_leg(t_s, metric, axis=1, adjoint_guide=False)
+                           if (metric is not None and not adjoint_guide) else t_s)
     return tuple(back_tensors), tuple(back_heads)
 
 
@@ -1270,8 +1288,8 @@ def build_future(
         v_mean = jnp.mean(jnp.stack(vacs))
         if has_bath:
             lag_w = sum(
-                jnp.sum(jnp.diagonal(grams[s])[1:]) if mode_counts[s] > 0 else vacs[s]
-                for s in range(n_sites)
+                jnp.sum(jnp.diagonal(grams[s])[1:])
+                for s in range(n_sites) if mode_counts[s] > 0
             )
         else:
             lag_w = jnp.sum(jnp.stack(vacs))
@@ -1406,8 +1424,9 @@ def build_coupled_future(
                     bundle_scales=(built['scales'] if b_t is not None else None),
                     alpha=alpha_pass,
                 )
-                if at_b is not None and b_t is not None:
-                    at_b[s] = tr / scale_prod
+                if at_b is not None:
+                    at_b[s] = (tr / scale_prod if b_t is not None
+                               else jnp.zeros((0, r_b[s].shape[2]), dtype=jnp.float64))
             r_b = apply_tdvp(
                 r_b, mpo, dt, n_sites - 1, dual_back_rank,
                 k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=n_substeps,

@@ -569,11 +569,11 @@ def _split_lr(theta, trace_vec_l, t_left, trace_vec_r, t_right, cap):
 
 
 @partial(jax.jit, static_argnames=('cap',))
-def _split_rl(theta, trace_vec, t_right, cap, b_tensor=None, head=None, transfer=None, b_scale=1.0):
+def _split_rl(theta, trace_vec, t_right, cap, b_tensor=None, head=None, transfer=None):
     al, p1, p2, ar = theta.shape
     t_col = None if trace_vec is None else jnp.outer(trace_vec.astype(theta.dtype), t_right).reshape(-1)
     if b_tensor is not None:
-        reading = jnp.einsum('lpk,kr->lpr', (b_scale * b_tensor).astype(theta.dtype), transfer)
+        reading = jnp.einsum('lpk,kr->lpr', b_tensor.astype(theta.dtype), transfer)
         weight = head.astype(theta.dtype) @ reading.reshape(reading.shape[0], p2 * ar)
     else:
         reading, weight = None, None
@@ -593,7 +593,7 @@ def _left_qr_step(core_j, core_next):
 
 @partial(jax.jit, static_argnames=('charges', 'cap'))
 def _compress_coupled_site(br_j_tuple, cur_centers, trace_vec, t_right, charges, cap,
-                           b_tensor=None, head=None, transfer=None, b_scale=1.0):
+                           b_tensor=None, head=None, transfer=None):
     weighted = b_tensor is not None
     hermitian_half = (1 in charges) and (2 not in charges)
     sqrt2 = jnp.sqrt(jnp.asarray(2.0, dtype=jnp.float64))
@@ -605,7 +605,7 @@ def _compress_coupled_site(br_j_tuple, cur_centers, trace_vec, t_right, charges,
     cols = phys * new_r
     rows = sum((2 if cpx else 1) * v.shape[0] for cpx, v in zip(is_cplx, theta))
     t_col = None if trace_vec is None else jnp.outer(trace_vec, t_right).reshape(-1)
-    reading = jnp.einsum('lpk,kr->lpr', b_scale * b_tensor, transfer) if weighted else None
+    reading = jnp.einsum('lpk,kr->lpr', b_tensor, transfer) if weighted else None
 
     if cols <= min(cap, rows):
         tensor = jnp.eye(cols, dtype=jnp.float64).reshape(cols, phys, new_r)
@@ -642,13 +642,11 @@ def _compress_coupled_site(br_j_tuple, cur_centers, trace_vec, t_right, charges,
 
 
 def _tdvp2_branch(psi, mpo, trace_vecs, dt, cap=16, krylov_dim=10,
-                  bundle=None, heads=None, bundle_scales=None, lr_expand=0,
-                  t_left_init=None):
+                  bundle=None, heads=None, t_left_init=None):
     m = len(psi)
     dtype = psi[0].dtype
     has_trace = trace_vecs is not None
     weighted = bundle is not None
-    lr_cap = (cap + lr_expand) if weighted else cap
 
     t_rights = [None] * m
     if has_trace:
@@ -671,12 +669,11 @@ def _tdvp2_branch(psi, mpo, trace_vecs, dt, cap=16, krylov_dim=10,
             t_left,
             trace_vecs[j + 1] if has_trace else None,
             t_rights[j + 1] if has_trace else None,
-            lr_cap,
+            cap,
         )
 
     def _split_rl_hook(j, theta, state):
         t_right, transfer = state
-        b_sc = 1.0 if (not weighted or bundle_scales is None) else bundle_scales[j + 1]
         cl, cr, nxt_t, nxt_tr = _split_rl(
             theta,
             trace_vecs[j + 1] if has_trace else None,
@@ -685,7 +682,6 @@ def _tdvp2_branch(psi, mpo, trace_vecs, dt, cap=16, krylov_dim=10,
             b_tensor=(bundle[j + 1] if weighted else None),
             head=(heads[j + 1] if weighted else None),
             transfer=transfer,
-            b_scale=b_sc,
         )
         return cl, cr, (nxt_t, nxt_tr)
 
@@ -711,7 +707,7 @@ def _tdvp2_branch(psi, mpo, trace_vecs, dt, cap=16, krylov_dim=10,
 
 def advance_coupled_arm(centers, arm, mpos, trace_vecs, charges, dt, cap=16,
                         tdvp_cap=16, krylov_dim=10, bundle=None, heads=None,
-                        bundle_scales=None, root_t_lefts=None):
+                        root_t_lefts=None):
     """Coupled-arm 2-site Arnoldi TDVP + BT compression (`trace_vecs=None` runs unconstrained SVD)."""
     m = len(arm)
     has_trace = trace_vecs is not None
@@ -722,8 +718,7 @@ def advance_coupled_arm(centers, arm, mpos, trace_vecs, charges, dt, cap=16,
         tl_init = None if (not has_trace or root_t_lefts is None) else root_t_lefts[idx]
         psi_q = _tdvp2_branch(
             psi_q, mpos[q], trace_vecs, dt, cap=tdvp_cap, krylov_dim=krylov_dim,
-            bundle=bundle, heads=heads, bundle_scales=bundle_scales,
-            t_left_init=tl_init,
+            bundle=bundle, heads=heads, t_left_init=tl_init,
         )
         for j in range(m - 1):
             psi_q[j], psi_q[j + 1] = _left_qr_step(psi_q[j], psi_q[j + 1])
@@ -737,13 +732,11 @@ def advance_coupled_arm(centers, arm, mpos, trace_vecs, charges, dt, cap=16,
 
     for j in range(m - 1, -1, -1):
         br_j = tuple(psi[j] for psi in branch_mps)
-        b_sc = 1.0 if (not weighted or bundle_scales is None) else bundle_scales[j]
         cur_centers, updated[j], t_right, transfer = _compress_coupled_site(
             br_j, cur_centers, trace_vecs[j] if has_trace else None, t_right, charges, cap,
             b_tensor=(bundle[j] if weighted else None),
             head=(heads[j] if weighted else None),
             transfer=transfer,
-            b_scale=b_sc,
         )
 
     if has_trace:

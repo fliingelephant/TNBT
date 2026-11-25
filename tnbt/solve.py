@@ -273,10 +273,12 @@ def linear_absorption(
     hamiltonian, bath, dipole, n_steps, step_fs, *,
     degree=6, arm_rank=16, back_rank=16, k_exp=2, krylov_dim=6,
     frame_freq=None, observability='full', bundle_rank=16,
-    q_samples=24, basis='bargmann',
+    dual_arm_rank=None, dual_back_rank=None, q_samples=24, basis='bargmann',
 ):
     """Linear optical response `I(t)` via multi-sector `comb_multi`."""
     exact_flag = None if _observability_exact(observability) is None else 'auto'
+    d_arm = arm_rank if dual_arm_rank is None else dual_arm_rank
+    d_back = back_rank if dual_back_rank is None else dual_back_rank
     h_rot, w_ref = _shift_hamiltonian(hamiltonian, frame_freq)
     n_sites = h_rot.shape[0]
     prep = comb_multi.prepare_propagator(h_rot, bath, step_fs, degree=degree, basis=basis, exact=exact_flag)
@@ -295,7 +297,7 @@ def linear_absorption(
         bwd_steps = _sample_from(list(range(1, n_steps + 1)), q_samples)
         bwd_saved = comb_multi.evolve_state(
             init_r, init_a_bwd, h_rot, bath, max(bwd_steps), step_fs,
-            degree=degree, arm_rank=min(arm_rank, 8), back_rank=min(back_rank, 8),
+            degree=degree, arm_rank=d_arm, back_rank=d_back,
             k_exp=k_exp, krylov_dim=krylov_dim, adjoint=True, save_steps=bwd_steps,
             prebuilt=prep, basis=basis, exact='auto',
         )
@@ -335,10 +337,11 @@ def isotropic_linear(hamiltonian, bath, dipole_vectors, n_steps, step_fs, **kwar
 def solve_2des(
     hamiltonian, bath, dipoles, n1, n2, n3, step_fs, *,
     degree=6, arm_rank=16, back_rank=16, bundle_rank=16,
+    dual_arm_rank=None, dual_back_rank=None,
     k_exp=2, krylov_dim=6, observability='full', backbone_bt=True,
     dual_iters=1, frame_freq=None, t2_save=None,
     pathways=('R1', 'R2', 'R3', 'R4', 'R5', 'R6'),
-    q_samples=24, sample_stride=1, t1_batch_size=16, basis='bargmann',
+    q_samples=24, t2_pilot_samples=4, sample_stride=1, t1_batch_size=16, basis='bargmann',
 ):
     """3rd-order 2DES response functions `R1..R6(t1, t2, t3)` driven by `bt.build_observability`."""
     exact_flag = None if _observability_exact(observability) is None else 'auto'
@@ -370,9 +373,10 @@ def solve_2des(
         arm_ops.initial_arms((dims,), 1, init_vec=lm.dual_init_vec, stacked=True)[0]
         for dims, lm in zip(prep['site_dims'], leg_metrics)
     ]
-    pil_arm, pil_back = min(arm_rank, 6), min(back_rank, 6)
-    pil_t1_idx = _sample_from(t1_steps, min(12, len(t1_steps)))
-    pil_t2_idx = _sample_from(list(range(t2_max + 1)), min(12, t2_max + 1))
+    pil_arm = arm_rank if dual_arm_rank is None else dual_arm_rank
+    pil_back = back_rank if dual_back_rank is None else dual_back_rank
+    pil_t1_idx = _sample_from(t1_steps, q_samples)
+    pil_t2_idx = _sample_from(list(range(t2_max + 1)), q_samples)
 
     gsb_gates = gsb_gates_adj = None
     if need_gsb:
@@ -464,7 +468,7 @@ def solve_2des(
             if n1 > 0:
                 q_states_1 = []
                 if b_eg is not None and need_gsb:
-                    t2_idx_g = _sample_from(list(range(len(t2_steps))), min(4, len(t2_steps)))
+                    t2_idx_g = _sample_from(list(range(len(t2_steps))), t2_pilot_samples)
                     for k in q_idx2:
                         r_g0, a_g0 = comb_multi.kick_ket(b_eg[k][0], mu3, create=False), b_eg[k][1]
                         for j2 in t2_idx_g:
@@ -478,8 +482,8 @@ def solve_2des(
                     if t2_max == 0:
                         q2_at_t1 = q_states_2_raw
                     else:
-                        seed_idx = _sample_from(list(range(len(q_states_2_raw))), min(4, len(q_states_2_raw)))
-                        t2_samp = _sample_from(t2_steps, min(4, len(t2_steps)))
+                        seed_idx = _sample_from(list(range(len(q_states_2_raw))), t2_pilot_samples)
+                        t2_samp = _sample_from(t2_steps, t2_pilot_samples)
                         q2_b, aq2_b = comb_multi.stack_states([q_states_2_raw[i] for i in seed_idx], arm_rank=pil_arm)
                         q2_bwd = comb_multi.evolve_states_batch(
                             q2_b, aq2_b, h_rot, bath, t2_samp[-1], step_fs,
@@ -520,7 +524,7 @@ def solve_2des(
                 k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False,
                 fut=f_t1, save_steps=pil_t1_idx, prebuilt=prep, basis=basis, exact='auto',
             )
-            t2_idx_g = _sample_from(list(range(len(t2_steps))), min(2, len(t2_steps)))
+            t2_idx_g = _sample_from(list(range(len(t2_steps))), t2_pilot_samples)
             for k in pil_t1_idx:
                 r1_nr, a1_nr = a_pil[k]
                 if 'R2' in p_set:
@@ -545,11 +549,14 @@ def solve_2des(
                 fut=f_t2, save_steps=pil_t2_idx, prebuilt=prep, basis=basis, exact='auto',
             )
             for k in pil_t2_idx:
-                r_p, a_p = y_pil[k]
-                if need_eg and (p_set & {'R1', 'R4'}):
-                    p_eg_states.append((comb_multi.kick_bra(r_p, mu3, create=False), a_p))
-                if need_fe:
-                    p_fe_states.append((comb_multi.kick_ket(r_p, mu3, create=True), a_p))
+                pil_pairs = [y_pil[k]]
+                if need_reph_se and need_nr_se:
+                    pil_pairs.append(comb_multi.adjoint_state(*y_pil[k]))
+                for r_p, a_p in pil_pairs:
+                    if need_eg and (p_set & {'R1', 'R4'}):
+                        p_eg_states.append((comb_multi.kick_bra(r_p, mu3, create=False), a_p))
+                    if need_fe:
+                        p_fe_states.append((comb_multi.kick_ket(r_p, mu3, create=True), a_p))
         fut_bwd_eg = (comb_multi.build_observability_from_states(
             p_eg_states, prep['mode_counts'], observability='full',
             bundle_rank=bundle_rank, backbone_bt=backbone_bt,
@@ -808,7 +815,7 @@ def solve_manybody(
     alpha_sys = comb_pauli.pauli_alpha(n_sites)
     is_coupled = isinstance(bath, dict) and 'omega' in bath
 
-    built, scale_prod = None, 1.0
+    built = None
     site_params, shared_bath = None, True
     if is_coupled:
         built = bath_mod.build_coupled_mpos(
@@ -818,7 +825,6 @@ def solve_manybody(
             basis=bath.get('basis', 'fock'),
             n_bars=bath.get('n_bars'),
         )
-        scale_prod = float(np.prod(built['scales']))
         has_bath = True
     elif bath is not None:
         raw_baths, shared_bath = bath_mod.normalize_bath(bath, n_sites)
@@ -935,12 +941,11 @@ def solve_manybody(
                     roots[s], arms[s], built['mpos'], arm_t_vecs, step,
                     cap=arm_rank, tdvp_cap=a_tcap, krylov_dim=arm_krylov_dim,
                     bundle=b_t, heads=b_h,
-                    bundle_scales=(built['scales'] if bundles is not None else None),
                     left_tr=left_tr, right_tr=right_trs[s], alpha=alpha_sys,
                 )
                 if arm_transfers is not None:
                     arm_transfers[s] = (
-                        tr / scale_prod if (bundles is not None and bundles[s] is not None)
+                        tr if (bundles is not None and bundles[s] is not None)
                         else arm_ops.bundle_overlap(None, arms[s], a_dim=roots[s].shape[2])
                     )
             roots = comb_pauli.apply_tdvp(

@@ -619,7 +619,7 @@ def update_arm(root, arm, gates, cap=16, *, bundle=None, heads=None,
 
 
 def update_coupled_arm(root, arm, mpos, trace_vecs, dt, cap=16, *, tdvp_cap=None,
-                       krylov_dim=10, bundle=None, heads=None, bundle_scales=None,
+                       krylov_dim=10, bundle=None, heads=None,
                        left_tr=None, right_tr=None, alpha=1.0):
     factors, centers = enter_arm(root, alpha)
     root_t_lefts = None
@@ -630,7 +630,7 @@ def update_coupled_arm(root, arm, mpos, trace_vecs, dt, cap=16, *, tdvp_cap=None
     centers, updated, transfer = arm_ops.advance_coupled_arm(
         centers, arm, mpos, trace_vecs, (0, 3, 1), dt, cap=cap,
         tdvp_cap=t_cap, krylov_dim=krylov_dim, bundle=bundle, heads=heads,
-        bundle_scales=bundle_scales, root_t_lefts=root_t_lefts,
+        root_t_lefts=root_t_lefts,
     )
     return leave_arm((root.shape[0], root.shape[3]), factors, centers, alpha), updated, transfer
 
@@ -1461,7 +1461,6 @@ def build_coupled_future(
     t_vecs = built['adj_t_vecs'] if adjoint else built['t_vecs']
     init_vecs = built['e_ids'] if adjoint else built['v_vac']
     alpha_pass = 1.0 if adjoint else pauli_alpha(n_sites)
-    scale_prod = float(np.prod(built['scales']))
 
     sub_half, sub_full = strang_substeps(n_substeps, has_bath=True)
     with_back_bt = backbone_bt and n_sites > 1
@@ -1503,12 +1502,10 @@ def build_coupled_future(
                 r_b[s], a_b[s], tr = update_coupled_arm(
                     r_b[s], a_b[s], mpos, t_vecs, dt,
                     cap=dual_arm_rank, tdvp_cap=dual_arm_rank, krylov_dim=arm_krylov_dim,
-                    bundle=b_t, heads=b_h,
-                    bundle_scales=(built['scales'] if b_t is not None else None),
-                    alpha=alpha_pass,
+                    bundle=b_t, heads=b_h, alpha=alpha_pass,
                 )
                 if at_b is not None:
-                    at_b[s] = (tr / scale_prod if b_t is not None
+                    at_b[s] = (tr if b_t is not None
                                else arm_ops.bundle_overlap(None, a_b[s], a_dim=r_b[s].shape[2]))
             r_b = apply_tdvp(
                 r_b, mpo, dt, n_sites - 1, dual_back_rank,

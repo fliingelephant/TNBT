@@ -658,3 +658,40 @@ def test_unified_dual_anchor_no_skip_zero_and_direct_backbone_overlap():
         _, heads_l, _ = bt.compress_chain(c_list, g_list, cap=2, head_mode=mode, exact=True)
         svs = jnp.linalg.svd(heads_l[1], compute_uv=False)
         assert float(jnp.min(svs)) > 0.5 * sig and abs(float(jnp.min(svs)) - sig) < 0.2 * sig
+
+
+def test_spectroscopy_explicit_pilot_controls_and_distinct_dipoles():
+    """`linear_absorption` & `solve_2des` expose explicit pilot ranks/samples (no hidden caps) and support `mu1 != mu2`."""
+    import inspect
+    lin_params = inspect.signature(linear_absorption).parameters
+    des_params = inspect.signature(solve_2des).parameters
+    assert 'dual_arm_rank' in lin_params and 'dual_back_rank' in lin_params
+    assert 'dual_arm_rank' in des_params and 'dual_back_rank' in des_params and 't2_pilot_samples' in des_params
+
+    h = np.array([[0.0, 90.0], [90.0, 140.0]], dtype=np.float64)
+    b = dict(freq=[180.0], rate=[35.0], hr=[0.08], temp=[150.0])
+    dips = (
+        np.array([1.0, 0.2j], dtype=np.complex128),
+        np.array([0.1, 1.0 - 0.3j], dtype=np.complex128),
+        np.array([0.7, -0.4], dtype=np.complex128),
+        np.array([0.3 + 0.5j, 0.8], dtype=np.complex128),
+    )
+    _, c_lin, _ = linear_absorption(
+        h, b, dips[0], 3, 4.0, degree=4, arm_rank=12, back_rank=12,
+        dual_arm_rank=12, dual_back_rank=12, observability='full',
+    )
+    _, c_ref, _ = linear_absorption(
+        h, b, dips[0], 3, 4.0, degree=4, arm_rank=12, back_rank=12, observability='none',
+    )
+    assert float(np.max(np.abs(c_lin - c_ref))) < 1e-11
+
+    _, _, _, r_bt, _ = solve_2des(
+        h, b, dips, 2, 2, 2, 4.0, degree=4, arm_rank=12, back_rank=12,
+        dual_arm_rank=12, dual_back_rank=12, q_samples=4, t2_pilot_samples=3,
+        observability='full', dual_iters=1,
+    )
+    _, _, _, r_ref, _ = solve_2des(
+        h, b, dips, 2, 2, 2, 4.0, degree=4, arm_rank=12, back_rank=12, observability='none',
+    )
+    for k in ('R1', 'R2', 'R3', 'R4', 'R5', 'R6'):
+        assert float(np.max(np.abs(r_bt[k] - r_ref[k]))) < 1e-10

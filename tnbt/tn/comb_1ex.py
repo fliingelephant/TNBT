@@ -384,14 +384,13 @@ def update_arm(root, arm, gates, cap=16, *, bundle=None, heads=None,
 
 
 def update_coupled_arm(root, arm, mpos, trace_vecs, dt, cap=16, *, tdvp_cap=None,
-                       krylov_dim=10, bundle=None, heads=None, bundle_scales=None):
+                       krylov_dim=10, bundle=None, heads=None):
     charges = tuple(sorted({right - left for left, right in root} - {2}))
     factors, centers = enter_arm(root)
     t_cap = cap if tdvp_cap is None else tdvp_cap
     centers, updated, transfer = arm_ops.advance_coupled_arm(
         centers, arm, mpos, trace_vecs, charges, dt, cap=cap,
         tdvp_cap=t_cap, krylov_dim=krylov_dim, bundle=bundle, heads=heads,
-        bundle_scales=bundle_scales,
     )
     return leave_arm(root, factors, centers), updated, transfer
 

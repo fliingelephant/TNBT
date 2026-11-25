@@ -605,14 +605,23 @@ def fit_coupled_cptp(
     ts_j = jnp.asarray(ts, dtype=jnp.float64)
     ct_j = jnp.asarray(c_target, dtype=jnp.complex128)
     eye_m = jnp.eye(m, dtype=jnp.complex128)
+    dt_u = float(ts[1] - ts[0]) if (ts.size >= 2 and np.max(np.abs(np.diff(ts) - (ts[1] - ts[0]))) <= 1e-11 * max(abs(float(ts[1] - ts[0])), 1e-30)) else None
+    t0 = float(ts[0]) if ts.size > 0 else 0.0
+    n_t = int(ts.size)
 
     @jax.jit
     def loss_and_grad(theta):
         def loss_fn(th):
             om, gm, c_v, _ = _unpack_lanczos_cptp(th, m, rolloff=rolloff)
             a = -1j * om - 0.5 * gm
-            mats = jax.vmap(lambda t: jax.scipy.linalg.expm(a * t))(ts_j)
-            c_fit = jnp.einsum('a,tab,b->t', c_v.conj(), mats, c_v)
+            if dt_u is not None:
+                e_dt = jax.scipy.linalg.expm(a * dt_u)
+                v0 = c_v if t0 == 0.0 else (jax.scipy.linalg.expm(a * t0) @ c_v)
+                _, vs = jax.lax.scan(lambda v, _: (e_dt @ v, v), v0, None, length=n_t)
+                c_fit = jnp.einsum('a,ta->t', c_v.conj(), vs)
+            else:
+                mats = jax.vmap(lambda t: jax.scipy.linalg.expm(a * t))(ts_j)
+                c_fit = jnp.einsum('a,tab,b->t', c_v.conj(), mats, c_v)
             diff_c = c_fit - ct_j
             loss = jnp.mean((diff_c.conj() * diff_c).real) / (c_scale * c_scale)
             if has_spec:
@@ -832,6 +841,10 @@ def fit_unified_thermal_cptp(
     sw_j = jnp.asarray(sw_np, dtype=jnp.float64)
     eye_m = jnp.eye(m, dtype=jnp.complex128)
 
+    dt_u = float(ts[1] - ts[0]) if (ts.size >= 2 and np.max(np.abs(np.diff(ts) - (ts[1] - ts[0]))) <= 1e-11 * max(abs(float(ts[1] - ts[0])), 1e-30)) else None
+    t0 = float(ts[0]) if ts.size > 0 else 0.0
+    n_t = int(ts.size)
+
     @jax.jit
     def loss_and_grad(theta):
         def loss_fn(th):
@@ -847,11 +860,25 @@ def fit_unified_thermal_cptp(
             n_mat = 0.5 * (n_mat + n_mat.conj().T)
             p_mat = sol_np[:, 1].reshape(m, m).T
 
-            mats = jax.vmap(lambda t: jax.scipy.linalg.expm(a * t))(ts_j)
             v_plus = (eye_m + n_mat) @ c_v
             v_minus = n_mat.T @ c_v.conj()
-            c_plus = jnp.einsum('a,tab,b->t', c_v.conj(), mats, v_plus)
-            c_minus = jnp.einsum('a,tab,b->t', c_v, mats.conj(), v_minus)
+            if dt_u is not None:
+                e_dt = jax.scipy.linalg.expm(a * dt_u)
+                if t0 == 0.0:
+                    v_p0, v_m0 = v_plus, v_minus
+                else:
+                    e_t0 = jax.scipy.linalg.expm(a * t0)
+                    v_p0, v_m0 = e_t0 @ v_plus, e_t0.conj() @ v_minus
+                _, (vp_seq, vm_seq) = jax.lax.scan(
+                    lambda vv, _: ((e_dt @ vv[0], e_dt.conj() @ vv[1]), vv),
+                    (v_p0, v_m0), None, length=n_t,
+                )
+                c_plus = jnp.einsum('a,ta->t', c_v.conj(), vp_seq)
+                c_minus = jnp.einsum('a,ta->t', c_v, vm_seq)
+            else:
+                mats = jax.vmap(lambda t: jax.scipy.linalg.expm(a * t))(ts_j)
+                c_plus = jnp.einsum('a,tab,b->t', c_v.conj(), mats, v_plus)
+                c_minus = jnp.einsum('a,tab,b->t', c_v, mats.conj(), v_minus)
             diff_c = (c_plus + c_minus) - ct_j
             loss_c = jnp.mean((diff_c.conj() * diff_c).real) / (c_scale * c_scale)
 

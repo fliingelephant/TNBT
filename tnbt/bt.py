@@ -601,28 +601,25 @@ def _compress_chain_jit(chains, grams, tests, cap, skip_zero, exact):
 
 @partial(jax.jit, static_argnames=('head_mode',))
 def chain_heads(tensors, weight, scale=1.0, *, head_mode='vacuum', init_vec=None):
-    """Square-root observability factors `R_m (L, cap, cap)` at each chain bond."""
+    """Square-root observability factors `R_m (L, cap, cap)` propagated without per-bond squaring."""
     is_complex = jnp.iscomplexobj(tensors)
     iv = None if init_vec is None else jnp.asarray(init_vec, dtype=tensors.dtype)
     scales = jnp.broadcast_to(jnp.asarray(scale, dtype=jnp.float64), (tensors.shape[0],))
+    g0 = 0.5 * (weight + weight.conj().T) if is_complex else 0.5 * (weight + weight.T)
+    values, vectors = jnp.linalg.eigh(g0)
+    r0 = jnp.sqrt(jnp.clip(values, 0.0))[:, None] * vectors.conj().T
 
-    def step(gram, data):
+    def step(r_cur, data):
         tensor, sc = data
-        g = 0.5 * (gram + gram.conj().T) if is_complex else 0.5 * (gram + gram.T)
-        values, vectors = jnp.linalg.eigh(g)
-        factor = jnp.sqrt(jnp.clip(values, 0.0))[:, None] * vectors.conj().T
         if head_mode == 'hs':
-            moved = jnp.einsum('ab,bpk->apk', g, tensor)
-            nxt = jnp.einsum('apl,apk->lk', tensor.conj(), moved)
-        elif iv is None:
-            scalar = sc * tensor[:, 0, :]
-            nxt = scalar.conj().T @ g @ scalar
+            moved = jnp.einsum('ab,bpk->apk', r_cur, tensor).reshape(-1, tensor.shape[2])
+            _, r_next = qr(moved)
         else:
-            scalar = sc * jnp.einsum('lpk,p->lk', tensor, iv.conj())
-            nxt = scalar.conj().T @ g @ scalar
-        return nxt, factor
+            scalar = sc * (tensor[:, 0, :] if iv is None else jnp.einsum('lpk,p->lk', tensor, iv.conj()))
+            r_next = r_cur @ scalar
+        return r_next, r_cur
 
-    _, factors = lax.scan(step, weight, (tensors, scales))
+    _, factors = lax.scan(step, r0, (tensors, scales))
     return factors
 
 

@@ -15,7 +15,7 @@ C(t) = c^H exp((-i Omega - Gamma/2) t) c:
 import jax
 import jax.numpy as jnp
 import numpy as np
-from scipy.linalg import cholesky, eig, eigh, expm, ordqz, qr, schur, solve_continuous_lyapunov, svd
+from scipy.linalg import eig, eigh, ordqz, solve_continuous_lyapunov, svd
 from scipy.optimize import minimize
 
 jax.config.update('jax_enable_x64', True)

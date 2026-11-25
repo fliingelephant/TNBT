@@ -1,26 +1,36 @@
-"""Tensor Network Balanced Truncation (tnbt) for open quantum systems."""
-from tnbt.comb import shadow_observable_network
-from tnbt.future import build_future
-from tnbt.solver import solve, spectral_maps
-from tnbt.spectroscopy import (
-    DODECAHEDRON_POLARIZATIONS,
-    isotropic_2des,
-    isotropic_linear,
-    linear_absorption,
-    response_2des,
-    spectrum_2des,
+"""Tensor Network Balanced Truncation (TNBT) for open quantum dynamics.
+
+Clean 5-layer decoupled architecture:
+  - `tnbt.bt`:          Topology- and solver-independent Balanced Truncation core (pure JAX).
+  - `tnbt.bath`:        Bath models, local mode bases (Bargmann/WH/Fock/Brownian), coupled MPOs.
+  - `tnbt.bath_design`: Strictly-CPTP coupled dissipative bath synthesis (KYP/Willems/Blaschke).
+  - `tnbt.evolve`:      Evolution propagators (`tdvp`, `tebd`), decoupled from BT & TN internals.
+  - `tnbt.tn`:          Concrete TN representations (`arm`, `comb_1ex`, `comb_multi`, `comb_pauli`).
+  - `tnbt.solve`:       Unified high-level open-quantum-system drivers.
+"""
+from tnbt import bath, bath_design, bt, evolve, tn
+from tnbt.bt import (
+    LocalMetric,
+    build_observability,
+    compress_chain,
+    cut,
+    dual_map,
+    pullback_leg,
+    sketch_basis,
 )
-from tnbt.tdvp import build_mpo, expand_bond_cbe, make_propagator
+from tnbt.solve import (
+    solve,
+    solve_2des,
+    solve_manybody,
+    spectral_maps,
+)
 
 __all__ = [
-    'build_future',
-    'build_mpo',
-    'expand_bond_cbe',
-    'linear_absorption',
-    'make_propagator',
-    'response_2des',
-    'shadow_observable_network',
-    'solve',
-    'spectral_maps',
-    'spectrum_2des',
+    # Layer 1: BT Core
+    'bt', 'LocalMetric', 'cut', 'dual_map', 'pullback_leg',
+    'sketch_basis', 'compress_chain', 'build_observability',
+    # Layers 2-4: Bath, Evolution, TN
+    'bath', 'bath_design', 'evolve', 'tn',
+    # Layer 5: Unified Solvers
+    'solve', 'solve_2des', 'solve_manybody', 'spectral_maps',
 ]

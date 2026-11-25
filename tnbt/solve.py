@@ -660,8 +660,8 @@ def isotropic_2des(hamiltonian, bath, dipole_vectors, n1, n2, n3, step_fs, **kwa
 
 def spectrum_2des(t1, t3, responses, w_ref=0.0, *, pad_factor=4, gamma_fs=0.0):
     """2D Fourier transform of `(R1..R6)` into absorptive `(w1, w3)` spectrum."""
-    dt1 = float(t1[1] - t1[0])
-    dt3 = float(t3[1] - t3[0])
+    dt1 = float(t1[1] - t1[0]) if len(t1) > 1 else (float(t3[1] - t3[0]) if len(t3) > 1 else 1.0)
+    dt3 = float(t3[1] - t3[0]) if len(t3) > 1 else dt1
     n1, n3 = len(t1), len(t3)
     m1 = int(2 ** np.ceil(np.log2(max(2, n1 * pad_factor))))
     m3 = int(2 ** np.ceil(np.log2(max(2, n3 * pad_factor))))
@@ -767,6 +767,8 @@ def solve_manybody(
     """Evolve any `2^N` Pauli-comb Liouvillian MPO with no bath, Gaussian bath, or coupled bosonic bath."""
     t_start = time.perf_counter()
     back_exact = _observability_exact(observability)
+    if observability == 'full' and future_metric is None and not observables:
+        raise ValueError("solve_manybody(..., observability='full') requires explicit `observables` (or `future_metric`).")
     n_sites = len(mpo_fwd)
     alpha_sys = comb_pauli.pauli_alpha(n_sites)
     is_coupled = isinstance(bath, dict) and 'omega' in bath

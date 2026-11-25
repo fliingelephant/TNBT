@@ -812,3 +812,23 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     y_hm = evolve.tdvp.lanczos_hermitian_expm(lambda x: jnp.diag(jnp.asarray([2.0, 3.0])) @ x, v1.astype(jnp.complex128), 0.5, 1)
     assert float(jnp.linalg.norm(y_sk - v1)) < 1e-14
     assert float(jnp.abs(y_hm[0] - jnp.exp(-1.0j))) < 1e-14
+
+    # 6. `basis='wh_anchored'` matches exact Lindblad dimer (including interior offset) & scales to M=48 D=8
+    b_dimer = [
+        dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0]),
+        dict(freq=[220.0], rate=[0.0], hr=[0.05], temp=[0.0]),
+    ]
+    t_wa, r_wa, info_wa = solve(
+        dict(hamiltonian=h2, rho0=rho2, bath=b_dimer, dt_out=2.0, t_max=16.0),
+        step_fs=4.0, degree=6, arm_rank=12, back_rank=12, observability='full', basis='wh_anchored', max_lags=6,
+    )
+    assert info_wa['basis'] == 'wh_anchored'
+    assert float(np.max(np.abs(r_wa - _dense_lindblad_dimer(h2, b_dimer, rho2, t_wa, n_fock=8)))) < 2e-3
+    assert float(np.max(np.abs(np.trace(r_wa, axis1=1, axis2=2) - 1.0))) < 1e-13
+
+    b48 = dict(freq=np.linspace(50.0, 1500.0, 48), rate=np.full(48, 80.0), hr=np.full(48, 0.005), temp=np.full(48, 300.0))
+    c48 = dict(hamiltonian=h2, rho0=rho2, bath=b48, dt_out=4.0, t_max=12.0)
+    with pytest.raises(ValueError, match='wh_anchored'):
+        solve(c48, step_fs=4.0, degree=8, arm_rank=8, back_rank=8, observability='trace', basis='wh')
+    _, r48_wa, _ = solve(c48, step_fs=4.0, degree=8, arm_rank=8, back_rank=8, observability='full', basis='wh_anchored', max_lags=4)
+    assert np.all(np.isfinite(r48_wa)) and float(np.max(np.abs(np.trace(r48_wa, axis1=1, axis2=2) - 1.0))) < 1e-13

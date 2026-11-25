@@ -280,10 +280,12 @@ def test_ising_closed_and_coupled_bath_exact():
     mpo2_fwd = comb_pauli.build_ising_mpo(2, j_zz, delta_x, h_z=h_z, adjoint=False)
     mpo2_adj = comb_pauli.build_ising_mpo(2, j_zz, delta_x, h_z=h_z, adjoint=True)
     init2 = comb_pauli.all_polarized_roots(2)
+    obs2 = [comb_pauli.sum_sz_roots(2), comb_pauli.nn_sz_sz_roots(2)]
     cbath = dict(omega=omega, gamma=gamma, c=c_vec, nfs=nfs)
     for obs, d_iters in (('none', 0), ('trace', 0), ('full', 0), ('full', 1)):
         _, (_, _, _, mz2, czz2, _), info2 = solve_manybody(
             mpo2_fwd, mpo2_adj, init2, t_max=t_max, step=dt, bath=cbath,
+            observables=(obs2 if obs == 'full' else None),
             observe=comb_pauli.observe_ising, arm_rank=16, back_rank=16,
             observability=obs, dual_iters=d_iters, max_lags=10, n_substeps=2,
             dual_arm_rank=8, dual_back_rank=8, bundle_rank=8, backbone_bundle_rank=8,
@@ -358,16 +360,17 @@ def test_heterogeneous_empty_site0_arm_bt_false_and_small_coupled_rank():
     # 1. Heterogeneous Gaussian bath with empty site 0 mirrors (bath_on_0, empty_1)
     mpo_z = comb_pauli.build_ising_mpo(2, 0.0, 0.0, adjoint=False)
     init_x = comb_pauli.all_polarized_roots(2, axis='x')
+    obs_i = [comb_pauli.sum_sz_roots(2), comb_pauli.nn_sz_sz_roots(2)]
     b_empty = dict(freq=[], rate=[], hr=[], temp=[])
     b_one = dict(freq=[150.0], rate=[30.0], hr=[0.12], temp=[300.0])
     _, (_, _, sx_01, _, _, _), info_01 = solve_manybody(
         mpo_z, mpo_z, init_x, t_max=10.0, step=5.0, bath=[b_empty, b_one],
-        observe=comb_pauli.observe_ising, degree=4, arm_rank=8, back_rank=8,
+        observables=obs_i, observe=comb_pauli.observe_ising, degree=4, arm_rank=8, back_rank=8,
         observability='full', arm_bt=True, backbone_bt=True, max_lags=4,
     )
     _, (_, _, sx_10, _, _, _), _ = solve_manybody(
         mpo_z, mpo_z, init_x, t_max=10.0, step=5.0, bath=[b_one, b_empty],
-        observe=comb_pauli.observe_ising, degree=4, arm_rank=8, back_rank=8,
+        observables=obs_i, observe=comb_pauli.observe_ising, degree=4, arm_rank=8, back_rank=8,
         observability='full', arm_bt=True, backbone_bt=True, max_lags=4,
     )
     assert abs(float(sx_01[-1, 0]) - 1.0) < 1e-12
@@ -377,7 +380,7 @@ def test_heterogeneous_empty_site0_arm_bt_false_and_small_coupled_rank():
     # 2. Gaussian `arm_bt=False` skips arm bundles
     _, _, info_no_arm = solve_manybody(
         mpo_z, mpo_z, init_x, t_max=10.0, step=5.0, bath=b_one,
-        observe=comb_pauli.observe_ising, degree=4, arm_rank=8, back_rank=8,
+        observables=obs_i, observe=comb_pauli.observe_ising, degree=4, arm_rank=8, back_rank=8,
         observability='full', arm_bt=False, backbone_bt=False, max_lags=4,
     )
     assert info_no_arm['arm_bt'] is False and info_no_arm['bundle_rank'] is None
@@ -388,7 +391,7 @@ def test_heterogeneous_empty_site0_arm_bt_false_and_small_coupled_rank():
     b_small = dict(omega=[[1.0]], gamma=[[0.4]], c=[0.25], nfs=[2])
     _, (_, _, _, mz, _, _), info_sm = solve_manybody(
         mpo_i, mpo_ia, comb_pauli.all_polarized_roots(2), t_max=0.4, step=0.2,
-        bath=b_small, observe=comb_pauli.observe_ising,
+        bath=b_small, observables=obs_i, observe=comb_pauli.observe_ising,
         arm_rank=4, back_rank=6, observability='full', bundle_rank=12, max_lags=3,
     )
     assert np.all(np.isfinite(mz)) and info_sm['max_tr_err'] < 1e-12 and info_sm['bundle_rank'] <= 4
@@ -397,7 +400,7 @@ def test_heterogeneous_empty_site0_arm_bt_false_and_small_coupled_rank():
     for d_it in (0, 1):
         _, (_, _, _, mz_nb, _, _), info_nb = solve_manybody(
             mpo_i, mpo_ia, comb_pauli.all_polarized_roots(2), t_max=0.4, step=0.2,
-            bath=b_small, observe=comb_pauli.observe_ising,
+            bath=b_small, observables=obs_i, observe=comb_pauli.observe_ising,
             arm_rank=4, back_rank=6, observability='full', dual_iters=d_it,
             arm_bt=False, backbone_bt=True, max_lags=3,
         )
@@ -440,7 +443,12 @@ def test_manybody_complex_exciton_observer_and_backbone_metric_invariance():
     _, out_dc, _ = solve_manybody(mpo_z, mpo_z, init_z, t_max=0.2, step=0.2, observe=MutableObs(3.0), observability='trace')
     assert np.allclose(out_dc, [3.0, 3.0])
 
-    # 3. `comb_pauli.compress_backbone` physical-norm invariance under `pauli_metric(16)` (both primal & dual)
+    # 3. `solve_manybody(..., observability='full')` fails loud without explicit `observables`
+    import pytest
+    with pytest.raises(ValueError):
+        solve_manybody(mpo_z, mpo_z, init_z, t_max=0.2, step=0.2, observability='full')
+
+    # 4. `comb_pauli.compress_backbone` hybrid upper-bound metric under `pauli_metric(16)` (primal & dual)
     rng = np.random.default_rng(29)
     pm = comb_pauli.pauli_metric(16)
     s_rel = pm.to_ortho
@@ -448,16 +456,14 @@ def test_manybody_complex_exciton_observer_and_backbone_metric_invariance():
     bt_d, bh_d = comb_pauli.compress_backbone(proj, cap=16, seed=0, metric=pm, adjoint_guide=False)
     p_ortho = [jnp.einsum('pq,tlqab->tlpab', s_rel, x) for x in proj]
     lg0 = jnp.ones((2, 1, 1), dtype=jnp.float64)
-    lg1 = comb_pauli._backbone_left_gram_step(lg0, proj[0])
-    lg2 = comb_pauli._backbone_left_gram_step(lg1, proj[1])
+    lg1 = comb_pauli._backbone_left_gram_step(lg0, p_ortho[0])
+    lg2 = comb_pauli._backbone_left_gram_step(lg1, p_ortho[1])
     s2_pulled = jnp.einsum('qp,tlqab->tlpab', s_rel, proj[2]).reshape(2, 2, -1)
     g_exact = jnp.einsum('tac,tad->cd', s2_pulled, jnp.einsum('tab,tbd->tad', lg2, s2_pulled))
     w_got = (bh_d[2] @ bt_d[2].reshape(bt_d[2].shape[0], -1))
-    assert float(jnp.max(jnp.abs(w_got.T @ w_got - g_exact))) < 1e-11
+    assert float(jnp.max(jnp.abs(w_got.T @ w_got - g_exact))) < 1e-12 * float(jnp.max(jnp.abs(g_exact)))
     bt_p, bh_p = comb_pauli.compress_backbone(proj, cap=16, seed=0, metric=pm, adjoint_guide=True)
-    lg1_p = comb_pauli._backbone_left_gram_step(lg0, p_ortho[0])
-    lg2_p = comb_pauli._backbone_left_gram_step(lg1_p, p_ortho[1])
     s2_p = p_ortho[2].reshape(2, 2, -1)
-    g_exact_p = jnp.einsum('tac,tad->cd', s2_p, jnp.einsum('tab,tbd->tad', lg2_p, s2_p))
+    g_exact_p = jnp.einsum('tac,tad->cd', s2_p, jnp.einsum('tab,tbd->tad', lg2, s2_p))
     w_got_p = (bh_p[2] @ bt_p[2].reshape(bt_p[2].shape[0], -1))
     assert float(jnp.max(jnp.abs(w_got_p.T @ w_got_p - g_exact_p))) < 1e-12 * float(jnp.max(jnp.abs(g_exact_p)))

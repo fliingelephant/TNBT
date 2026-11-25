@@ -1169,11 +1169,15 @@ def _compress_backbone_site(site_core, left_gram, right_overlap, site, cap, seed
 def compress_backbone(proj_roots, cap, seed=0, *, metric=None, adjoint_guide=False):
     if metric is not None and adjoint_guide:
         proj_roots = [bt.pullback_leg(p, metric, axis=2, adjoint_guide=True) for p in proj_roots]
+    left_src = (
+        [bt.pullback_leg(p, metric, axis=2, adjoint_guide=False) for p in proj_roots]
+        if (metric is not None and not adjoint_guide) else proj_roots
+    )
     n = len(proj_roots)
     terms = proj_roots[0].shape[0]
     left_grams = [jnp.ones((terms, 1, 1), dtype=jnp.float64)]
     for s in range(n - 1):
-        left_grams.append(_backbone_left_gram_step(left_grams[-1], proj_roots[s]))
+        left_grams.append(_backbone_left_gram_step(left_grams[-1], left_src[s]))
     back_tensors, back_heads = [None] * n, [None] * n
     overlap = jnp.ones((terms, 1, 1), dtype=jnp.float64)
     for s in range(n - 1, 0, -1):
@@ -1231,8 +1235,8 @@ def build_future(
         ([site_params[0].shape[0]] * n_sites if shared_bath else [p.shape[0] for p in site_params])
         if has_bath else [0] * n_sites
     )
-    if observables is None:
-        observables = [excitation_number_roots(n_sites), collective_intensity_roots(n_sites)]
+    if not observables:
+        raise ValueError("observability='full' requires explicit non-empty `observables` for comb_pauli.")
 
     leg_metrics = (
         bath.metric(basis, site_params, shared_bath, degree, n_sites=n_sites)
@@ -1386,8 +1390,8 @@ def build_coupled_future(
     seed=0, adjoint=True, guide=None,
 ):
     """Run one primal or dual observability pass for coupled-bosonic-MPO arms on `comb_pauli`."""
-    if observables is None:
-        observables = [sum_sz_roots(n_sites)] + ([nn_sz_sz_roots(n_sites)] if n_sites > 1 else [])
+    if not observables:
+        raise ValueError("observability='full' requires explicit non-empty `observables` for comb_pauli.")
     mpos = built['adj_mpos'] if adjoint else built['mpos']
     t_vecs = built['adj_t_vecs'] if adjoint else built['t_vecs']
     init_vecs = built['e_ids'] if adjoint else built['v_vac']

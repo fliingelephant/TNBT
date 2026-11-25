@@ -373,19 +373,42 @@ def fock_coherence_rows(parameters, durations_fs, degree=5):
     return lax.map(one_duration, durations_fs)
 
 
+@partial(jax.jit, static_argnames=('degree', 'adjoint'))
+def wh_anchored_mode_gates(parameters, duration_fs, degree=6, adjoint=False):
+    """Trace-anchored WH mode maps `S_inv G_wh S` (`t = e_0`, `v_vac = e_0`, `||t|| == 1`)."""
+    g_wh = wh_mode_gates(parameters, duration_fs, degree=degree, adjoint=False)
+    t_wh = wh_trace_vector(degree)
+    d = t_wh.shape[0]
+    s_inv = jnp.eye(d, dtype=jnp.float64).at[0, 1:].set(t_wh[1:])
+    s_mat = jnp.eye(d, dtype=jnp.float64).at[0, 1:].set(-t_wh[1:])
+    g_ta = jnp.einsum('ab,mqbc,cd->mqad', s_inv, g_wh, s_mat)
+    return jnp.swapaxes(g_ta, -1, -2).conj() if adjoint else g_ta
+
+
+@partial(jax.jit, static_argnames=('degree',))
+def wh_anchored_coherence_rows(parameters, durations_fs, degree=6):
+    """Exact coherence readout rows `G_ta_1(dt)[0, :]` in the trace-anchored WH basis."""
+    return lax.map(
+        lambda dur: wh_anchored_mode_gates(parameters, dur, degree=degree, adjoint=False)[:, 1, 0, :],
+        durations_fs,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 4. Unified bath basis contract: `(gate_fn, row_fn)`, `dim`, `LocalMetric`
 # ---------------------------------------------------------------------------
 
 def gate_fn_for(basis):
-    """Return `(gate_fn, row_fn)` for `'bargmann'`, `'wh'`, or `'fock'`."""
+    """Return `(gate_fn, row_fn)` for `'bargmann'`, `'wh'`, `'wh_anchored'`, or `'fock'`."""
     if basis == 'bargmann':
         return mode_gates, coherence_rows
     if basis == 'wh':
         return wh_mode_gates, wh_coherence_rows
+    if basis == 'wh_anchored':
+        return wh_anchored_mode_gates, wh_anchored_coherence_rows
     if basis == 'fock':
         return fock_mode_gates, fock_coherence_rows
-    raise ValueError(f"basis must be 'bargmann', 'wh', or 'fock', got {basis!r}.")
+    raise ValueError(f"basis must be 'bargmann', 'wh', 'wh_anchored', or 'fock', got {basis!r}.")
 
 
 def local_dim(basis, degree):
@@ -417,16 +440,16 @@ def metric(basis, site_params, shared_bath, degree, *, n_sites=None, custom_metr
 
 def check_wh_limits(basis, degree, site_params, bundle_scale, exact='e0'):
     """Validate WH even-degree and trace-norm conditioning constraints."""
-    if basis != 'wh':
+    if basis not in ('wh', 'wh_anchored'):
         return
     if degree % 2 != 0:
-        raise ValueError(f"basis='wh' requires an even degree for exact trace preservation, got {degree}.")
-    if exact is not None and site_params is not None:
+        raise ValueError(f"basis={basis!r} requires an even degree for exact trace preservation, got {degree}.")
+    if basis == 'wh' and exact is not None and site_params is not None:
         max_modes = max((p.shape[0] for p in site_params), default=0)
         if max_modes > 0 and (bundle_scale ** max_modes) > 1e12:
             raise ValueError(
                 f"basis='wh' trace norm ||t||^M = {bundle_scale ** max_modes:.2e} > 1e12 "
-                f"(M={max_modes}, D={degree}); use basis='bargmann' or 'fock' for large M."
+                f"(M={max_modes}, D={degree}); use basis='wh_anchored', 'bargmann', or 'fock' for large M."
             )
 
 

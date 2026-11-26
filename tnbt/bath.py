@@ -608,6 +608,8 @@ def paired_rational_gates(lams, weights, dt, degrees, eig_vals=(0.0, 1.0), adjoi
     """Build uncoupled Bargmann-HEOM mode gates for any Hurwitz rational BCF."""
     modes = pair_complex_poles(lams, weights, tol=tol)
     degs = [int(degrees)] * len(modes) if isinstance(degrees, (int, np.integer)) else [int(d) for d in degrees]
+    if len(degs) != len(modes):
+        raise ValueError(f'Expected {len(modes)} degrees for {len(modes)} paired modes, got {len(degs)}.')
     return [brownian_pair_gate(*md, dt, degree=d, eig_vals=eig_vals, adjoint=adjoint) for md, d in zip(modes, degs)], modes
 
 

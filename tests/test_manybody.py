@@ -281,7 +281,7 @@ def test_ising_closed_and_coupled_bath_exact():
     mpo2_adj = comb_pauli.build_ising_mpo(2, j_zz, delta_x, h_z=h_z, adjoint=True)
     init2 = comb_pauli.all_polarized_roots(2)
     obs2 = [comb_pauli.sum_sz_roots(2), comb_pauli.nn_sz_sz_roots(2)]
-    cbath = dict(omega=omega, gamma=gamma, c=c_vec, nfs=nfs)
+    cbath = dict(omega=omega, gamma=gamma, c=c_vec, nfs=nfs, eig_vals=(-1.0, +1.0))
     for obs, d_iters in (('none', 0), ('trace', 0), ('full', 0), ('full', 1)):
         _, (_, _, _, mz2, czz2, _), info2 = solve_manybody(
             mpo2_fwd, mpo2_adj, init2, t_max=t_max, step=dt, bath=cbath,
@@ -388,7 +388,7 @@ def test_heterogeneous_empty_site0_arm_bt_false_and_small_coupled_rank():
     # 3. Coupled bath with single nf=2 mode (dim=4 < default bundle_rank=12) works cleanly
     mpo_i = comb_pauli.build_ising_mpo(2, 0.5, 0.4, adjoint=False)
     mpo_ia = comb_pauli.build_ising_mpo(2, 0.5, 0.4, adjoint=True)
-    b_small = dict(omega=[[1.0]], gamma=[[0.4]], c=[0.25], nfs=[2])
+    b_small = dict(omega=[[1.0]], gamma=[[0.4]], c=[0.25], nfs=[2], eig_vals=(-1.0, +1.0))
     _, (_, _, _, mz, _, _), info_sm = solve_manybody(
         mpo_i, mpo_ia, comb_pauli.all_polarized_roots(2), t_max=0.4, step=0.2,
         bath=b_small, observables=obs_i, observe=comb_pauli.observe_ising,

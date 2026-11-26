@@ -150,7 +150,6 @@ def build_exciton_mpo(hamiltonian, *, adjoint=False, tol=1e-13):
     is_cplx = np.iscomplexobj(raw_h)
     h = raw_h.astype(np.complex128 if is_cplx else np.float64) * bath.CM_TO_RAD_FS
     n = h.shape[0]
-    h = h - (np.trace(h).real / n) * np.eye(n, dtype=h.dtype)
     eye, px, py, pz, qx, qy = _OPS['eye'], _OPS['px'], _OPS['py'], _OPS['pz'], _OPS['qx'], _OPS['qy']
     ch_ops = (px, py, qx, qy)
     comp_re = (qx, qy, px, py)
@@ -1135,17 +1134,21 @@ def _pre_expand_cbe(roots, mpo, cap, k_exp, exact='e0'):
 # ---------------------------------------------------------------------------
 
 @partial(jax.jit, static_argnames=('pad_bond',))
-def root_grams(roots, pad_bond):
+def root_grams(roots, pad_bond, arm_w0=None):
     n = len(roots)
+    w0s = (tuple(jnp.asarray(1.0, dtype=jnp.float64) for _ in range(n))
+           if arm_w0 is None else arm_w0)
     left_env = [jnp.ones((1, 1), dtype=jnp.float64)]
     for s in range(n - 1):
         core = roots[s]
-        left_env.append(jnp.einsum('apib,apid->bd', core, jnp.einsum('ac,cpid->apid', left_env[-1], core)))
+        w_core = core.at[:, :, 0, :].multiply(w0s[s])
+        left_env.append(jnp.einsum('apib,apid->bd', core, jnp.einsum('ac,cpid->apid', left_env[-1], w_core)))
     right_env = [None] * n
     right_env[-1] = jnp.ones((1, 1), dtype=jnp.float64)
     for s in range(n - 1, 0, -1):
         core = roots[s]
-        right_env[s - 1] = jnp.einsum('apid,cpid->ac', jnp.einsum('apib,bd->apid', core, right_env[s]), core)
+        w_core = core.at[:, :, 0, :].multiply(w0s[s])
+        right_env[s - 1] = jnp.einsum('apid,cpid->ac', jnp.einsum('apib,bd->apid', w_core, right_env[s]), core)
     grams, vacs = [], []
     for s in range(n):
         core = roots[s]
@@ -1182,24 +1185,51 @@ def strang_substeps(n_substeps, has_bath=True):
     return sub_half, 2 * sub_half
 
 
-def strip_global_identity(roots):
-    """Quotient out the global identity component `c * I^{\\otimes N}` from a dual Pauli-comb MPS."""
-    c_val = trace_frame(vacuum_frame(roots))
+def strip_global_identity(roots, arms=None, id_vecs=None):
+    """Quotient out the physical global identity `I_S^{\\otimes N} \\otimes I_B^{\\otimes N}` from a dual comb."""
     n = len(roots)
+    if arms is None:
+        v_ids = [jnp.zeros((r.shape[2],), dtype=r.dtype).at[0].set(1.0) for r in roots]
+        alphas = v_ids
+    else:
+        v_ids, alphas = [], []
+        for s, (r, a) in enumerate(zip(roots, arms)):
+            b_arm = r.shape[2]
+            if a is None or len(a) == 0:
+                e0 = jnp.zeros((b_arm,), dtype=r.dtype).at[0].set(1.0)
+                v_ids.append(e0)
+                alphas.append(e0)
+            else:
+                iv = None if id_vecs is None else id_vecs[s]
+                rows = () if iv is None else (iv if isinstance(iv, (tuple, list)) else (iv,) * len(a))
+                v = arm_ops.contract_arm(a, tuple(r.conj() for r in rows))
+                w0 = jnp.sum(jnp.abs(a[0][0]) ** 2)
+                a0 = jnp.where(w0 > 0.0, v[0].conj() / jnp.where(w0 > 0.0, w0, 1.0), 0.0)
+                alpha = v.conj().at[0].set(a0)
+                nrm = jnp.sqrt(jnp.maximum(jnp.real(jnp.dot(alpha, v)), 0.0))
+                v = jnp.where(nrm > 0.0, v / jnp.where(nrm > 0.0, nrm, 1.0), 0.0)
+                alpha = jnp.where(nrm > 0.0, alpha / jnp.where(nrm > 0.0, nrm, 1.0), 0.0)
+                if v.shape[0] < b_arm:
+                    pad_k = b_arm - v.shape[0]
+                    v = jnp.pad(v, (0, pad_k))
+                    alpha = jnp.pad(alpha, (0, pad_k))
+                v_ids.append(v)
+                alphas.append(alpha)
+    c_val = trace_frame(tuple(jnp.einsum('lpib,i->lpb', r, v) for r, v in zip(roots, v_ids)))
     if n == 1:
-        return [roots[0].at[0, 0, 0, 0].add(-c_val)]
+        return [roots[0].at[0, 0, :, 0].add(-c_val * alphas[0])]
     out = []
-    for s, r in enumerate(roots):
+    for s, (r, alpha) in enumerate(zip(roots, alphas)):
         bl, d_p, b_arm, br = r.shape
         if s == 0:
             ext = jnp.zeros((bl, d_p, b_arm, br + 1), dtype=r.dtype)
-            ext = ext.at[:, :, :, :br].set(r).at[0, 0, 0, br].set(-c_val)
+            ext = ext.at[:, :, :, :br].set(r).at[0, 0, :, br].set(-c_val * alpha)
         elif s == n - 1:
             ext = jnp.zeros((bl + 1, d_p, b_arm, br), dtype=r.dtype)
-            ext = ext.at[:bl, :, :, :].set(r).at[bl, 0, 0, 0].set(1.0)
+            ext = ext.at[:bl, :, :, :].set(r).at[bl, 0, :, 0].set(alpha)
         else:
             ext = jnp.zeros((bl + 1, d_p, b_arm, br + 1), dtype=r.dtype)
-            ext = ext.at[:bl, :, :, :br].set(r).at[bl, 0, 0, br].set(1.0)
+            ext = ext.at[:bl, :, :, :br].set(r).at[bl, 0, :, br].set(alpha)
         out.append(ext)
     return canonicalize(out, exact='e0')
 
@@ -1326,14 +1356,19 @@ def build_future(
             r_cur, mpo_adj, step_arr, center, dual_back_rank,
             k_exp, krylov_dim, sub_full, True, g_back_tensors, g_back_heads, at_cur, 'e0',
         )
-        grams, vacs = root_grams(r_cur, dual_arm_rank if has_bath else 1)
+        arm_w0 = (
+            tuple(jnp.sum(jnp.abs(a_cur[s][0][0]) ** 2) if mode_counts[s] > 0 else jnp.asarray(1.0, dtype=jnp.float64)
+                  for s in range(n_sites))
+            if has_bath else None
+        )
+        grams, vacs = root_grams(r_cur, dual_arm_rank if has_bath else 1, arm_w0=arm_w0)
         if has_bath:
             lag_w = jnp.asarray(0.0, dtype=jnp.float64)
             for s in range(n_sites):
                 if mode_counts[s] > 0:
                     iv = init_vecs[s]
                     v_u = arm_ops.contract_arm(a_cur[s], () if iv is None else (iv,) * mode_counts[s])
-                    a0_n2 = jnp.sum(jnp.abs(a_cur[s][0][0]) ** 2)
+                    a0_n2 = arm_w0[s]
                     g_s = grams[s]
                     tot_n2 = a0_n2 * g_s[0, 0] + jnp.sum(jnp.diagonal(g_s)[1:])
                     u_n2 = jnp.vdot(v_u, g_s[:v_u.shape[0], :v_u.shape[0]] @ v_u).real
@@ -1348,12 +1383,13 @@ def build_future(
         f0 = vacuum_frame(obs_eff)
         nrm0 = float(jnp.sqrt(jnp.maximum(inner_product_frames(f0, f0, alpha=1.0), 0.0)))
         prepped.append((obs_eff, nrm0))
-    common_scale = float(np.sqrt(sum(n * n for _, n in prepped)))
+    max_n = max((n for _, n in prepped), default=0.0)
+    common_scale = (max_n * float(np.sqrt(sum((n / max_n) ** 2 for _, n in prepped)))) if max_n > 0.0 else 0.0
 
     states = []
     active_idx = []
     for idx, (obs_eff, nrm0) in enumerate(prepped):
-        if common_scale <= 1e-30 or nrm0 <= 1e-14 * common_scale:
+        if common_scale == 0.0 or nrm0 <= 1e-14 * common_scale:
             continue
         roots = canonicalize([obs_eff[0] / common_scale] + list(obs_eff[1:]), exact='e0')
         arms = (
@@ -1388,7 +1424,10 @@ def build_future(
             for st in states:
                 roots_t, arms_t, at_t, grams, lag_w_j = _lag_step_fn(st[0], st[1], st[2])
                 st[0], st[1], st[2] = roots_t, arms_t, at_t
-                snap_roots = strip_global_identity(roots_t) if (with_backbone and adjoint_bath) else roots_t
+                snap_roots = (
+                    strip_global_identity(roots_t, arms_t, init_vecs)
+                    if (with_backbone and adjoint_bath) else roots_t
+                )
                 for s in range(n_sites):
                     if with_bundles and mode_counts[s] > 0:
                         terms[s][0].append(bt.pad_chain(arms_t[s], dual_arm_rank))
@@ -1475,10 +1514,11 @@ def build_coupled_future(
         f0 = vacuum_frame(obs_eff)
         nrm0 = float(jnp.sqrt(jnp.maximum(inner_product_frames(f0, f0, alpha=1.0), 0.0)))
         prepped.append((obs_eff, nrm0))
-    common_scale = float(np.sqrt(sum(n * n for _, n in prepped)))
+    max_n = max((n for _, n in prepped), default=0.0)
+    common_scale = (max_n * float(np.sqrt(sum((n / max_n) ** 2 for _, n in prepped)))) if max_n > 0.0 else 0.0
 
     for obs_eff, nrm0 in prepped:
-        if common_scale <= 1e-30 or nrm0 <= 1e-14 * common_scale:
+        if common_scale == 0.0 or nrm0 <= 1e-14 * common_scale:
             continue
         r_b = canonicalize([obs_eff[0] / common_scale] + list(obs_eff[1:]), exact='e0')
         a_b = [tuple(e[None, :, None] for e in init_vecs) for _ in range(n_sites)]
@@ -1513,12 +1553,13 @@ def build_coupled_future(
                 back_bundle=g_back, arm_transfers=at_b, exact='e0',
             )
             if arm_bt:
-                grams, _ = root_grams(r_b, dual_arm_rank)
+                arm_w0 = tuple(jnp.sum(jnp.abs(a_b[s][0][0]) ** 2) for s in range(n_sites))
+                grams, _ = root_grams(r_b, dual_arm_rank, arm_w0=arm_w0)
                 for s in range(n_sites):
                     arm_terms[s][0].append(a_b[s])
                     arm_terms[s][1].append(grams[s])
             if with_back_bt:
-                snap_b = strip_global_identity(r_b) if adjoint else r_b
+                snap_b = strip_global_identity(r_b, a_b, [built['e_ids']] * n_sites) if adjoint else r_b
                 for s in range(n_sites):
                     root_terms[s].append(snap_b[s])
 

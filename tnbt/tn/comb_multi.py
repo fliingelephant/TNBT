@@ -1049,16 +1049,19 @@ def stack_states(state_list, arm_rank=None):
 
 
 @partial(jax.jit, static_argnames=('pad_bond',))
-def _root_grams(roots, pad_bond):
-    """Exact partial-trace site-arm Gramians over right-canonical sibling arms."""
+def _root_grams(roots, pad_bond, arm_w0=None):
+    """Exact partial-trace site-arm Gramians over orthogonal sibling arms (honoring root row-0 norm)."""
     n = len(roots)
+    w0s = (tuple(jnp.asarray(1.0, dtype=jnp.float64) for _ in range(n))
+           if arm_w0 is None else arm_w0)
     left_env = [{(0, 0): jnp.ones((1, 1), dtype=jnp.complex128)}]
     for s in range(n - 1):
         nxt = {}
         for (l, r), core in roots[s].items():
             if l not in left_env[-1]:
                 continue
-            val = jnp.einsum('aib,aid->bd', core.conj(), jnp.einsum('ac,cid->aid', left_env[-1][l], core))
+            w_core = core.at[:, 0, :].multiply(w0s[s])
+            val = jnp.einsum('aib,aid->bd', core.conj(), jnp.einsum('ac,cid->aid', left_env[-1][l], w_core))
             nxt[r] = nxt[r] + val if r in nxt else val
         left_env.append(nxt)
     right_env = [None] * n
@@ -1069,7 +1072,8 @@ def _root_grams(roots, pad_bond):
         for (l, r), core in roots[s].items():
             if r not in right_env[s]:
                 continue
-            val = jnp.einsum('aid,cid->ac', jnp.einsum('aib,bd->aid', core, right_env[s][r]), core.conj())
+            w_core = core.at[:, 0, :].multiply(w0s[s])
+            val = jnp.einsum('aid,cid->ac', jnp.einsum('aib,bd->aid', w_core, right_env[s][r]), core.conj())
             nxt[l] = nxt[l] + val if l in nxt else val
         right_env[s - 1] = nxt
     grams, active_vacs = [], []
@@ -1176,7 +1180,11 @@ def build_observability_from_states(
     root_terms = [[] for _ in range(n_sites)] if with_backbone else None
 
     for roots, arms in state_list:
-        grams, _ = _root_grams(roots, pad_b)
+        w0s = tuple(
+            jnp.sum(jnp.abs(a[0, 0]) ** 2) if a.shape[0] > 0 else jnp.asarray(1.0, dtype=jnp.float64)
+            for a in arms
+        )
+        grams, _ = _root_grams(roots, pad_b, arm_w0=w0s)
         for s in range(n_sites):
             if mode_counts[s] > 0:
                 terms[s][0].append(bt.pad_chain(arms[s], pad_b))

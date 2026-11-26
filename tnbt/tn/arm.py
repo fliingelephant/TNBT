@@ -21,19 +21,25 @@ def _align_root_covector(centers, arm0, t_root, transfer=None):
     """Unitary Householder rotation mapping `t_root` onto `||t_root|| * e_0` at arm root."""
     is_cplx = jnp.iscomplexobj(t_root)
     t_vec = t_root.conj() if is_cplx else t_root
-    alpha = jnp.linalg.norm(t_vec)
-    safe_a = jnp.where(alpha > 1e-30, alpha, 1.0)
+    tmax = jnp.max(jnp.abs(t_vec))
+    has_t = tmax > 0.0
+    t_sc = jnp.where(has_t, t_vec / jnp.where(has_t, tmax, 1.0), 0.0)
+    t_sc_n = jnp.linalg.norm(t_sc)
+    alpha = jnp.where(has_t, tmax * t_sc_n, 0.0)
+    safe_a = jnp.where(has_t, alpha, 1.0)
+    that = jnp.where(has_t, t_sc / jnp.where(has_t, t_sc_n, 1.0), 0.0)
     e0 = jnp.zeros_like(t_vec).at[0].set(1.0)
     if is_cplx:
-        abs_t0 = jnp.abs(t_vec[0])
-        ph = jnp.where(abs_t0 > 1e-30, t_vec[0] / jnp.where(abs_t0 > 1e-30, abs_t0, 1.0), 1.0)
+        abs_t0 = jnp.abs(that[0])
+        ph = jnp.where(abs_t0 > 0.0, that[0] / jnp.where(abs_t0 > 0.0, abs_t0, 1.0), 1.0)
     else:
-        ph = jnp.where(t_vec[0] >= 0.0, 1.0, -1.0)
-    u = t_vec + ph * alpha * e0
+        ph = jnp.where(that[0] >= 0.0, 1.0, -1.0)
+    u = that + ph * e0
     u_n2 = jnp.vdot(u, u).real
     eye = jnp.eye(t_vec.shape[0], dtype=t_vec.dtype)
-    hh = -ph.conj() * (eye - jnp.where(u_n2 > 1e-30, 2.0 / jnp.where(u_n2 > 1e-30, u_n2, 1.0), 0.0)
+    hh = -ph.conj() * (eye - jnp.where(u_n2 > 0.0, 2.0 / jnp.where(u_n2 > 0.0, u_n2, 1.0), 0.0)
                        * jnp.outer(u, u.conj()))
+    hh = jnp.where(has_t, hh, eye)
     h_arm = hh.conj() if is_cplx else hh
     root_arm = bt.contract('ab,bdr->adr', h_arm, arm0)
     arm0_out = root_arm.at[0].set(root_arm[0] / safe_a)

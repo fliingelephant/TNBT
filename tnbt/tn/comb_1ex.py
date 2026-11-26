@@ -1205,24 +1205,26 @@ def make_tebd_propagator(hamiltonian, *, n_substeps=1, bt_slack=2):
 # ---------------------------------------------------------------------------
 
 @jax.jit
-def _gram_left_step(env, root_site):
+def _gram_left_step(env, root_site, w0=1.0):
     nxt = {}
     for (l, r), core in root_site.items():
         if l not in env:
             continue
-        tmp = bt.contract('ac,cid->aid', env[l], core)
+        w_core = core.at[:, 0, :].multiply(w0)
+        tmp = bt.contract('ac,cid->aid', env[l], w_core)
         val = bt.contract('aib,aid->bd', core.conj(), tmp)
         nxt[r] = nxt[r] + val if r in nxt else val
     return nxt
 
 
 @jax.jit
-def _gram_right_step(env, root_site):
+def _gram_right_step(env, root_site, w0=1.0):
     nxt = {}
     for (l, r), core in root_site.items():
         if r not in env:
             continue
-        tmp = bt.contract('aib,bd->aid', core, env[r])
+        w_core = core.at[:, 0, :].multiply(w0)
+        tmp = bt.contract('aib,bd->aid', w_core, env[r])
         val = bt.contract('aid,cid->ac', tmp, core.conj())
         nxt[l] = nxt[l] + val if l in nxt else val
     return nxt
@@ -1244,15 +1246,20 @@ def _gram_site(root_site, el_site, er_site, pad_bond):
     return jnp.pad(g, ((0, extra), (0, extra))), vac_act
 
 
-def root_grams(roots, pad_bond, return_active=False):
+def root_grams(roots, pad_bond, return_active=False, arms=None):
     n = len(roots)
+    w0s = (
+        tuple(jnp.asarray(1.0, dtype=jnp.float64) for _ in range(n))
+        if arms is None else
+        tuple(jnp.sum(jnp.abs(a[0][0]) ** 2) if len(a) > 0 else jnp.asarray(1.0, dtype=jnp.float64) for a in arms)
+    )
     left_env = [{0: jnp.ones((1, 1), dtype=jnp.float64)}]
     for s in range(n - 1):
-        left_env.append(_gram_left_step(left_env[-1], roots[s]))
+        left_env.append(_gram_left_step(left_env[-1], roots[s], w0s[s]))
     right_env = [None] * n
     right_env[-1] = {3: jnp.ones((1, 1), dtype=jnp.float64)}
     for s in range(n - 1, 0, -1):
-        right_env[s - 1] = _gram_right_step(right_env[s], roots[s])
+        right_env[s - 1] = _gram_right_step(right_env[s], roots[s], w0s[s])
     grams, active_vacs = [], []
     for s in range(n):
         g, va = _gram_site(roots[s], left_env[s], right_env[s], pad_bond)
@@ -1429,7 +1436,7 @@ def build_future(
                     exact='e0', back_bundle=g_back, arm_transfers=arm_transfers,
                 )
                 st[0] = roots
-                grams = root_grams(roots, dual_arm_rank)
+                grams = root_grams(roots, dual_arm_rank, arms=arms)
                 for site in range(n_sites):
                     if mode_counts[site] > 0:
                         padded = bt.pad_chain(arms[site], dual_arm_rank)

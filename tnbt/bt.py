@@ -132,7 +132,7 @@ def svd_right(matrix, cap=math.inf):
 
 
 def svd_left_basis(matrix, cap=math.inf):
-    """Leading `min(cap, m, n)` orthonormal left singular vectors (QR-SVD on CPU, JW-eigh on GPU)."""
+    """Leading `min(cap, m, n)` orthonormal left singular vectors (ordered by singular value)."""
     rows, columns = matrix.shape
     rank = min(cap, rows, columns)
     if rank == 0:
@@ -140,7 +140,7 @@ def svd_left_basis(matrix, cap=math.inf):
     if jax.default_backend() == 'cpu':
         u, _, _ = lax.linalg.svd(matrix, full_matrices=False, algorithm=lax.linalg.SvdAlgorithm.QR)
         return u[:, :rank]
-    _, right = svd_right(matrix.T.conj(), cap=rank)
+    _, right = _svd_right_jw(matrix.T.conj(), rank)
     return right.T.conj()
 
 
@@ -161,7 +161,7 @@ def _weighted_frame(active, weight, kept):
         u_obs, s_obs, _ = lax.linalg.svd(seen, full_matrices=False, algorithm=lax.linalg.SvdAlgorithm.QR)
     else:
         u_obs, s_obs, _ = lax.linalg.svd(seen, full_matrices=False)
-    tol = 1e-13 * jnp.maximum(s_obs[0], jnp.linalg.norm(active) * jnp.linalg.norm(weight))
+    tol = 1e-13 * jnp.maximum(s_obs[0], jnp.linalg.norm(jnp.abs(active) @ jnp.abs(weight).T))
     obs_mask = s_obs > tol
 
     def _with_null(_):
@@ -247,33 +247,49 @@ def cut(matrix, cap=16, *, exact=None, weight=None, pad=False):
 
     exact = jnp.asarray(exact, dtype=dtype)
     if exact.ndim == 1:
-        vnorm = jnp.linalg.norm(exact)
-        has_v = vnorm > 1e-30
-        vhat = jnp.where(has_v, exact / jnp.where(has_v, vnorm, 1.0),
-                         jnp.zeros_like(exact).at[0].set(1.0))
-        e0 = jnp.zeros_like(vhat).at[0].set(1.0)
-        v0 = vhat[0]
-        abs_v0 = jnp.abs(v0)
-        ph = jnp.where(abs_v0 > 1e-30, v0 / jnp.where(abs_v0 > 1e-30, abs_v0, 1.0), 1.0)
-        u = vhat + ph * e0
-        tau = 2.0 / jnp.vdot(u, u).real
-        m_rot = -ph * (matrix - tau * jnp.outer(matrix @ u, u.conj()))
-        w_rot = (None if weight is None else
-                 -ph * (weight - tau * jnp.outer(weight @ u, u.conj())))
-        left, q_rot = cut(m_rot, cap=cap, exact='e0', weight=w_rot, pad=pad)
-        q = -ph.conj() * (q_rot - tau * jnp.outer(q_rot @ u, u.conj()))
-        return left, q
+        vmax = jnp.max(jnp.abs(exact))
+        has_v = vmax > 0.0
+
+        def _with_1d(_):
+            v_sc = jnp.where(has_v, exact / jnp.where(has_v, vmax, 1.0), 0.0)
+            vnorm = jnp.linalg.norm(v_sc)
+            vhat = jnp.where(has_v, v_sc / jnp.where(has_v, vnorm, 1.0),
+                             jnp.zeros_like(exact).at[0].set(1.0))
+            e0 = jnp.zeros_like(vhat).at[0].set(1.0)
+            v0 = vhat[0]
+            abs_v0 = jnp.abs(v0)
+            ph = jnp.where(abs_v0 > 0.0, v0 / jnp.where(abs_v0 > 0.0, abs_v0, 1.0), 1.0)
+            u = vhat + ph * e0
+            tau = 2.0 / jnp.vdot(u, u).real
+            m_rot = -ph * (matrix - tau * jnp.outer(matrix @ u, u.conj()))
+            w_rot = (None if weight is None else
+                     -ph * (weight - tau * jnp.outer(weight @ u, u.conj())))
+            left, q_rot = cut(m_rot, cap=cap, exact='e0', weight=w_rot, pad=pad)
+            q = -ph.conj() * (q_rot - tau * jnp.outer(q_rot @ u, u.conj()))
+            return left, q
+
+        def _without_1d(_):
+            left, basis = _cut_unconstrained(matrix, cap, weight)
+            return _pad_cut_factors(left, basis, cap) if pad else (left, basis)
+
+        if not isinstance(has_v, jax.core.Tracer):
+            return _with_1d(None) if bool(has_v) else _without_1d(None)
+        if pad or min(cap, rows + 1, columns) == min(cap, rows, columns):
+            return lax.cond(has_v, _with_1d, _without_1d, None)
+        return _with_1d(None)
 
     if exact.ndim == 2:
         p = exact.shape[0]
         if p == 0:
             left, basis = _cut_unconstrained(matrix, cap, weight)
             return _pad_cut_factors(left, basis, cap) if pad else (left, basis)
-        row_norms = jnp.linalg.norm(exact, axis=1, keepdims=True)
-        exact_n = jnp.where(row_norms > 0.0, exact / jnp.where(row_norms > 0.0, row_norms, 1.0), 0.0)
+        rmax = jnp.max(jnp.abs(exact), axis=1, keepdims=True)
+        has_r = rmax > 0.0
+        exact_sc = jnp.where(has_r, exact / jnp.where(has_r, rmax, 1.0), 0.0)
+        row_norms = jnp.linalg.norm(exact_sc, axis=1, keepdims=True)
+        exact_n = jnp.where(has_r, exact_sc / jnp.where(has_r, row_norms, 1.0), 0.0)
         _, sv_ex, vh_ex = lax.linalg.svd(exact_n, full_matrices=False, algorithm=lax.linalg.SvdAlgorithm.QR)
-        tol_ex = 1e-13 * jnp.maximum(sv_ex[0], 1e-30)
-        mask = sv_ex > tol_ex
+        mask = (sv_ex > 1e-13 * sv_ex[0]) & (sv_ex > 0.0)
         if not isinstance(sv_ex, jax.core.Tracer):
             k_ex = int(jnp.sum(mask))
             if k_ex == 0:
@@ -306,8 +322,11 @@ def cut(matrix, cap=16, *, exact=None, weight=None, pad=False):
         k_ex = jnp.sum(mask)
         rem_cap = jnp.maximum(cap - k_ex, 0)
         if weight is None:
-            _, right_p = svd_right(m_perp, cap)
-            right_p = right_p @ p_perp
+            if jax.default_backend() == 'cpu':
+                _, _, vh_p = lax.linalg.svd(m_perp, full_matrices=False, algorithm=lax.linalg.SvdAlgorithm.QR)
+            else:
+                _, _, vh_p = lax.linalg.svd(m_perp, full_matrices=False)
+            right_p = vh_p[:min(cap, vh_p.shape[0])] @ p_perp
             m_approx = None
         else:
             w_perp = weight @ p_perp

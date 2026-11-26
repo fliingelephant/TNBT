@@ -122,7 +122,7 @@ def test_manybody_ising_global_trace_exact():
     mpo_a = comb_pauli.build_ising_mpo(4, 0.5, 1.0, adjoint=True)
     _, _, info = solve_manybody(
         mpo_f, mpo_a, comb_pauli.all_polarized_roots(4), 1.2, 0.2,
-        bath=dict(omega=om, gamma=gm, c=cv, nfs=[3, 2]),
+        bath=dict(omega=om, gamma=gm, c=cv, nfs=[3, 2], eig_vals=(-1.0, +1.0)),
         observe=comb_pauli.observe_ising,
         arm_rank=4, back_rank=6, observability='trace', arm_krylov_dim=14, n_substeps=3,
     )

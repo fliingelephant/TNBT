@@ -818,9 +818,11 @@ def solve_manybody(
     built = None
     site_params, shared_bath = None, True
     if is_coupled:
+        if 'eig_vals' not in bath:
+            raise ValueError("Coupled bath dict must specify explicit 'eig_vals' (e.g. (0.0, 1.0) or (-1.0, +1.0)).")
         built = bath_mod.build_coupled_mpos(
             bath['omega'], bath['gamma'], bath['c'], bath['nfs'],
-            eig_vals=bath.get('eig_vals', (-1.0, +1.0)),
+            eig_vals=bath['eig_vals'],
             gamma_up=bath.get('gamma_up'),
             basis=bath.get('basis', 'fock'),
             n_bars=bath.get('n_bars'),

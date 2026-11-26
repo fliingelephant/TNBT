@@ -695,3 +695,120 @@ def test_spectroscopy_explicit_pilot_controls_and_distinct_dipoles():
     )
     for k in ('R1', 'R2', 'R3', 'R4', 'R5', 'R6'):
         assert float(np.max(np.abs(r_bt[k] - r_ref[k]))) < 1e-10
+
+
+def test_codex_audit_7_fixes():
+    """Regression suite for all 7 numerical/algebraic bugs caught in the independent audit."""
+    import pytest
+    from tnbt.tn import arm as arm_ops
+
+    # 1. `strip_global_identity` projects out physical I_S^{otimes N} x I_B^{otimes N} on non-e0 dual arms (Fock)
+    n = 2
+    bb = dict(freq=[120.0], rate=[0.0], hr=[0.0], temp=[0.0])
+    raw, shared = bath.normalize_bath(bb, n)
+    params = [bath.bath_parameters(x) for x in raw]
+    adj = comb_pauli.build_superradiance_mpo(n, 0.0, gamma_loc=0.15, adjoint=True)
+    # Capture pre/post strip snapshots on dual Fock evolution (zero coupling => zero bath memory)
+    snaps = []
+    orig_strip = comb_pauli.strip_global_identity
+    def _rec_strip(roots, arms=None, id_vecs=None):
+        out = orig_strip(roots, arms=arms, id_vecs=id_vecs)
+        if arms is not None and roots[0].shape[2] > 1:
+            snaps.append(([np.asarray(r) for r in out], [np.asarray(a[0][:, :, 0]) for a in arms]))
+        return out
+    comb_pauli.strip_global_identity = _rec_strip
+    try:
+        comb_pauli.build_future(
+            n, adj, params, shared, 1.0, basis='fock', degree=2,
+            observables=[comb_pauli.sum_sz_roots(n)], dual_back_rank=6, dual_arm_rank=4,
+            bundle_rank=4, backbone_bundle_rank=4, max_lags=1, stop_tol=0.0,
+        )
+    finally:
+        comb_pauli.strip_global_identity = orig_strip
+    assert len(snaps) >= 1
+    for out_r, ar in snaps:
+        l_blk = np.einsum('ib,ip->pb', out_r[0][0, 0, :, :], ar[0])
+        r_blk = np.einsum('bi,ip->bp', out_r[1][:, 0, :, 0], ar[1])
+        data = l_blk @ r_blk
+        assert abs(float(data[0, 0])) < 1e-13
+        data[0, 0] = 0.0
+        assert float(np.linalg.norm(data)) < 1e-13
+
+    # 2. `root_grams` honors root row-0 arm norm w0 on WH / coupled sibling sites
+    t_wh = np.asarray(bath.wh_trace_vector(4))
+    d_wh = len(t_wh)
+    u_wh = t_wh / np.linalg.norm(t_wh)
+    b_wh = np.eye(d_wh)[1]
+    b_wh = b_wh - u_wh * (b_wh @ u_wh)
+    b_wh /= np.linalg.norm(b_wh)
+    cen, aa, _ = arm_ops._align_root_covector(
+        (jnp.asarray(np.stack((u_wh, b_wh))),), jnp.eye(d_wh)[:, :, None], jnp.asarray(t_wh),
+    )
+    l_root = jnp.zeros((1, 4, d_wh, 2)).at[0, 0, :, :].set(cen[0].T)
+    r_root = jnp.zeros((2, 4, 2, 1)).at[:, 0, :, 0].set(jnp.eye(2))
+    w0 = jnp.sum(jnp.abs(aa[0]) ** 2)
+    g_w0 = np.array(comb_pauli.root_grams((l_root, r_root), d_wh, arm_w0=(w0, jnp.asarray(1.0)))[0][1][:2, :2])
+    g_w0 /= np.trace(g_w0)
+    phys = np.asarray(cen[0]) @ np.asarray(aa)[:, :, 0]
+    g_ref = phys.conj() @ phys.T
+    g_ref /= np.trace(g_ref)
+    assert float(np.max(np.abs(g_w0 - g_ref))) < 1e-13
+
+    # 3. `build_exciton_mpo` preserves Tr(H) (1-site +X rotates to +Y in pi/(2*eps))
+    eps = 100.0
+    dt_q = np.pi / (2.0 * eps * bath.CM_TO_RAD_FS)
+    h1 = np.array([[eps]], dtype=np.float64)
+    _, v_q, _ = solve_manybody(
+        comb_pauli.build_exciton_mpo(h1), comb_pauli.build_exciton_mpo(h1, adjoint=True),
+        comb_pauli.all_polarized_roots(1, 'x'), dt_q, dt_q,
+        observe=lambda f: f[0][0, 1:, 0] / comb_pauli.pauli_alpha(1),
+        observability='trace', back_rank=4, k_exp=0,
+    )
+    assert float(np.linalg.norm(np.asarray(v_q[-1]) - np.array([0.0, 1.0, 0.0]))) < 1e-10
+
+    # 4. Scale-invariant `_weighted_frame`, 1D `exact`, and `comb_pauli` observable normalization
+    m_sc = jnp.diag(jnp.array([1.0, 1.0, 2.0, 3.0]))
+    w_sc = jnp.array([[0.0, 1.0, 0.0, 0.0]])
+    diag_sc = jnp.array([1.0, 2.0 ** -24, 2.0 ** 24, 1.0])
+    l_sc, r_sc = bt.cut(m_sc * diag_sc, cap=2, exact='e0', weight=w_sc / diag_sc)
+    assert float(jnp.linalg.norm((m_sc * diag_sc - l_sc @ r_sc) @ (w_sc / diag_sc).T)) < 1e-13
+    l_1d, r_1d = bt.cut(jnp.diag(jnp.array([1.0, 10.0])), cap=1, exact=jnp.array([0.0, 1e-31]))
+    assert float(jnp.max(jnp.abs(jnp.diag(l_1d @ r_1d) - jnp.array([0.0, 10.0])))) < 1e-13
+    # Zero 1D exact drops constraint (matches exact=None in eager & JIT); tiny 2D exact row survives 1e-200
+    for fn in (bt.cut, jax.jit(bt.cut, static_argnames=('cap', 'pad'))):
+        l_z0, r_z0 = fn(jnp.diag(jnp.array([1.0, 10.0])), cap=1, exact=jnp.zeros(2))
+        assert float(jnp.max(jnp.abs(jnp.diag(l_z0 @ r_z0) - jnp.array([0.0, 10.0])))) < 1e-13
+        l_2t, r_2t = fn(jnp.diag(jnp.array([1.0, 10.0])), cap=1, exact=jnp.array([[1e-200, 0.0]]))
+        assert float(jnp.max(jnp.abs(jnp.diag(l_2t @ r_2t) - jnp.array([1.0, 0.0])))) < 1e-13
+    adj2 = comb_pauli.build_superradiance_mpo(2, 0.0, adjoint=True)
+    x_tiny = np.array([[0.0, 1.0], [1.0, 0.0]]) * 1e-31
+    fut_tiny = comb_pauli.build_future(
+        2, adj2, None, True, 1.0, observables=[comb_pauli.sum_local_observable_roots(2, x_tiny)],
+        max_lags=2, stop_tol=0.0, arm_bt=False, backbone_bt=True, backbone_bundle_rank=4,
+    )
+    assert fut_tiny['back_bundle'] is not None and fut_tiny['info']['lags_used'] == [2]
+
+    # 5. `jax.jit(bt.cut)` 2D `exact` ranks singular values identically to eager mode
+    m_2d = jnp.array([[1.0, 1.0, 0.0], [0.0, 0.0, 10.0]])
+    e_2d = jnp.array([[1.0, 0.0, 0.0]])
+    l_eg, r_eg = bt.cut(m_2d, cap=2, exact=e_2d)
+    l_jt, r_jt = jax.jit(bt.cut, static_argnames=('cap', 'pad'))(m_2d, cap=2, exact=e_2d)
+    assert abs(float(jnp.linalg.norm(m_2d - l_eg @ r_eg)) - 1.0) < 1e-13
+    assert abs(float(jnp.linalg.norm(m_2d - l_jt @ r_jt)) - 1.0) < 1e-13
+
+    # 6. Coupled bath in `solve_manybody` requires explicit `eig_vals`
+    with pytest.raises(ValueError, match='eig_vals'):
+        solve_manybody(
+            comb_pauli.build_ising_mpo(1, 0.0, 0.5),
+            comb_pauli.build_ising_mpo(1, 0.0, 0.5, adjoint=True),
+            comb_pauli.all_polarized_roots(1), 0.2, 0.2,
+            bath=dict(omega=[[1.0]], gamma=[[0.2]], c=[0.1], nfs=[2]),
+            observability='trace',
+        )
+
+    # 7. `bath.paired_rational_gates` rejects mismatched `degrees` length
+    with pytest.raises(ValueError, match='degrees'):
+        bath.paired_rational_gates(
+            np.array([-0.1 + 1j, -0.1 - 1j, -0.2 + 2j, -0.2 - 2j]),
+            [1.0, 0.5, 0.2, 0.1], 1.0, [2],
+        )

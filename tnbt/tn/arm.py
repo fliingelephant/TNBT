@@ -554,24 +554,45 @@ def _evolve_one_site(core, el, w_site, er, dt, krylov_dim=10):
 
 
 @partial(jax.jit, static_argnames=('cap',))
-def _split_lr(theta, trace_vec_l, t_left, trace_vec_r, t_right, cap):
+def _split_lr(theta, trace_vec_l, t_left, trace_vec_r, t_right, cap,
+              b_tensor=None, head=None, transfer=None):
     al, p1, p2, ar = theta.shape
     mat = theta.reshape(al * p1, p2 * ar)
-    if trace_vec_l is None and trace_vec_r is None:
-        us_t, vh_t = bt.cut(mat.T.conj(), cap, exact=None)
-        u_l, sv_r = vh_t.T.conj(), us_t.T.conj()
+    t_col = (None if (trace_vec_r is None or t_right is None)
+             else jnp.outer(trace_vec_r.astype(theta.dtype), t_right).reshape(-1))
+    if b_tensor is not None:
+        reading = jnp.einsum('lpk,kr->lpr', b_tensor.astype(theta.dtype), transfer)
+        weight = head.astype(theta.dtype) @ reading.reshape(reading.shape[0], p2 * ar)
+    else:
+        weight = None
+    if t_left is None:
+        if t_col is None and weight is None:
+            us_t, vh_t = bt.cut(mat.T.conj(), cap, exact=None)
+            u_l, sv_r = vh_t.T.conj(), us_t.T.conj()
+        else:
+            left, right = bt.cut(mat, cap, exact=t_col, weight=weight)
+            q_l, r_l = bt.qr(left)
+            u_l, sv_r = q_l, r_l @ right
         return u_l.reshape(al, p1, u_l.shape[1]), sv_r.reshape(sv_r.shape[0], p2, ar), None
-    if t_left is not None:
-        t_row = jnp.outer(t_left, trace_vec_l.astype(theta.dtype)).reshape(-1)
-        us_t, vh_t = bt.cut(mat.T.conj(), cap, exact=t_row.conj())
-        u_l, sv_r = vh_t.T.conj(), us_t.T.conj()
-        next_t_l = u_l.T @ t_row
-        return u_l.reshape(al, p1, u_l.shape[1]), sv_r.reshape(sv_r.shape[0], p2, ar), next_t_l
-    t_col = jnp.outer(trace_vec_r.astype(theta.dtype), t_right).reshape(-1)
-    left, right = bt.cut(mat, cap, exact=t_col)
-    q_l, r_l = bt.qr(left)
-    sv_r = r_l @ right
-    return q_l.reshape(al, p1, q_l.shape[1]), sv_r.reshape(sv_r.shape[0], p2, ar), None
+
+    t_row = jnp.outer(t_left, trace_vec_l.astype(theta.dtype)).reshape(-1)
+    t_vec = t_row.conj()
+    tmax = jnp.max(jnp.abs(t_vec))
+    has_tr = tmax > 0.0
+    t_sc = jnp.where(has_tr, t_vec / jnp.where(has_tr, tmax, 1.0), 0.0)
+    t_n = jnp.linalg.norm(t_sc)
+    t_hat = jnp.where(has_tr, t_sc / jnp.where(has_tr, t_n, 1.0), jnp.zeros_like(t_vec).at[0].set(1.0))
+    row0 = t_hat.conj() @ mat
+    if cap == 1 or mat.shape[0] == 1:
+        u_l = t_hat[:, None]
+        sv_r = row0[None, :]
+    else:
+        mat_perp = mat - jnp.outer(t_hat, row0)
+        l_p, r_p = bt.cut(mat_perp, cap - 1, exact=t_col, weight=weight)
+        u_l, r_all = bt.qr(jnp.concatenate((t_hat[:, None], l_p), axis=1))
+        sv_r = jnp.outer(r_all[:, 0], row0) + r_all[:, 1:] @ r_p
+    next_t_l = u_l.T @ t_row
+    return u_l.reshape(al, p1, u_l.shape[1]), sv_r.reshape(sv_r.shape[0], p2, ar), next_t_l
 
 
 @partial(jax.jit, static_argnames=('cap',))
@@ -659,6 +680,12 @@ def _tdvp2_branch(psi, mpo, trace_vecs, dt, cap=16, krylov_dim=10,
         t_rights[m - 1] = jnp.ones((1,), dtype=dtype)
         for j in range(m - 1, 0, -1):
             t_rights[j - 1] = jnp.einsum('apb,p,b->a', psi[j], trace_vecs[j].astype(dtype), t_rights[j])
+    tr_rights = [None] * m
+    if weighted:
+        tr_rights[m - 1] = jnp.ones((bundle[-1].shape[-1], 1), dtype=dtype)
+        for j in range(m - 1, 0, -1):
+            reading = jnp.einsum('lpk,kr->lpr', bundle[j].astype(dtype), tr_rights[j])
+            tr_rights[j - 1] = jnp.einsum('lpr,spr->ls', reading, psi[j].conj())
 
     r_q = psi[0].shape[0]
     if not has_trace:
@@ -676,6 +703,9 @@ def _tdvp2_branch(psi, mpo, trace_vecs, dt, cap=16, krylov_dim=10,
             trace_vecs[j + 1] if has_trace else None,
             t_rights[j + 1] if has_trace else None,
             cap,
+            b_tensor=(bundle[j + 1] if weighted else None),
+            head=(heads[j + 1] if weighted else None),
+            transfer=(tr_rights[j + 1] if weighted else None),
         )
 
     def _split_rl_hook(j, theta, state):

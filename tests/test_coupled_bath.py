@@ -129,6 +129,39 @@ def test_manybody_ising_global_trace_exact():
     assert info['max_tr_err'] < 1e-12
 
 
+def test_coupled_idtr_fock_twosided_lr_bt_advantage_and_exact_trace():
+    """Two-sided L->R TDVP2 split preserves exact global trace (<1e-13) and yields strong BT advantage on IdTr Fock."""
+    omega = np.array(
+        [[0.5, 0.18, 0.0, 0.0], [0.18, 0.9, 0.15, 0.0],
+         [0.0, 0.15, 1.4, 0.12], [0.0, 0.0, 0.12, 2.0]],
+        dtype=np.complex128,
+    )
+    ell = np.array([[0.22, 0.18, 0.12, 0.08]], dtype=np.complex128)
+    gamma = ell.conj().T @ ell + np.diag([0.08, 0.06, 0.05, 0.04])
+    c_vec = np.array([0.28, -0.18, 0.12, -0.07], dtype=np.complex128)
+    cbath = dict(omega=omega, gamma=gamma, c=c_vec, nfs=(3, 3, 2, 2), eig_vals=(-1.0, +1.0))
+    mpo_f = comb_pauli.build_ising_mpo(2, 0.7, 0.5, h_z=0.15, adjoint=False)
+    mpo_a = comb_pauli.build_ising_mpo(2, 0.7, 0.5, h_z=0.15, adjoint=True)
+    init2 = comb_pauli.all_polarized_roots(2)
+    obs2 = [comb_pauli.sum_sz_roots(2), comb_pauli.nn_sz_sz_roots(2)]
+
+    _, (_, _, _, mz_ref, czz_ref, _), _ = solve_manybody(
+        mpo_f, mpo_a, init2, t_max=1.5, step=0.15, bath=cbath,
+        observe=comb_pauli.observe_ising, arm_rank=24, back_rank=16, observability='trace',
+    )
+    errs, trs = {}, {}
+    for mode in ('none', 'trace', 'full'):
+        _, (_, _, _, mz, czz, _), info = solve_manybody(
+            mpo_f, mpo_a, init2, t_max=1.5, step=0.15, bath=cbath,
+            observables=(obs2 if mode == 'full' else None),
+            observe=comb_pauli.observe_ising, arm_rank=4, back_rank=16, observability=mode, max_lags=10,
+        )
+        errs[mode] = max(float(np.max(np.abs(mz - mz_ref))), float(np.max(np.abs(czz - czz_ref))))
+        trs[mode] = info['max_tr_err']
+    assert trs['trace'] < 1e-13 and trs['full'] < 1e-13
+    assert errs['full'] < 0.2 * errs['trace'] and errs['full'] < 0.3 * errs['none']
+
+
 def test_brownian_pair_gate_exact_and_contractive():
     w0, gam, g0, temp, dt = 1.0 / 3.0, 0.2, np.sqrt(1.0 / 3.0), 1.0, 0.1
     n_b = 1.0 / np.expm1(w0 / temp)

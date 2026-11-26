@@ -137,6 +137,9 @@ def svd_left_basis(matrix, cap=math.inf):
     rank = min(cap, rows, columns)
     if rank == 0:
         return jnp.zeros((rows, 0), dtype=matrix.dtype)
+    if columns > 2 * rows:
+        _, r_t = qr(matrix.conj().T)
+        matrix = r_t.conj().T
     if jax.default_backend() == 'cpu':
         u, _, _ = lax.linalg.svd(matrix, full_matrices=False, algorithm=lax.linalg.SvdAlgorithm.QR)
         return u[:, :rank]
@@ -157,11 +160,17 @@ def _weighted_frame(active, weight, kept):
     seen = active @ weight.conj().T
     if seen.shape[1] == 0:
         return svd_left_basis(active, cap=kept)
-    if jax.default_backend() == 'cpu':
-        u_obs, s_obs, _ = lax.linalg.svd(seen, full_matrices=False, algorithm=lax.linalg.SvdAlgorithm.QR)
+    bound = jnp.linalg.norm(jnp.abs(active) @ jnp.abs(weight).T)
+    if seen.shape[1] > 2 * seen.shape[0]:
+        _, r_seen = qr(seen.conj().T)
+        svd_in = r_seen.conj().T
     else:
-        u_obs, s_obs, _ = lax.linalg.svd(seen, full_matrices=False)
-    tol = 1e-13 * jnp.maximum(s_obs[0], jnp.linalg.norm(jnp.abs(active) @ jnp.abs(weight).T))
+        svd_in = seen
+    if jax.default_backend() == 'cpu':
+        u_obs, s_obs, _ = lax.linalg.svd(svd_in, full_matrices=False, algorithm=lax.linalg.SvdAlgorithm.QR)
+    else:
+        u_obs, s_obs, _ = lax.linalg.svd(svd_in, full_matrices=False)
+    tol = 1e-13 * jnp.maximum(s_obs[0], bound)
     obs_mask = s_obs > tol
 
     def _with_null(_):
@@ -352,6 +361,106 @@ def cut(matrix, cap=16, *, exact=None, weight=None, pad=False):
     raise ValueError(f'exact must be None, "e0", 1D covector, or 2D (p, cols); got ndim={exact.ndim}.')
 
 
+def cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False):
+    """Golub-Hoffman-Stewart optimal rank-<=cap cut `M ~= L Q` preserving `(L Q) t == M t`.
+
+    Guarantees `Q Q^H == I` and `Q t == tau e_0` (`tau >= 0` real) without forcing `t in row(Q)`.
+    Minimizes `||(M - L Q) W^H||_F` (or `||M - L Q||_F` when `weight is None`).
+    When `M t == 0` (or `t == 0`), uses all `cap` directions with `tau == 0`.
+    """
+    rows, columns = matrix.shape
+    dtype = jnp.result_type(matrix, covector)
+    if weight is not None:
+        dtype = jnp.result_type(dtype, weight)
+    matrix = jnp.asarray(matrix, dtype=dtype)
+    covector = jnp.asarray(covector, dtype=dtype)
+    if weight is not None:
+        weight = jnp.asarray(weight, dtype=dtype)
+
+    tmax = jnp.max(jnp.abs(covector))
+    has_t = tmax > 0.0
+    t_sc = jnp.where(has_t, covector / jnp.where(has_t, tmax, 1.0), 0.0)
+    t_sc_n = jnp.linalg.norm(t_sc)
+    t_norm = jnp.where(has_t, tmax * t_sc_n, 0.0)
+    e0 = jnp.zeros((columns,), dtype=dtype).at[0].set(1.0)
+    that = jnp.where(has_t, t_sc / jnp.where(has_t, t_sc_n, 1.0), e0)
+    v0_t = that[0]
+    abs_v0 = jnp.abs(v0_t)
+    ph = jnp.where(abs_v0 > 0.0, v0_t / jnp.where(abs_v0 > 0.0, abs_v0, 1.0), 1.0)
+    u = that + ph * e0
+    u_n2 = jnp.vdot(u, u).real
+    hh_tau = jnp.where(u_n2 > 0.0, 2.0 / jnp.where(u_n2 > 0.0, u_n2, 1.0), 0.0)
+
+    def _reflect_cols(arr):
+        return -ph * (arr - hh_tau * jnp.outer(arr @ u, u.conj()))
+
+    def _reflect_back(arr):
+        return -ph.conj() * (arr - hh_tau * jnp.outer(arr @ u, u.conj()))
+
+    k_out = min(cap, rows, columns)
+    if k_out == 0:
+        left = jnp.zeros((rows, 0), dtype=dtype)
+        basis = jnp.zeros((0, columns), dtype=dtype)
+        tau0 = jnp.asarray(0.0, dtype=jnp.float64)
+        return (*_pad_cut_factors(left, basis, cap), tau0) if pad else (left, basis, tau0)
+
+    if columns <= min(cap, rows):
+        eye_c = jnp.eye(columns, dtype=dtype)
+        left, basis, tau = lax.cond(
+            has_t,
+            lambda _: (_reflect_cols(matrix), _reflect_back(eye_c), t_norm.astype(jnp.float64)),
+            lambda _: (matrix, eye_c, jnp.asarray(0.0, dtype=jnp.float64)),
+            None,
+        )
+        return (*_pad_cut_factors(left, basis, cap), tau) if pad else (left, basis, tau)
+
+    m_rot = _reflect_cols(matrix)
+    w_rot = None if weight is None else _reflect_cols(weight)
+    w_sub = None if w_rot is None else w_rot[:, 1:]
+    m0 = m_rot[:, 0]
+    m0_n = jnp.linalg.norm(m0)
+    has_m0 = has_t & (m0_n > 0.0)
+
+    def _with_m0(_):
+        safe_m0 = jnp.where(m0_n > 0.0, m0_n, 1.0)
+        u0 = jnp.where(m0_n > 0.0, m0 / safe_m0, 0.0)
+        v0 = m_rot.conj().T @ u0
+        m_perp = m_rot - jnp.outer(u0, v0.conj())
+        k_sub = k_out - 1
+        if k_sub == 0:
+            l_sub = jnp.zeros((rows, 0), dtype=dtype)
+            v_sub = jnp.zeros((0, columns - 1), dtype=dtype)
+        else:
+            l_sub, v_sub = _cut_unconstrained(m_perp[:, 1:], k_sub, w_sub)
+        v0_tail = v0[1:]
+        r0_tail = v0_tail - v_sub.conj().T @ (v_sub @ v0_tail)
+        r0_tail = r0_tail - v_sub.conj().T @ (v_sub @ r0_tail)
+        r0 = jnp.concatenate((m0_n[None].astype(dtype), r0_tail))
+        r0_n = jnp.linalg.norm(r0)
+        q0 = jnp.where(r0_n > 0.0, r0 / jnp.where(r0_n > 0.0, r0_n, 1.0), e0)
+        tau_val = (q0[0].real * t_norm).astype(jnp.float64)
+        q_rot = jnp.vstack((q0.conj()[None, :], jnp.pad(v_sub, ((0, 0), (1, 0)))))
+        l_mat = jnp.concatenate(((r0_n * u0)[:, None], jnp.outer(u0, (v_sub @ v0_tail).conj()) + l_sub), axis=1)
+        return l_mat, _reflect_back(q_rot), tau_val
+
+    def _without_m0(_):
+        l_sub, v_sub = _cut_unconstrained(m_rot[:, 1:], k_out, w_sub)
+        q_rot = jnp.pad(v_sub, ((0, 0), (1, 0)))
+        return l_sub, _reflect_back(q_rot), jnp.asarray(0.0, dtype=jnp.float64)
+
+    def _unconstrained(_):
+        l_u, q_u = _cut_unconstrained(matrix, k_out, weight)
+        return l_u, q_u, jnp.asarray(0.0, dtype=jnp.float64)
+
+    left, basis, tau = lax.cond(
+        has_t,
+        lambda _: lax.cond(has_m0, _with_m0, _without_m0, None),
+        _unconstrained,
+        None,
+    )
+    return (*_pad_cut_factors(left, basis, cap), tau) if pad else (left, basis, tau)
+
+
 # ---------------------------------------------------------------------------
 # 2. Universal local leg basis/metric, intrinsic adjoint, and leg pullback
 # ---------------------------------------------------------------------------
@@ -485,17 +594,17 @@ def pullback_leg(tensor, metric, axis=-1, *, adjoint_guide=False):
 # ---------------------------------------------------------------------------
 
 def build_observability(run_pass, *, observability='full', dual_iters=0):
-    """Unified observability builder `P <-> Q` for `'none'`, `'trace'`, or `'full'`.
+    """Unified observability builder `P <-> Q` for `'none'`, `'trace_only'`, or `'full'`.
 
-    - `'none'`: plain SVD (`Q = empty`).
-    - `'trace'`: zero-lag trace-only BT (`Q = {I}`, no future pass needed).
+    - `'none'`: plain physical-metric SVD (`Q = empty`).
+    - `'trace_only'`: zero-lag trace-only BT (`Q = {I}`, no future pass needed).
     - `'full'`: runs `dual_iters == 0` one-shot backward `Q`, or `dual_iters >= 1`
       symmetric primal-dual fixed-point iterations `P^(k) <-> Q^(k+1)`.
     """
-    if observability in ('none', 'trace'):
+    if observability in ('none', 'trace_only'):
         return dict(bundles=None, back_bundle=None, info=dict(observability=observability, dual_iters=0))
     if observability != 'full':
-        raise ValueError(f"observability must be 'none', 'trace', or 'full', got {observability!r}.")
+        raise ValueError(f"observability must be 'none', 'trace_only', or 'full', got {observability!r}.")
     n_iters = int(dual_iters)
     if n_iters < 0:
         raise ValueError(f'dual_iters must be >= 0, got {dual_iters!r}.')

@@ -208,7 +208,7 @@ def test_3site_esa_and_bt_advantage():
              hr=[0.12, 0.10, 0.08, 0.06, 0.04], temp=[300.0] * 5)
     mu = np.array([1.0, -0.7, 0.5])
     _, _, _, r_ref, _ = solve_2des(h, b, mu, 3, 2, 3, 4.0, observability='full', arm_rank=16, back_rank=16, pathways=('R1', 'R3', 'R4', 'R6'))
-    _, _, _, r_tr, _ = solve_2des(h, b, mu, 3, 2, 3, 4.0, observability='trace', arm_rank=4, back_rank=4, pathways=('R1', 'R3', 'R4', 'R6'))
+    _, _, _, r_tr, _ = solve_2des(h, b, mu, 3, 2, 3, 4.0, observability='trace_only', arm_rank=4, back_rank=4, pathways=('R1', 'R3', 'R4', 'R6'))
     _, _, _, r_bt, _ = solve_2des(h, b, mu, 3, 2, 3, 4.0, observability='full', arm_rank=4, back_rank=4, pathways=('R1', 'R3', 'R4', 'R6'))
     err_tr = max(float(np.max(np.abs(r_tr[k] - r_ref[k]))) for k in r_ref)
     err_bt = max(float(np.max(np.abs(r_bt[k] - r_ref[k]))) for k in r_ref)
@@ -265,9 +265,9 @@ def test_dodecahedron_isotropic_average():
     h2 = np.array([[0.0, 0.0], [0.0, 120.0]])
     b0 = dict(freq=[150.0], rate=[30.0], hr=[0.0], temp=[300.0])
     dips = np.array([[1.0, 0.3, -0.4], [-0.2, 0.9, 0.6]], dtype=np.float64)
-    _, _, _, r_par, _ = isotropic_2des(h2, b0, dips, 0, 0, 0, 2.0, degree=2, observability='trace', polarization='parallel', pathways=('R2',))
-    _, _, _, r_ma, _ = isotropic_2des(h2, b0, dips, 0, 0, 0, 2.0, degree=2, observability='trace', polarization='magic_angle', pathways=('R2',))
-    _, _, _, r_cr, _ = isotropic_2des(h2, b0, dips, 0, 0, 0, 2.0, degree=2, observability='trace', polarization='cross', pathways=('R2',))
+    _, _, _, r_par, _ = isotropic_2des(h2, b0, dips, 0, 0, 0, 2.0, degree=2, observability='trace_only', polarization='parallel', pathways=('R2',))
+    _, _, _, r_ma, _ = isotropic_2des(h2, b0, dips, 0, 0, 0, 2.0, degree=2, observability='trace_only', polarization='magic_angle', pathways=('R2',))
+    _, _, _, r_cr, _ = isotropic_2des(h2, b0, dips, 0, 0, 0, 2.0, degree=2, observability='trace_only', polarization='cross', pathways=('R2',))
     # For uncoupled dimer at t=0, R2(0,0,0) = sum_{a,b} <(e1.d_a)(e2.d_a)(e3.d_b)(e4.d_b)>
     d_mat = dips @ dips.T
     ex_par = sum(d_mat[a, a] * d_mat[b, b] + 2.0 * d_mat[a, b] ** 2 for a in range(2) for b in range(2)) / 15.0
@@ -284,10 +284,10 @@ def test_spectroscopy_wh_amplitude_monomer_complex_h_and_dark_state_cbe():
     h2 = np.array([[0.0, 0.0], [0.0, 0.0]])
     b_zero = dict(freq=[150.0], rate=[30.0], hr=[0.0], temp=[300.0])
     mu = np.array([1.0, 0.0])
-    _, c_wh, _ = linear_absorption(h2, b_zero, mu, 1, 2.0, degree=2, basis='wh', observability='trace')
+    _, c_wh, _ = linear_absorption(h2, b_zero, mu, 1, 2.0, degree=2, basis='wh', observability='trace_only')
     assert abs(c_wh[0] - 1.0) < 1e-13
-    _, _, _, r_wh_1, _ = solve_2des(h2, b_zero, mu, 1, 1, 1, 2.0, degree=2, basis='wh', observability='trace', t1_batch_size=1)
-    _, _, _, r_wh_4, _ = solve_2des(h2, b_zero, mu, 1, 1, 1, 2.0, degree=2, basis='wh', observability='trace', t1_batch_size=4)
+    _, _, _, r_wh_1, _ = solve_2des(h2, b_zero, mu, 1, 1, 1, 2.0, degree=2, basis='wh', observability='trace_only', t1_batch_size=1)
+    _, _, _, r_wh_4, _ = solve_2des(h2, b_zero, mu, 1, 1, 1, 2.0, degree=2, basis='wh', observability='trace_only', t1_batch_size=4)
     assert abs(r_wh_1['R2'][0, 0, 0] - 1.0) < 1e-13
     assert abs(r_wh_4['R2'][0, 0, 0] - 1.0) < 1e-13
     for k in r_wh_1:
@@ -295,16 +295,16 @@ def test_spectroscopy_wh_amplitude_monomer_complex_h_and_dark_state_cbe():
 
     # 2. 1-site monomer onsite phase & default 2DES (zero ESA, exact GSB/SE)
     h1 = np.array([[125.0]])
-    _, c_m, _ = linear_absorption(h1, b_zero, np.array([1.0]), 4, 2.0, frame_freq=0.0, observability='trace', degree=2)
+    _, c_m, _ = linear_absorption(h1, b_zero, np.array([1.0]), 4, 2.0, frame_freq=0.0, observability='trace_only', degree=2)
     ref_m = np.exp(-1j * 125.0 * bath.CM_TO_RAD_FS * 8.0)
     assert abs(c_m[-1] - ref_m) < 1e-12
-    _, _, _, r1_2d, _ = solve_2des(h1, b_zero, np.array([1.0]), 2, 1, 2, 2.0, frame_freq=0.0, observability='trace', degree=2)
+    _, _, _, r1_2d, _ = solve_2des(h1, b_zero, np.array([1.0]), 2, 1, 2, 2.0, frame_freq=0.0, observability='trace_only', degree=2)
     assert float(np.max(np.abs(r1_2d['R3']))) == 0.0 and float(np.max(np.abs(r1_2d['R6']))) == 0.0
     assert abs(r1_2d['R2'][0, 0, -1] - np.exp(-1j * 125.0 * bath.CM_TO_RAD_FS * 4.0)) < 1e-12
 
     # 3. Complex Hermitian H keeps imaginary hopping
     h_cx = np.array([[0.0, 170.0j], [-170.0j, 0.0]])
-    _, c_cx, _ = linear_absorption(h_cx, b_zero, np.array([1.0, 0.0]), 5, 3.0, frame_freq=0.0, observability='trace', degree=2)
+    _, c_cx, _ = linear_absorption(h_cx, b_zero, np.array([1.0, 0.0]), 5, 3.0, frame_freq=0.0, observability='trace_only', degree=2)
     assert abs(c_cx[-1] - np.cos(170.0 * bath.CM_TO_RAD_FS * 15.0)) < 1e-8
 
     # 4. 3-site dark state interference in multi-exciton CBE right-hop factor
@@ -328,9 +328,9 @@ def test_spectroscopy_wh_amplitude_monomer_complex_h_and_dark_state_cbe():
     h64 = np.zeros((64, 64), dtype=np.float64)
     b16 = dict(freq=[150.0] * 16, rate=[30.0] * 16, hr=[0.01] * 16, temp=[300.0] * 16)
     mu64 = np.zeros(64); mu64[0] = 1.0
-    _, c64, _ = linear_absorption(h64, b16, mu64, 0, 2.0, degree=6, basis='wh', observability='trace')
+    _, c64, _ = linear_absorption(h64, b16, mu64, 0, 2.0, degree=6, basis='wh', observability='trace_only')
     assert np.isfinite(c64[0]) and abs(c64[0] - 1.0) < 1e-11
-    _, c_wa, _ = linear_absorption(h2, b_zero, mu, 1, 2.0, degree=2, basis='wh_anchored', observability='trace')
+    _, c_wa, _ = linear_absorption(h2, b_zero, mu, 1, 2.0, degree=2, basis='wh_anchored', observability='trace_only')
     assert abs(c_wa[0] - 1.0) < 1e-13 and abs(c_wa[1] - c_wh[1]) < 1e-13
 
     # 7. Empty-arm heterogeneous bath [empty, bath] works in linear_absorption and solve_2des (bs=1 and bs=4)

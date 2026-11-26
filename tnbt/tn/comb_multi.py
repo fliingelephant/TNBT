@@ -272,12 +272,13 @@ def leave_arm(root, factors, centers, charges):
     return out
 
 
-def update_arm(root, arm, gates, cap=16, *, bundle=None, heads=None, exact='e0', bundle_scale=1.0):
+def update_arm(root, arm, gates, cap=16, *, bundle=None, heads=None,
+               exact='e0', bundle_scale=1.0, metric=None):
     charges = tuple(sorted({_local_charge(l, r) for l, r in root}))
     factors, centers = enter_arm(root, charges)
-    centers, updated, transfer = arm_ops.advance_gaussian_arm_complex(
+    centers, updated, transfer, _ = arm_ops.advance_gaussian_arm_complex(
         centers, arm, gates, charges, cap,
-        bundle=bundle, heads=heads, exact=exact, bundle_scale=bundle_scale,
+        bundle=bundle, heads=heads, exact=exact, bundle_scale=bundle_scale, metric=metric,
     )
     return leave_arm(root, factors, centers, charges), updated, transfer
 
@@ -891,44 +892,26 @@ def _v_split_left(cap, weighted):
 
 
 @lru_cache(maxsize=64)
-def _v_arm_ops(charges, cap, weighted, exact_mode):
+def _v_arm_ops(charges, cap, exact_mode):
     en = jax.jit(jax.vmap(lambda r: enter_arm(r, charges), in_axes=0))
     lv = jax.jit(jax.vmap(lambda r, f, c: leave_arm(r, f, c, charges), in_axes=(0, 0, 0)))
-    if exact_mode == 'vec':
-        if weighted:
-            ad = jax.jit(jax.vmap(
-                lambda c, a, g, b, h, tv, bs: arm_ops._advance_gaussian_arm_complex_jit(c, a, g, charges, cap, b, h, 'vec', tv, bs),
-                in_axes=(0, 0, None, None, None, None, None),
-            ))
-        else:
-            ad = jax.jit(jax.vmap(
-                lambda c, a, g, tv: arm_ops._advance_gaussian_arm_complex_jit(c, a, g, charges, cap, None, None, 'vec', tv, 1.0),
-                in_axes=(0, 0, None, None),
-            ))
-    elif weighted:
-        ad = jax.jit(jax.vmap(
-            lambda c, a, g, b, h, bs: arm_ops._advance_gaussian_arm_complex_jit(c, a, g, charges, cap, b, h, exact_mode, None, bs),
-            in_axes=(0, 0, None, None, None, None),
-        ))
-    else:
-        ad = jax.jit(jax.vmap(
-            lambda c, a, g: arm_ops._advance_gaussian_arm_complex_jit(c, a, g, charges, cap, None, None, exact_mode, None, 1.0),
-            in_axes=(0, 0, None),
-        ))
+    ad = jax.jit(jax.vmap(
+        lambda c, a, g, b, h, tv, bs, s_a, si_a: arm_ops._advance_gaussian_arm_complex_jit(
+            c, a, g, charges, cap, b, h, exact_mode, tv, bs, s_a, si_a,
+        ),
+        in_axes=(0, 0, None, None, None, None, None, None, None),
+    ))
     return en, ad, lv
 
 
-def update_arm_batch(root, arm, gates, cap=16, bundle=None, heads=None, *, exact='e0', bundle_scale=1.0):
+def update_arm_batch(root, arm, gates, cap=16, bundle=None, heads=None, *,
+                     exact='e0', bundle_scale=1.0, metric=None):
     charges = tuple(sorted({_local_charge(l, r) for l, r in root}))
     mode, vec = arm_ops._split_exact_arg(exact)
-    en, ad, lv = _v_arm_ops(charges, cap, bundle is not None, mode)
+    s_arr, si_arr = arm_ops._prep_arm_metric(metric, arm.shape[1])
+    en, ad, lv = _v_arm_ops(charges, cap, mode)
     factors, centers = en(root)
-    if mode == 'vec':
-        centers, updated, transfer = (ad(centers, arm, gates, bundle, heads, vec, bundle_scale)
-                                      if bundle is not None else ad(centers, arm, gates, vec))
-    else:
-        centers, updated, transfer = (ad(centers, arm, gates, bundle, heads, bundle_scale)
-                                      if bundle is not None else ad(centers, arm, gates))
+    centers, updated, transfer, _ = ad(centers, arm, gates, bundle, heads, vec, bundle_scale, s_arr, si_arr)
     return lv(root, factors, centers), updated, transfer
 
 
@@ -1049,19 +1032,16 @@ def stack_states(state_list, arm_rank=None):
 
 
 @partial(jax.jit, static_argnames=('pad_bond',))
-def _root_grams(roots, pad_bond, arm_w0=None):
-    """Exact partial-trace site-arm Gramians over orthogonal sibling arms (honoring root row-0 norm)."""
+def _root_grams(roots, pad_bond):
+    """Exact partial-trace site-arm Gramians over unit-orthonormal (`G = I`) sibling arms."""
     n = len(roots)
-    w0s = (tuple(jnp.asarray(1.0, dtype=jnp.float64) for _ in range(n))
-           if arm_w0 is None else arm_w0)
     left_env = [{(0, 0): jnp.ones((1, 1), dtype=jnp.complex128)}]
     for s in range(n - 1):
         nxt = {}
         for (l, r), core in roots[s].items():
             if l not in left_env[-1]:
                 continue
-            w_core = core.at[:, 0, :].multiply(w0s[s])
-            val = jnp.einsum('aib,aid->bd', core.conj(), jnp.einsum('ac,cid->aid', left_env[-1][l], w_core))
+            val = jnp.einsum('aib,aid->bd', core.conj(), jnp.einsum('ac,cid->aid', left_env[-1][l], core))
             nxt[r] = nxt[r] + val if r in nxt else val
         left_env.append(nxt)
     right_env = [None] * n
@@ -1072,8 +1052,7 @@ def _root_grams(roots, pad_bond, arm_w0=None):
         for (l, r), core in roots[s].items():
             if r not in right_env[s]:
                 continue
-            w_core = core.at[:, 0, :].multiply(w0s[s])
-            val = jnp.einsum('aid,cid->ac', jnp.einsum('aib,bd->aid', w_core, right_env[s][r]), core.conj())
+            val = jnp.einsum('aid,cid->ac', jnp.einsum('aib,bd->aid', core, right_env[s][r]), core.conj())
             nxt[l] = nxt[l] + val if l in nxt else val
         right_env[s - 1] = nxt
     grams, active_vacs = [], []
@@ -1180,11 +1159,7 @@ def build_observability_from_states(
     root_terms = [[] for _ in range(n_sites)] if with_backbone else None
 
     for roots, arms in state_list:
-        w0s = tuple(
-            jnp.sum(jnp.abs(a[0, 0]) ** 2) if a.shape[0] > 0 else jnp.asarray(1.0, dtype=jnp.float64)
-            for a in arms
-        )
-        grams, _ = _root_grams(roots, pad_b, arm_w0=w0s)
+        grams, _ = _root_grams(roots, pad_b)
         for s in range(n_sites):
             if mode_counts[s] > 0:
                 terms[s][0].append(bt.pad_chain(arms[s], pad_b))
@@ -1225,7 +1200,8 @@ def build_observability_from_states(
     return dict(bundles=(bundles if any(b is not None for b in bundles) else None), back_bundle=back_bundle, bundle_rank=bundle_rank)
 
 
-def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann', *, exact='auto'):
+def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann', *,
+                       exact='auto', custom_metric=None):
     n_sites = hamiltonian.shape[0]
     raw_baths, shared = bath_mod.normalize_bath(bath, n_sites)
     site_params = [bath_mod.bath_parameters(raw) for raw in raw_baths]
@@ -1233,7 +1209,9 @@ def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann', *
     dim = bath_mod.local_dim(basis, degree)
     site_dims = tuple(tuple(dim for _ in range(m)) for m in mode_counts)
     mpo = build_mpo(hamiltonian)
-    leg_metrics = bath_mod.metric(basis, site_params, shared, degree, n_sites=n_sites)
+    leg_metrics = bath_mod.metric(
+        basis, site_params, shared, degree, n_sites=n_sites, custom_metric=custom_metric,
+    )
     bath_mod.check_wh_limits(
         basis, degree, site_params, max(float(lm.trace_norm) for lm in leg_metrics), exact=exact,
     )
@@ -1262,14 +1240,18 @@ def _resolve_arm_exact(prebuilt, adjoint, exact, site=0):
 def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
                  degree=6, arm_rank=16, back_rank=16, k_exp=2, krylov_dim=6,
                  adjoint=False, fut=None, save_steps=None, prebuilt=None,
-                 basis='bargmann', exact='auto'):
+                 basis='bargmann', exact='auto', custom_metric=None):
     n_sites = hamiltonian.shape[0]
     if prebuilt is None:
-        prebuilt = prepare_propagator(hamiltonian, bath, step_fs, degree=degree, basis=basis, exact=exact)
+        prebuilt = prepare_propagator(
+            hamiltonian, bath, step_fs, degree=degree, basis=basis,
+            exact=exact, custom_metric=custom_metric,
+        )
     mpo = prebuilt['mpo']
     gates = tuple(prebuilt['gates_bwd'] if adjoint else prebuilt['gates_fwd'])
     arm_exacts = [_resolve_arm_exact(prebuilt, adjoint, exact, s) for s in range(n_sites)]
     mode_scales = prebuilt['mode_scales']
+    leg_metrics = prebuilt['leg_metrics']
     bundles = None if fut is None else fut['bundles']
     back_bundle = None if fut is None else fut['back_bundle']
 
@@ -1305,19 +1287,14 @@ def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
                 roots[s - 1], roots[s] = shift_right(roots[s - 1], roots[s])
             if arms[s].shape[0] == 0:
                 continue
-            if bundles is not None and bundles[s] is not None:
-                roots[s], arms[s], tr = update_arm(
-                    roots[s], arms[s], gates[s], arm_rank,
-                    bundle=bundles[s][0], heads=bundles[s][1],
-                    exact=arm_exacts[s], bundle_scale=mode_scales[s],
-                )
-                if arm_transfers is not None:
-                    arm_transfers[s] = tr
-            else:
-                roots[s], arms[s], _ = update_arm(
-                    roots[s], arms[s], gates[s], arm_rank,
-                    exact=arm_exacts[s], bundle_scale=mode_scales[s],
-                )
+            b_s, h_s = bundles[s] if (bundles is not None and bundles[s] is not None) else (None, None)
+            roots[s], arms[s], tr = update_arm(
+                roots[s], arms[s], gates[s], arm_rank,
+                bundle=b_s, heads=h_s, exact=arm_exacts[s], bundle_scale=mode_scales[s],
+                metric=(None if adjoint else leg_metrics[s]),
+            )
+            if arm_transfers is not None and b_s is not None:
+                arm_transfers[s] = tr
         center = n_sites - 1
         if step == n_steps:
             roots = apply_tdvp(
@@ -1339,14 +1316,18 @@ def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
 def evolve_states_batch(roots_b, arms_b, hamiltonian, bath, n_steps, step_fs, *,
                         degree=6, arm_rank=16, back_rank=16, k_exp=2, krylov_dim=6,
                         adjoint=False, fut=None, save_steps=None, prebuilt=None,
-                        basis='bargmann', exact='auto'):
+                        basis='bargmann', exact='auto', custom_metric=None):
     n_sites = hamiltonian.shape[0]
     if prebuilt is None:
-        prebuilt = prepare_propagator(hamiltonian, bath, step_fs, degree=degree, basis=basis, exact=exact)
+        prebuilt = prepare_propagator(
+            hamiltonian, bath, step_fs, degree=degree, basis=basis,
+            exact=exact, custom_metric=custom_metric,
+        )
     mpo = prebuilt['mpo']
     gates = tuple(prebuilt['gates_bwd'] if adjoint else prebuilt['gates_fwd'])
     arm_exacts = [_resolve_arm_exact(prebuilt, adjoint, exact, s) for s in range(n_sites)]
     mode_scales = prebuilt['mode_scales']
+    leg_metrics = prebuilt['leg_metrics']
     bundles = None if fut is None else fut['bundles']
     back_bundle = None if fut is None else fut['back_bundle']
 
@@ -1378,18 +1359,14 @@ def evolve_states_batch(roots_b, arms_b, hamiltonian, bath, n_steps, step_fs, *,
                 roots[s - 1], roots[s] = shift_r_b(roots[s - 1], roots[s])
             if arms[s].shape[1] == 0:
                 continue
-            if bundles is not None and bundles[s] is not None:
-                roots[s], arms[s], tr = update_arm_batch(
-                    roots[s], arms[s], gates[s], arm_rank, *bundles[s],
-                    exact=arm_exacts[s], bundle_scale=mode_scales[s],
-                )
-                if arm_transfers is not None:
-                    arm_transfers[s] = tr
-            else:
-                roots[s], arms[s], _ = update_arm_batch(
-                    roots[s], arms[s], gates[s], arm_rank,
-                    exact=arm_exacts[s], bundle_scale=mode_scales[s],
-                )
+            b_s, h_s = bundles[s] if (bundles is not None and bundles[s] is not None) else (None, None)
+            roots[s], arms[s], tr = update_arm_batch(
+                roots[s], arms[s], gates[s], arm_rank, b_s, h_s,
+                exact=arm_exacts[s], bundle_scale=mode_scales[s],
+                metric=(None if adjoint else leg_metrics[s]),
+            )
+            if arm_transfers is not None and b_s is not None:
+                arm_transfers[s] = tr
         center = n_sites - 1
         if step == n_steps:
             roots = apply_tdvp_batch(

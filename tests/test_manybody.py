@@ -95,7 +95,7 @@ def test_mpo_exact_against_dense_n3():
     times, (_, pops, n_ex, ldl), info = solve_manybody(
         mpo_fwd, mpo_adj, comb_pauli.all_excited_roots(n_sites),
         t_max=40.0, step=4.0, observe=comb_pauli.observe_superradiance,
-        back_rank=64, observability='trace', backbone_bt=False, n_substeps=2,
+        back_rank=64, observability='trace_only', backbone_bt=False, n_substeps=2,
     )
     pops_ref, nex_ref, int_ref = _exact_dense_lindblad(
         n_sites, gamma, times, detunings=det, gamma_loc=g_loc, gamma_deph=g_deph, j_coll=j_coll,
@@ -133,7 +133,7 @@ def test_dicke_exact_n12_with_backbone_bt():
     obs_list = [comb_pauli.excitation_number_roots(n_sites), comb_pauli.collective_intensity_roots(n_sites)]
     nex_ref, int_ref = _exact_dicke_superradiance(n_sites, gamma, np.arange(19) * step)
     errs = {}
-    for obs, bbt in (('trace', False), ('full', True)):
+    for obs, bbt in (('trace_only', False), ('full', True)):
         _, (_, _, n_ex, ldl), info = solve_manybody(
             mpo_fwd, mpo_adj, init, t_max, step,
             observables=obs_list, observe=comb_pauli.observe_superradiance,
@@ -145,7 +145,7 @@ def test_dicke_exact_n12_with_backbone_bt():
             float(np.max(np.abs(n_ex - nex_ref)) / n_sites),
             float(np.max(np.abs(gamma * ldl - int_ref)) / np.max(int_ref)),
         )
-    assert errs['full'][0] < errs['trace'][0] and errs['full'][1] < errs['trace'][1], f'BT did not beat trace-only: {errs}'
+    assert errs['full'][0] < errs['trace_only'][0] and errs['full'][1] < errs['trace_only'][1], f'BT did not beat trace-only: {errs}'
     assert errs['full'][0] < 1.5e-2 and errs['full'][1] < 2.5e-2
 
 
@@ -186,9 +186,11 @@ def test_nonmarkovian_phonon_exact_fock_n2():
     obs_list = [comb_pauli.excitation_number_roots(n_sites), comb_pauli.collective_intensity_roots(n_sites)]
 
     for basis, deg, obs, ar, br in (
-        ('bargmann', 6, 'trace', 12, 16),
+        ('bargmann', 6, 'trace_only', 12, 16),
         ('bargmann', 6, 'full', 8, 12),
+        ('fock', 5, 'trace_only', 12, 16),
         ('fock', 5, 'full', 10, 12),
+        ('wh_anchored', 6, 'trace_only', 12, 16),
         ('wh', 6, 'full', 8, 12),
         ('wh', 6, 'none', 20, 16),
     ):
@@ -222,7 +224,7 @@ def test_ising_closed_and_coupled_bath_exact():
     times, (_, _, sx_sites, mz, czz_nn, _), info = solve_manybody(
         mpo_fwd, mpo_adj, comb_pauli.all_polarized_roots(n_sites),
         t_max=t_max, step=dt, observe=comb_pauli.observe_ising,
-        back_rank=64, observability='trace', backbone_bt=False, n_substeps=4, k_exp=8,
+        back_rank=64, observability='trace_only', backbone_bt=False, n_substeps=4, k_exp=8,
     )
     eye2 = np.eye(2, dtype=np.complex128)
     sx = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
@@ -282,7 +284,7 @@ def test_ising_closed_and_coupled_bath_exact():
     init2 = comb_pauli.all_polarized_roots(2)
     obs2 = [comb_pauli.sum_sz_roots(2), comb_pauli.nn_sz_sz_roots(2)]
     cbath = dict(omega=omega, gamma=gamma, c=c_vec, nfs=nfs, eig_vals=(-1.0, +1.0))
-    for obs, d_iters in (('none', 0), ('trace', 0), ('full', 0), ('full', 1)):
+    for obs, d_iters in (('none', 0), ('trace_only', 0), ('full', 0), ('full', 1)):
         _, (_, _, _, mz2, czz2, _), info2 = solve_manybody(
             mpo2_fwd, mpo2_adj, init2, t_max=t_max, step=dt, bath=cbath,
             observables=(obs2 if obs == 'full' else None),
@@ -313,7 +315,7 @@ def test_manybody_exciton_and_n64_stability():
 
     _, (_, rhos_c), info_c = solve_manybody(
         mpo_ex_fwd, mpo_ex_adj, init_ex, t_max=16.0, step=8.0,
-        observe=comb_pauli.observe_single_exciton, back_rank=16, observability='trace',
+        observe=comb_pauli.observe_single_exciton, back_rank=16, observability='trace_only',
         k_exp=2, krylov_dim=8, n_substeps=4,
     )
     u = expm(-1j * h * bath.CM_TO_RAD_FS * 16.0)
@@ -338,7 +340,7 @@ def test_manybody_exciton_and_n64_stability():
     mpo10_a = comb_pauli.build_superradiance_mpo(10, 1.0 / 50_000.0, adjoint=True)
     _, (_, _, nex10, _), info10 = solve_manybody(
         mpo10_f, mpo10_a, comb_pauli.all_excited_roots(10), t_max=1000.0, step=500.0,
-        observe=comb_pauli.observe_superradiance, back_rank=24, observability='trace', backbone_bt=False, k_exp=2,
+        observe=comb_pauli.observe_superradiance, back_rank=24, observability='trace_only', backbone_bt=False, k_exp=2,
     )
     assert info10['max_tr_err'] < 1e-12 and nex10[-1] < nex10[0]
 
@@ -424,7 +426,7 @@ def test_manybody_complex_exciton_observer_and_backbone_metric_invariance():
     mpo_a = comb_pauli.build_exciton_mpo(h_cx, adjoint=True)
     _, (_, rhos), info = solve_manybody(
         mpo_f, mpo_a, comb_pauli.single_exciton_roots(r0), t_max=20.0, step=10.0,
-        observe=comb_pauli.observe_single_exciton, back_rank=8, observability='trace', n_substeps=4,
+        observe=comb_pauli.observe_single_exciton, back_rank=8, observability='trace_only', n_substeps=4,
     )
     assert info['max_tr_err'] < 1e-13 and float(np.max(np.abs(rhos[-1] - ref))) < 1e-5
 
@@ -434,9 +436,9 @@ def test_manybody_complex_exciton_observer_and_backbone_metric_invariance():
     scale = [1.0]
     def stateful_obs(frame):
         return scale[0] * comb_pauli.trace_frame(frame)
-    _, out1, _ = solve_manybody(mpo_z, mpo_z, init_z, t_max=0.2, step=0.2, observe=stateful_obs, observability='trace')
+    _, out1, _ = solve_manybody(mpo_z, mpo_z, init_z, t_max=0.2, step=0.2, observe=stateful_obs, observability='trace_only')
     scale[0] = 2.0
-    _, out2, _ = solve_manybody(mpo_z, mpo_z, init_z, t_max=0.2, step=0.2, observe=stateful_obs, observability='trace')
+    _, out2, _ = solve_manybody(mpo_z, mpo_z, init_z, t_max=0.2, step=0.2, observe=stateful_obs, observability='trace_only')
     assert np.allclose(out1, [1.0, 1.0]) and np.allclose(out2, [2.0, 2.0])
 
     @dataclass
@@ -444,7 +446,7 @@ def test_manybody_complex_exciton_observer_and_backbone_metric_invariance():
         factor: float
         def __call__(self, frame):
             return self.factor * comb_pauli.trace_frame(frame)
-    _, out_dc, _ = solve_manybody(mpo_z, mpo_z, init_z, t_max=0.2, step=0.2, observe=MutableObs(3.0), observability='trace')
+    _, out_dc, _ = solve_manybody(mpo_z, mpo_z, init_z, t_max=0.2, step=0.2, observe=MutableObs(3.0), observability='trace_only')
     assert np.allclose(out_dc, [3.0, 3.0])
 
     # 3. `solve_manybody(..., observability='full')` fails loud without explicit `observables`

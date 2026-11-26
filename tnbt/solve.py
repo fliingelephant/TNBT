@@ -7,10 +7,10 @@ Three general drivers — zero problem-specific wrappers:
                       (`None`, Gaussian `bargmann`/`wh`/`fock`, or coupled bosonic MPOs).
 
 Every solver exposes one observability control routed through `bt.build_observability`:
-  - `observability='none'`:  Plain SVD (`Q = empty`, unconstrained truncation).
-  - `observability='trace'`: Zero-lag BT (`Q = {I}`, exact trace preservation).
-  - `observability='full'`:  Full BT (`Q = {I} U Q_future`, or `Q_future` for traceless 2DES),
-                             refined with `dual_iters: int = 0` primal-dual iterations.
+  - `observability='none'`:       Plain physical-metric SVD (`Q = empty`, unconstrained truncation).
+  - `observability='trace_only'`: Zero-lag BT (`Q = {I}`, exact trace preservation).
+  - `observability='full'`:       Full BT (`Q = {I} U Q_future`, or `Q_future` for traceless 2DES),
+                                  refined with `dual_iters: int = 0` primal-dual iterations.
 """
 from functools import partial
 from math import floor
@@ -27,8 +27,8 @@ jax.config.update('jax_enable_x64', True)
 
 
 def _observability_exact(observability):
-    if observability not in ('none', 'trace', 'full'):
-        raise ValueError(f"observability must be 'none', 'trace', or 'full', got {observability!r}.")
+    if observability not in ('none', 'trace_only', 'full'):
+        raise ValueError(f"observability must be 'none', 'trace_only', or 'full', got {observability!r}.")
     return None if observability == 'none' else 'e0'
 
 
@@ -200,7 +200,9 @@ def solve(
         ) for s in range(n_sites)]
         if back_bundle is not None else None
     )
-    frame = comb_1ex.output_frame(roots) if back_exact is not None else comb_1ex.output_frame(roots, arms, trace_vecs)
+    log_taus = [jnp.asarray(0.0, dtype=jnp.float64) for _ in range(n_sites)]
+    frame = (comb_1ex.output_frame(roots, log_taus=log_taus) if back_exact is not None
+             else comb_1ex.output_frame(roots, arms, trace_vecs))
 
     site_idx = [jnp.asarray(s, dtype=jnp.int64) for s in range(n_sites)]
     times, rhos = [], []
@@ -221,15 +223,17 @@ def solve(
                 if len(arms[site]) == 0:
                     continue
                 b_s, h_s = bundles[site] if (bundles is not None and bundles[site] is not None) else (None, None)
-                roots[site], arms[site], tr = comb_1ex.update_arm(
+                roots[site], arms[site], tr, log_taus[site] = comb_1ex.update_arm(
                     roots[site], arms[site], gates[site], arm_rank,
-                    bundle=b_s, heads=h_s, exact=arm_exacts[site], bundle_scale=bundle_scales[site], pad_arm=True,
+                    bundle=b_s, heads=h_s, exact=arm_exacts[site], bundle_scale=bundle_scales[site],
+                    pad_arm=True, metric=leg_metrics[site],
                 )
                 if arm_transfers is not None and b_s is not None:
                     arm_transfers[site] = tr
             center, coarse = n_sites - 1, coarse + 1
         if advanced:
-            frame = comb_1ex.output_frame(roots) if back_exact is not None else comb_1ex.output_frame(roots, arms, trace_vecs)
+            frame = (comb_1ex.output_frame(roots, log_taus=log_taus) if back_exact is not None
+                     else comb_1ex.output_frame(roots, arms, trace_vecs))
         if offset == 0.0:
             rotation = rotations[0.0] if coarse == 0 else rotations[step_fs / 2]
             rho = comb_1ex.observe(frame, rotation)
@@ -277,6 +281,7 @@ def linear_absorption(
     degree=6, arm_rank=16, back_rank=16, k_exp=2, krylov_dim=6,
     frame_freq=None, observability='full', bundle_rank=16,
     dual_arm_rank=None, dual_back_rank=None, q_samples=24, basis='bargmann',
+    custom_metric=None,
 ):
     """Linear optical response `I(t)` via multi-sector `comb_multi`."""
     exact_flag = None if _observability_exact(observability) is None else 'auto'
@@ -284,7 +289,10 @@ def linear_absorption(
     d_back = back_rank if dual_back_rank is None else dual_back_rank
     h_rot, w_ref = _shift_hamiltonian(hamiltonian, frame_freq)
     n_sites = h_rot.shape[0]
-    prep = comb_multi.prepare_propagator(h_rot, bath, step_fs, degree=degree, basis=basis, exact=exact_flag)
+    prep = comb_multi.prepare_propagator(
+        h_rot, bath, step_fs, degree=degree, basis=basis,
+        exact=exact_flag, custom_metric=custom_metric,
+    )
 
     mu = np.asarray(dipole, dtype=np.complex128)
     vac_r = comb_multi.vacuum_network(n_sites)
@@ -344,7 +352,8 @@ def solve_2des(
     k_exp=2, krylov_dim=6, observability='full', backbone_bt=True,
     dual_iters=1, frame_freq=None, t2_save=None,
     pathways=('R1', 'R2', 'R3', 'R4', 'R5', 'R6'),
-    q_samples=24, t2_pilot_samples=4, sample_stride=1, t1_batch_size=16, basis='bargmann',
+    q_samples=24, t2_pilot_samples=4, sample_stride=1, t1_batch_size=16,
+    basis='bargmann', custom_metric=None,
 ):
     """3rd-order 2DES response functions `R1..R6(t1, t2, t3)` driven by `bt.build_observability`."""
     exact_flag = None if _observability_exact(observability) is None else 'auto'
@@ -357,7 +366,10 @@ def solve_2des(
         mu1 = mu2 = mu3 = mu4 = m
 
     stride = max(1, int(sample_stride))
-    prep = comb_multi.prepare_propagator(h_rot, bath, step_fs, degree=degree, basis=basis, exact=exact_flag)
+    prep = comb_multi.prepare_propagator(
+        h_rot, bath, step_fs, degree=degree, basis=basis,
+        exact=exact_flag, custom_metric=custom_metric,
+    )
     leg_metrics = prep['leg_metrics']
     t1_steps = list(range(0, n1 + 1, stride))
     bwd_steps = list(range(0, n3 + 1, stride))
@@ -736,7 +748,7 @@ def spectrum_2des(t1, t3, responses, w_ref=0.0, *, pad_factor=4, gamma_fs=0.0):
 )
 def _manybody_step_jit(
     r_cur, a_cur, at_cur, mpo_fwd, half_step, full_step,
-    gates, bundles, back_tensors, back_heads, arm_exact_vecs, trace_vecs, bundle_scales,
+    gates, bundles, back_tensors, back_heads, arm_exact_vecs, trace_vecs, bundle_scales, leg_metrics,
     *, has_bath, back_rank, arm_rank, k_exp, krylov_dim, sub_half, n_substeps,
     back_exact, arm_exact_modes, uniform_arms, alpha_sys,
 ):
@@ -750,9 +762,10 @@ def _manybody_step_jit(
             r_cur, mpo_fwd, half_step, 0, back_rank, k_exp, krylov_dim, sub_half, True,
             back_tensors, back_heads, at_cur, back_exact,
         )
-        r_cur, a_cur, at_cur = comb_pauli._arm_sweep_trace(
+        r_cur, a_cur, at_cur, log_taus = comb_pauli._arm_sweep_trace(
             r_cur, a_cur, at_cur, mpo_fwd, gates, bundles, arm_rank, back_rank, k_exp,
             arm_exacts, bundle_scales, back_exact, uniform_arms, alpha=alpha_sys,
+            leg_metrics=leg_metrics,
         )
         r_cur = comb_pauli._tdvp_core(
             r_cur, mpo_fwd, half_step, n_sites - 1, back_rank, k_exp, krylov_dim, sub_half, True,
@@ -763,8 +776,9 @@ def _manybody_step_jit(
             r_cur, mpo_fwd, full_step, 0, back_rank, k_exp, krylov_dim, n_substeps, True,
             back_tensors, back_heads, at_cur, back_exact,
         )
+        log_taus = None
     if back_exact is not None or not has_bath:
-        frame = comb_pauli.vacuum_frame(r_cur)
+        frame = comb_pauli.vacuum_frame(r_cur, log_taus)
     else:
         frame = tuple(
             jnp.einsum(
@@ -806,6 +820,7 @@ def solve_manybody(
     n_substeps=1,
     seed=0,
     basis='bargmann',
+    custom_metric=None,
     future_metric=None,
     emit=None,
 ):
@@ -821,6 +836,8 @@ def solve_manybody(
     built = None
     site_params, shared_bath = None, True
     if is_coupled:
+        if custom_metric is not None:
+            raise ValueError('custom_metric is only supported for Gaussian baths, not coupled bosonic MPOs.')
         if 'eig_vals' not in bath:
             raise ValueError("Coupled bath dict must specify explicit 'eig_vals' (e.g. (0.0, 1.0) or (-1.0, +1.0)).")
         built = bath_mod.build_coupled_mpos(
@@ -857,7 +874,7 @@ def solve_manybody(
             fut = bt.build_observability(_run_coupled_pass, observability=observability, dual_iters=dual_iters)
         leg_metrics = trace_vecs = bundle_scales = arm_exacts = None
     else:
-        leg_metrics = (bath_mod.metric(basis, site_params, shared_bath, degree, n_sites=n_sites)
+        leg_metrics = (bath_mod.metric(basis, site_params, shared_bath, degree, n_sites=n_sites, custom_metric=custom_metric)
                        if has_bath else [bt.LocalMetric()] * n_sites)
         trace_vecs = tuple(lm.trace_vec for lm in leg_metrics)
         bundle_scales = tuple(lm.mode_scales for lm in leg_metrics)
@@ -876,7 +893,7 @@ def solve_manybody(
                     bundle_rank=bundle_rank, arm_bt=arm_bt, backbone_bt=backbone_bt,
                     backbone_bundle_rank=backbone_bundle_rank,
                     k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=n_substeps, seed=seed,
-                    basis=basis, adjoint_bath=adjoint, guide=guide,
+                    basis=basis, adjoint_bath=adjoint, guide=guide, custom_metric=custom_metric,
                 )
 
             fut = bt.build_observability(_run_gaussian_pass, observability=observability, dual_iters=dual_iters)
@@ -911,9 +928,11 @@ def solve_manybody(
         a_tcap = arm_rank if arm_tdvp_rank is None else arm_tdvp_rank
         arm_t_vecs = built['t_vecs'] if back_exact is not None else None
 
+        log_taus = [jnp.asarray(0.0, dtype=jnp.float64) for _ in range(n_sites)]
+
         def _coupled_frame(r_cur, a_cur):
             if back_exact is not None:
-                return comb_pauli.vacuum_frame(r_cur)
+                return comb_pauli.vacuum_frame(r_cur, tuple(log_taus))
             return tuple(
                 jnp.einsum('lpib,i->lpb', r_cur[s], arm_ops.contract_arm(a_cur[s], built['t_vecs']))
                 for s in range(n_sites)
@@ -942,7 +961,7 @@ def solve_manybody(
                     if left_tr is not None:
                         left_tr = left_tr @ roots[s - 1][:, 0, 0, :]
                 b_t, b_h = bundles[s] if bundles is not None else (None, None)
-                roots[s], arms[s], tr = comb_pauli.update_coupled_arm(
+                roots[s], arms[s], tr, log_taus[s] = comb_pauli.update_coupled_arm(
                     roots[s], arms[s], built['mpos'], arm_t_vecs, step,
                     cap=arm_rank, tdvp_cap=a_tcap, krylov_dim=arm_krylov_dim,
                     bundle=b_t, heads=b_h,
@@ -991,11 +1010,14 @@ def solve_manybody(
         arm_splits = [arm_ops._split_exact_arg(ex) for ex in arm_exacts]
         arm_exact_modes = tuple(m for m, _ in arm_splits)
         arm_exact_vecs = tuple(v for _, v in arm_splits)
+        leg_metrics_t = tuple(leg_metrics)
         uniform_arms = (
             has_bath and n_sites >= 4 and len(arms[0]) > 0
             and len(set(arm_exact_modes)) == 1
             and (arm_exact_modes[0] != 'vec' or all(v.shape == arm_exact_vecs[0].shape for v in arm_exact_vecs))
             and all(len(a) == len(arms[0]) and all(x.shape == y.shape for x, y in zip(a, arms[0])) for a in arms)
+            and (all(lm.is_ortho for lm in leg_metrics_t)
+                 or all(not lm.is_ortho and lm.to_ortho.shape == leg_metrics_t[0].to_ortho.shape for lm in leg_metrics_t))
         )
 
         roots_t = tuple(roots)
@@ -1014,7 +1036,7 @@ def solve_manybody(
         for step_idx in range(1, n_steps + 1):
             roots_t, arms_t, arm_transfers, fk, tr_k = _manybody_step_jit(
                 roots_t, arms_t, arm_transfers, mpo_fwd, half_step, full_step,
-                gates, bundles, back_tensors, back_heads, arm_exact_vecs, trace_vecs, bundle_scales,
+                gates, bundles, back_tensors, back_heads, arm_exact_vecs, trace_vecs, bundle_scales, leg_metrics_t,
                 has_bath=has_bath, back_rank=back_rank, arm_rank=arm_rank,
                 k_exp=k_exp, krylov_dim=krylov_dim, sub_half=sub_half, n_substeps=sub_full,
                 back_exact=back_exact, arm_exact_modes=arm_exact_modes,

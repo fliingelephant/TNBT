@@ -378,14 +378,14 @@ def leave_arm(root, factors, centers):
 
 
 def update_arm(root, arm, gates, cap=16, *, bundle=None, heads=None,
-               exact='e0', bundle_scale=1.0, pad_arm=False):
+               exact='e0', bundle_scale=1.0, pad_arm=False, metric=None):
     charges = tuple(sorted({right - left for left, right in root} - {2}))
     factors, centers = enter_arm(root, pad_arm=pad_arm)
-    centers, updated, transfer = arm_ops.advance_gaussian_arm(
+    centers, updated, transfer, log_tau = arm_ops.advance_gaussian_arm(
         centers, arm, gates, charges, cap,
-        bundle=bundle, heads=heads, exact=exact, bundle_scale=bundle_scale,
+        bundle=bundle, heads=heads, exact=exact, bundle_scale=bundle_scale, metric=metric,
     )
-    return leave_arm(root, factors, centers), updated, transfer
+    return leave_arm(root, factors, centers), updated, transfer, log_tau
 
 
 def update_coupled_arm(root, arm, mpos, trace_vecs, dt, cap=16, *, tdvp_cap=None,
@@ -393,17 +393,20 @@ def update_coupled_arm(root, arm, mpos, trace_vecs, dt, cap=16, *, tdvp_cap=None
     charges = tuple(sorted({right - left for left, right in root} - {2}))
     factors, centers = enter_arm(root)
     t_cap = cap if tdvp_cap is None else tdvp_cap
-    centers, updated, transfer = arm_ops.advance_coupled_arm(
+    centers, updated, transfer, log_tau = arm_ops.advance_coupled_arm(
         centers, arm, mpos, trace_vecs, charges, dt, cap=cap,
         tdvp_cap=t_cap, krylov_dim=krylov_dim, bundle=bundle, heads=heads,
     )
-    return leave_arm(root, factors, centers), updated, transfer
+    return leave_arm(root, factors, centers), updated, transfer, log_tau
 
 
-def output_frame(roots, arms=None, trace_vec=None):
-    """Exact bath-traced readout frame; trace-anchored arms read index 0 directly."""
+def output_frame(roots, arms=None, trace_vec=None, log_taus=None):
+    """Exact bath-traced readout frame; trace-anchored arms read index 0 scaled by `exp(log_tau)`."""
     if arms is None:
-        return [{key: value[:, 0, :] for key, value in root.items()} for root in roots]
+        if log_taus is None:
+            return [{key: value[:, 0, :] for key, value in root.items()} for root in roots]
+        return [{key: value[:, 0, :] * jnp.exp(lt) for key, value in root.items()}
+                for root, lt in zip(roots, log_taus)]
     per_site_tv = isinstance(trace_vec, (list, tuple))
     frame = []
     for s, (root, arm) in enumerate(zip(roots, arms)):
@@ -1210,26 +1213,24 @@ def make_tebd_propagator(hamiltonian, *, n_substeps=1, bt_slack=2):
 # ---------------------------------------------------------------------------
 
 @jax.jit
-def _gram_left_step(env, root_site, w0=1.0):
+def _gram_left_step(env, root_site):
     nxt = {}
     for (l, r), core in root_site.items():
         if l not in env:
             continue
-        w_core = core.at[:, 0, :].multiply(w0)
-        tmp = bt.contract('ac,cid->aid', env[l], w_core)
+        tmp = bt.contract('ac,cid->aid', env[l], core)
         val = bt.contract('aib,aid->bd', core.conj(), tmp)
         nxt[r] = nxt[r] + val if r in nxt else val
     return nxt
 
 
 @jax.jit
-def _gram_right_step(env, root_site, w0=1.0):
+def _gram_right_step(env, root_site):
     nxt = {}
     for (l, r), core in root_site.items():
         if r not in env:
             continue
-        w_core = core.at[:, 0, :].multiply(w0)
-        tmp = bt.contract('aib,bd->aid', w_core, env[r])
+        tmp = bt.contract('aib,bd->aid', core, env[r])
         val = bt.contract('aid,cid->ac', tmp, core.conj())
         nxt[l] = nxt[l] + val if l in nxt else val
     return nxt
@@ -1251,20 +1252,15 @@ def _gram_site(root_site, el_site, er_site, pad_bond):
     return jnp.pad(g, ((0, extra), (0, extra))), vac_act
 
 
-def root_grams(roots, pad_bond, return_active=False, arms=None):
+def root_grams(roots, pad_bond, return_active=False):
     n = len(roots)
-    w0s = (
-        tuple(jnp.asarray(1.0, dtype=jnp.float64) for _ in range(n))
-        if arms is None else
-        tuple(jnp.sum(jnp.abs(a[0][0]) ** 2) if len(a) > 0 else jnp.asarray(1.0, dtype=jnp.float64) for a in arms)
-    )
     left_env = [{0: jnp.ones((1, 1), dtype=jnp.float64)}]
     for s in range(n - 1):
-        left_env.append(_gram_left_step(left_env[-1], roots[s], w0s[s]))
+        left_env.append(_gram_left_step(left_env[-1], roots[s]))
     right_env = [None] * n
     right_env[-1] = {3: jnp.ones((1, 1), dtype=jnp.float64)}
     for s in range(n - 1, 0, -1):
-        right_env[s - 1] = _gram_right_step(right_env[s], roots[s], w0s[s])
+        right_env[s - 1] = _gram_right_step(right_env[s], roots[s])
     grams, active_vacs = [], []
     for s in range(n):
         g, va = _gram_site(roots[s], left_env[s], right_env[s], pad_bond)
@@ -1429,34 +1425,33 @@ def build_future(
                         )
                     if mode_counts[site] == 0:
                         continue
-                    if g_bundles is not None and g_bundles[site] is not None:
-                        roots[site], arms[site], tr = update_arm(
-                            roots[site], arms[site], step_gates[site], dual_arm_rank,
-                            bundle=g_bundles[site][0], heads=g_bundles[site][1],
-                            exact=arm_exacts[site], bundle_scale=t_norms[site], pad_arm=True,
-                        )
-                        if arm_transfers is not None:
-                            arm_transfers[site] = tr
-                    else:
-                        roots[site], arms[site], _ = update_arm(
-                            roots[site], arms[site], step_gates[site], dual_arm_rank,
-                            exact=arm_exacts[site], bundle_scale=t_norms[site], pad_arm=True,
-                        )
+                    b_s, h_s = g_bundles[site] if (g_bundles is not None and g_bundles[site] is not None) else (None, None)
+                    roots[site], arms[site], tr, _ = update_arm(
+                        roots[site], arms[site], step_gates[site], dual_arm_rank,
+                        bundle=b_s, heads=h_s, exact=arm_exacts[site], bundle_scale=t_norms[site],
+                        pad_arm=True, metric=(None if adjoint else leg_metrics[site]),
+                    )
+                    if arm_transfers is not None and b_s is not None:
+                        arm_transfers[site] = tr
                 roots = propagator(
                     roots, dt_signed, n_sites - 1, dual_back_rank,
                     exact='e0', back_bundle=g_back, arm_transfers=arm_transfers,
                 )
                 st[0] = roots
-                grams = root_grams(roots, dual_arm_rank, arms=arms)
+                grams = root_grams(roots, dual_arm_rank)
                 for site in range(n_sites):
                     if mode_counts[site] > 0:
                         padded = bt.pad_chain(arms[site], dual_arm_rank)
                         if stop_tol > 0.0:
-                            iv = init_vecs[site]
-                            v_u = arm_ops.contract_arm(arms[site], () if iv is None else (iv,) * mode_counts[site])
-                            a0_n2 = float(jnp.sum(jnp.abs(arms[site][0][0]) ** 2))
+                            if (not adjoint) and (not leg_metrics[site].is_ortho):
+                                s_arr, _ = arm_ops._prep_arm_metric(leg_metrics[site], mode_counts[site])
+                                v_rows = tuple(jnp.einsum('qp,q->p', s_arr[m], s_arr[m, :, 0].conj()) for m in range(mode_counts[site]))
+                                v_u = arm_ops.contract_arm(arms[site], v_rows)
+                            else:
+                                iv = init_vecs[site]
+                                v_u = arm_ops.contract_arm(arms[site], () if iv is None else (iv,) * mode_counts[site])
                             g_s = grams[site]
-                            tot_n2 = a0_n2 * float(g_s[0, 0]) + float(jnp.sum(jnp.diagonal(g_s)[1:]))
+                            tot_n2 = float(jnp.sum(jnp.diagonal(g_s)))
                             u_n2 = float(jnp.vdot(v_u, g_s[:v_u.shape[0], :v_u.shape[0]] @ v_u).real)
                             lag_mem += max(tot_n2 - u_n2, 0.0)
                         terms[site][0].append(padded)

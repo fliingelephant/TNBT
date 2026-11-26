@@ -233,7 +233,9 @@ def test_bt_unified_cut_local_metric_and_qr_hop():
         return dict(bundles=('b',), back_bundle=None, info=dict())
 
     assert bt.build_observability(mock_pass, observability='none')['info']['observability'] == 'none'
-    assert bt.build_observability(mock_pass, observability='trace')['info']['observability'] == 'trace'
+    assert bt.build_observability(mock_pass, observability='trace_only')['info']['observability'] == 'trace_only'
+    with pytest.raises(ValueError, match='trace_only'):
+        bt.build_observability(mock_pass, observability='trace')
     assert calls == []
     out0 = bt.build_observability(mock_pass, observability='full', dual_iters=0)
     assert out0['info']['dual_iters'] == 0 and calls == [(True, False)]
@@ -339,8 +341,8 @@ def test_exact_lindblad_dimer_oracle(bath_spec):
     assert float(np.max(np.abs(rhos - np.swapaxes(rhos.conj(), 1, 2)))) < 1e-14
 
 
-@pytest.mark.parametrize('observability', ['none', 'trace', 'full'])
-@pytest.mark.parametrize('basis', ['bargmann', 'wh', 'fock'])
+@pytest.mark.parametrize('observability', ['none', 'trace_only', 'full'])
+@pytest.mark.parametrize('basis', ['bargmann', 'wh', 'wh_anchored', 'fock'])
 def test_all_observability_modes_and_bases_match_oracle(observability, basis):
     h = [[0.0, 60.0], [60.0, 90.0]]
     rho0 = [[0.7, 0.25 + 0.1j], [0.25 - 0.1j, 0.3]]
@@ -364,7 +366,7 @@ def test_all_observability_modes_and_bases_match_oracle(observability, basis):
 
 
 def test_observability_none_vs_trace_small_rank():
-    """Verify `observability='none'` (plain SVD) drifts in trace at small rank while `'trace'` (Q={I}) is exact."""
+    """Verify `observability='none'` (plain SVD) drifts in trace at small rank while `'trace_only'` (Q={I}) is exact."""
     h = [[0.0, 60.0], [60.0, 90.0]]
     rho0 = [[0.7, 0.25 + 0.1j], [0.25 - 0.1j, 0.3]]
     baths = [
@@ -373,7 +375,7 @@ def test_observability_none_vs_trace_small_rank():
     ]
     case = dict(hamiltonian=h, rho0=rho0, bath=baths, dt_out=4.0, t_max=20.0)
     _, r_none, _ = solve(case, step_fs=4.0, degree=6, arm_rank=2, back_rank=2, observability='none', basis='wh')
-    _, r_trace, _ = solve(case, step_fs=4.0, degree=6, arm_rank=2, back_rank=2, observability='trace', basis='wh')
+    _, r_trace, _ = solve(case, step_fs=4.0, degree=6, arm_rank=2, back_rank=2, observability='trace_only', basis='wh')
     assert float(np.max(np.abs(np.trace(r_none, axis1=1, axis2=2) - 1.0))) > 1e-4
     assert float(np.max(np.abs(np.trace(r_trace, axis1=1, axis2=2) - 1.0))) < 1e-13
 
@@ -404,16 +406,19 @@ def test_fast_root_grams_and_vacuum_pinning():
     prop = comb_1ex.make_tdvp_propagator(h)
     roots = comb_1ex.canonicalize(comb_1ex.shadow_observable_network(jax.random.key(3), 3))
     arms = arm_ops.initial_arms((15, 15), 3)
+    log_taus = [jnp.asarray(0.0, dtype=jnp.float64)] * 3
     for _ in range(3):
         for s in range(3):
             if s:
                 roots[s - 1], roots[s] = comb_1ex.shift_right(roots[s - 1], roots[s], prefix_sites=s)
-            roots[s], arms[s], _ = comb_1ex.update_arm(roots[s], arms[s], gates, 8)
+            roots[s], arms[s], _, log_taus[s] = comb_1ex.update_arm(roots[s], arms[s], gates, 8)
         roots = prop(roots, -8.0, 2, 8)
 
     for s in range(3):
         v = arm_ops.contract_arm(arms[s])
-        assert float(jnp.max(jnp.abs(v - jnp.zeros_like(v).at[0].set(1.0)))) == 0.0
+        expected = jnp.zeros_like(v).at[0].set(jnp.exp(log_taus[s]))
+        assert float(jnp.max(jnp.abs(v - expected))) < 1e-13
+        assert float(jnp.max(jnp.abs(v[1:]))) < 1e-14
 
     fast = comb_1ex.root_grams(roots, 8)
     b_dims = [arms[s][0].shape[0] for s in range(3)]
@@ -583,7 +588,7 @@ def test_pluggable_propagator_tebd_and_backbone_bundle():
     )
     _, r_tr, _ = solve(
         dict(hamiltonian=h2, rho0=r2, bath=b2, dt_out=4.0, t_max=20.0),
-        step_fs=4.0, degree=6, arm_rank=2, back_rank=2, observability='trace',
+        step_fs=4.0, degree=6, arm_rank=2, back_rank=2, observability='trace_only',
         basis='wh', propagator=shared_tebd,
     )
     assert float(np.max(np.abs(np.trace(r_none, axis1=1, axis2=2) - 1.0))) > 1e-4
@@ -665,7 +670,7 @@ def test_custom_gates_full_bt_identity():
     ], axis=0)
 
     obs5 = comb_1ex.shadow_observables(n_sites, 2, seed=0)
-    for obs in ('trace', 'full'):
+    for obs in ('trace_only', 'full'):
         for name, prop in (('tdvp', comb_1ex.make_tdvp_propagator(h)), ('tebd', comb_1ex.make_tebd_propagator(h))):
             kw = dict(step_fs=2.0, degree=6, arm_rank=10, back_rank=10, observability=obs,
                       observables=(obs5 if obs == 'full' else None),
@@ -855,6 +860,6 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     b48 = dict(freq=np.linspace(50.0, 1500.0, 48), rate=np.full(48, 80.0), hr=np.full(48, 0.005), temp=np.full(48, 300.0))
     c48 = dict(hamiltonian=h2, rho0=rho2, bath=b48, dt_out=4.0, t_max=12.0)
     with pytest.raises(ValueError, match='wh_anchored'):
-        solve(c48, step_fs=4.0, degree=8, arm_rank=8, back_rank=8, observability='trace', basis='wh')
+        solve(c48, step_fs=4.0, degree=8, arm_rank=8, back_rank=8, observability='trace_only', basis='wh')
     _, r48_wa, _ = solve(c48, step_fs=4.0, degree=8, arm_rank=8, back_rank=8, observability='full', observables=obs2, basis='wh_anchored', max_lags=4)
     assert np.all(np.isfinite(r48_wa)) and float(np.max(np.abs(np.trace(r48_wa, axis1=1, axis2=2) - 1.0))) < 1e-13

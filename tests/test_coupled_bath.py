@@ -99,8 +99,9 @@ def test_unified_thermal_coupled_wh_exact():
                 root = {(0, 0): rot[0, 0].real[None, :, None], (0, 3): rot[1, 1].real[None, :, None],
                         (0, 1): rot[0, 1][None, :, None], (0, 2): rot[1, 0][None, :, None]}
                 if half == 0:
-                    root, arm, _ = comb_1ex.update_coupled_arm(root, arm, built['mpos'], built['t_vecs'], dt, cap=12, tdvp_cap=12)
-            r00, r11 = float(root[0, 0][0, 0, 0]), float(root[0, 3][0, 0, 0])
+                    root, arm, _, lt = comb_1ex.update_coupled_arm(root, arm, built['mpos'], built['t_vecs'], dt, cap=12, tdvp_cap=12)
+            sc = float(jnp.exp(lt))
+            r00, r11 = float(root[0, 0][0, 0, 0]) * sc, float(root[0, 3][0, 0, 0]) * sc
             szs.append(r00 - r11); trs.append(abs(r00 + r11 - 1.0))
         return np.array(szs), max(trs)
 
@@ -124,7 +125,7 @@ def test_manybody_ising_global_trace_exact():
         mpo_f, mpo_a, comb_pauli.all_polarized_roots(4), 1.2, 0.2,
         bath=dict(omega=om, gamma=gm, c=cv, nfs=[3, 2], eig_vals=(-1.0, +1.0)),
         observe=comb_pauli.observe_ising,
-        arm_rank=4, back_rank=6, observability='trace', arm_krylov_dim=14, n_substeps=3,
+        arm_rank=4, back_rank=6, observability='trace_only', arm_krylov_dim=14, n_substeps=3,
     )
     assert info['max_tr_err'] < 1e-12
 
@@ -147,10 +148,10 @@ def test_coupled_idtr_fock_twosided_lr_bt_advantage_and_exact_trace():
 
     _, (_, _, _, mz_ref, czz_ref, _), _ = solve_manybody(
         mpo_f, mpo_a, init2, t_max=1.5, step=0.15, bath=cbath,
-        observe=comb_pauli.observe_ising, arm_rank=24, back_rank=16, observability='trace',
+        observe=comb_pauli.observe_ising, arm_rank=24, back_rank=16, observability='trace_only',
     )
     errs, trs = {}, {}
-    for mode in ('none', 'trace', 'full'):
+    for mode in ('none', 'trace_only', 'full'):
         _, (_, _, _, mz, czz, _), info = solve_manybody(
             mpo_f, mpo_a, init2, t_max=1.5, step=0.15, bath=cbath,
             observables=(obs2 if mode == 'full' else None),
@@ -158,8 +159,8 @@ def test_coupled_idtr_fock_twosided_lr_bt_advantage_and_exact_trace():
         )
         errs[mode] = max(float(np.max(np.abs(mz - mz_ref))), float(np.max(np.abs(czz - czz_ref))))
         trs[mode] = info['max_tr_err']
-    assert trs['trace'] < 1e-13 and trs['full'] < 1e-13
-    assert errs['full'] < 0.2 * errs['trace'] and errs['full'] < 0.3 * errs['none']
+    assert trs['trace_only'] < 1e-13 and trs['full'] < 1e-13
+    assert errs['full'] < 0.2 * errs['trace_only'] and errs['full'] < 0.3 * errs['none']
 
 
 def test_brownian_pair_gate_exact_and_contractive():

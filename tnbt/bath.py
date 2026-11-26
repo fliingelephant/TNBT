@@ -446,8 +446,8 @@ def metric(basis, site_params, shared_bath, degree, *, n_sites=None, custom_metr
     if custom_metric is not None:
         if isinstance(custom_metric, bt.LocalMetric):
             return [custom_metric] * n_sites
-        if isinstance(custom_metric, tuple) and len(custom_metric) == 2 and isinstance(custom_metric[0], jnp.ndarray):
-            s_arg, si_arg = custom_metric
+        if isinstance(custom_metric, tuple) and len(custom_metric) == 2 and isinstance(custom_metric[0], (jnp.ndarray, np.ndarray)):
+            s_arg, si_arg = jnp.asarray(custom_metric[0]), jnp.asarray(custom_metric[1])
             return [bt.LocalMetric(to_ortho=s_arg, from_ortho=si_arg)] * n_sites
         return list(custom_metric)
     if basis in ('wh', 'wh_anchored') and degree % 2 != 0:

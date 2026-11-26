@@ -303,7 +303,8 @@ def test_householder_qr_matches_lapack_end_to_end(monkeypatch):
     b = dict(freq=[140.0, 280.0], rate=[40.0, 60.0], hr=[0.07, 0.04], temp=[77.0, 77.0])
     case = dict(hamiltonian=h, rho0=rho0, bath=b, dt_out=4.0, t_max=16.0)
     kw = dict(step_fs=8.0, degree=4, arm_rank=8, back_rank=8, observability='full',
-              observables=2, max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8)
+              observables=comb_1ex.shadow_observables(2, 2, seed=0), max_lags=6,
+              dual_arm_rank=8, dual_back_rank=8, bundle_rank=8)
     _, r_cpu, _ = solve(case, **kw)
     monkeypatch.setattr(bt, 'qr', bt._householder_qr)
     jax.clear_caches()
@@ -329,7 +330,7 @@ def test_exact_lindblad_dimer_oracle(bath_spec):
     site_baths = [bath_spec, bath_spec] if isinstance(bath_spec, dict) else bath_spec
     times, rhos, _ = solve(
         case, step_fs=4.0, degree=6, arm_rank=12, back_rank=12,
-        observability='full', observables=2, max_lags=6,
+        observability='full', observables=comb_1ex.shadow_observables(2, 2, seed=0), max_lags=6,
         dual_arm_rank=12, dual_back_rank=12, bundle_rank=12,
     )
     ref = _dense_lindblad_dimer(h, site_baths, rho0, times, n_fock=8)
@@ -351,8 +352,9 @@ def test_all_observability_modes_and_bases_match_oracle(observability, basis):
     deg = 5 if basis == 'fock' else 6
     times, rhos, info = solve(
         case, step_fs=4.0, degree=deg, arm_rank=16, back_rank=14,
-        observability=observability, basis=basis, observables=2, max_lags=6,
-        dual_arm_rank=10, dual_back_rank=10, bundle_rank=10,
+        observability=observability, basis=basis,
+        observables=(comb_1ex.shadow_observables(2, 2, seed=0) if observability == 'full' else None),
+        max_lags=6, dual_arm_rank=10, dual_back_rank=10, bundle_rank=10,
     )
     ref = _dense_lindblad_dimer(h, baths, rho0, times, n_fock=8)
     assert info['observability'] == observability and info['basis'] == basis
@@ -384,7 +386,8 @@ def test_dual_iters_matches_exact_oracle(dual_iters):
     case = dict(hamiltonian=h, rho0=rho0, bath=b, dt_out=2.0, t_max=20.0)
     times, rhos, info = solve(
         case, step_fs=4.0, degree=6, arm_rank=12, back_rank=12,
-        observability='full', dual_iters=dual_iters, observables=2, max_lags=6,
+        observability='full', dual_iters=dual_iters,
+        observables=comb_1ex.shadow_observables(2, 2, seed=0), max_lags=6,
         dual_arm_rank=12, dual_back_rank=12, bundle_rank=12,
     )
     ref = _dense_lindblad_dimer(h, [b, b], rho0, times, n_fock=8)
@@ -447,14 +450,15 @@ def test_site_specific_variable_mode_counts_and_adaptive_lags():
         dict(freq=[110.0, 300.0], rate=[200.0, 240.0], hr=[0.22, 0.10], temp=[300.0, 300.0]),
     ]
     case = dict(hamiltonian=h, rho0=rho0, bath=baths, dt_out=4.0, t_max=32.0)
+    obs3 = comb_1ex.shadow_observables(3, 2, seed=0)
     t_fixed, r_fixed, info_fixed = solve(
         case, step_fs=8.0, degree=4, arm_rank=8, back_rank=8,
-        observability='full', observables=2, max_lags=40, stop_tol=0.0,
+        observability='full', observables=obs3, max_lags=40, stop_tol=0.0,
         dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
     )
     t_adapt, r_adapt, info_adapt = solve(
         case, step_fs=8.0, degree=4, arm_rank=8, back_rank=8,
-        observability='full', observables=2, max_lags=40, stop_tol=5e-3,
+        observability='full', observables=obs3, max_lags=40, stop_tol=5e-3,
         dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
     )
     assert np.allclose(t_fixed, t_adapt) and not info_fixed['shared_bath']
@@ -520,18 +524,20 @@ def test_pluggable_propagator_tebd_and_backbone_bundle():
     case = dict(hamiltonian=h, rho0=rho0, bath=b, dt_out=4.0, t_max=32.0)
 
     custom_prop = comb_1ex.make_tdvp_propagator(jnp.asarray(h), k_exp=3, krylov_dim=8, n_substeps=2)
-    def diag_observable(key, n_sites):
-        diag = jax.random.normal(key, (n_sites,), dtype=jnp.float64)
-        return comb_1ex.matrix_network(jnp.diag((diag - jnp.mean(diag)).astype(jnp.complex128)))
+    diag_obs = [
+        jnp.diag((d - jnp.mean(d)).astype(jnp.complex128))
+        for d in (jax.random.normal(jax.random.key(i), (3,), dtype=jnp.float64) for i in range(2))
+    ]
 
     _, r_def, info_def = solve(
         case, step_fs=8.0, degree=4, arm_rank=8, back_rank=12, observability='full',
-        observables=2, max_lags=8, dual_arm_rank=8, dual_back_rank=12, bundle_rank=8,
+        observables=comb_1ex.shadow_observables(3, 2, seed=0),
+        max_lags=8, dual_arm_rank=8, dual_back_rank=12, bundle_rank=8,
     )
     _, r_cus, info_cus = solve(
         case, step_fs=8.0, degree=4, arm_rank=8, back_rank=12, observability='full',
-        propagator=custom_prop, observable=diag_observable,
-        observables=2, max_lags=8, dual_arm_rank=8, dual_back_rank=12, bundle_rank=8,
+        propagator=custom_prop, observables=diag_obs,
+        max_lags=8, dual_arm_rank=8, dual_back_rank=12, bundle_rank=8,
     )
     assert info_def['backbone_bt'] and info_cus['backbone_bt']
     assert float(np.max(np.abs(r_def - r_cus))) < 5e-4
@@ -561,6 +567,7 @@ def test_pluggable_propagator_tebd_and_backbone_bundle():
     t2, r_tebd, _ = solve(
         dict(hamiltonian=h2, rho0=r2, bath=b2, dt_out=4.0, t_max=20.0),
         step_fs=4.0, degree=6, arm_rank=10, back_rank=10, observability='full',
+        observables=comb_1ex.shadow_observables(2, 2, seed=0),
         max_lags=6, dual_arm_rank=10, dual_back_rank=10, bundle_rank=10,
         propagator=comb_1ex.make_tebd_propagator(h2, n_substeps=1),
     )
@@ -657,9 +664,11 @@ def test_custom_gates_full_bt_identity():
         for k in range(2)
     ], axis=0)
 
+    obs5 = comb_1ex.shadow_observables(n_sites, 2, seed=0)
     for obs in ('trace', 'full'):
         for name, prop in (('tdvp', comb_1ex.make_tdvp_propagator(h)), ('tebd', comb_1ex.make_tebd_propagator(h))):
             kw = dict(step_fs=2.0, degree=6, arm_rank=10, back_rank=10, observability=obs,
+                      observables=(obs5 if obs == 'full' else None),
                       max_lags=6, dual_arm_rank=6, dual_back_rank=6, bundle_rank=10,
                       backbone_bt=True, dual_iters=1, propagator=prop)
             _, r_ref, _ = solve(case, **kw)
@@ -690,13 +699,14 @@ def test_biorthogonal_dual_basis_invariants():
     s1, si1 = bath.fock_to_ortho(p1, degree=nb)
     gf1 = bath.fock_mode_gates(p1, jnp.asarray(4.0), degree=nb, adjoint=False)
     gb1 = bath.fock_mode_gates(p1, jnp.asarray(4.0), degree=nb, adjoint=True)
+    obs2 = comb_1ex.shadow_observables(2, 2, seed=0)
     _, r_auto, _ = solve(
         case, step_fs=4.0, degree=nb, arm_rank=10, back_rank=10, observability='full',
-        basis='fock', max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
+        observables=obs2, basis='fock', max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
     )
     _, r_custom, _ = solve(
         case, step_fs=4.0, degree=nb, arm_rank=10, back_rank=10, observability='full',
-        max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
+        observables=obs2, max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
         custom_gates=(gf1, gb1), custom_metric=bt.LocalMetric(to_ortho=s1, from_ortho=si1),
     )
     assert float(np.max(np.abs(r_auto - r_custom))) < 1e-12
@@ -763,9 +773,10 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     b_site = dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0])
     p_site = bath.bath_parameters(jnp.asarray([[150.0], [40.0], [0.08], [77.0]], dtype=jnp.float64))
     case2 = dict(hamiltonian=h2, rho0=rho2, bath=b_site, dt_out=4.0, t_max=16.0)
+    obs2 = comb_1ex.shadow_observables(2, 2, seed=0)
     _, r_ref2, _ = solve(
         case2, step_fs=4.0, degree=6, arm_rank=12, back_rank=12, k_exp=0,
-        observability='full', dual_iters=1, max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
+        observability='full', observables=obs2, dual_iters=1, max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
     )
     gf_bg = bath.mode_gates(p_site, jnp.asarray(4.0), degree=6, adjoint=False)
     gb_bg = bath.mode_gates(p_site, jnp.asarray(4.0), degree=6, adjoint=True)
@@ -774,7 +785,7 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     lm_wh = bt.LocalMetric(trace_vec=bath.wh_trace_vector(6))
     _, r_mix_wh, _ = solve(
         case2, step_fs=4.0, degree=6, arm_rank=12, back_rank=12, k_exp=0,
-        observability='full', dual_iters=1, max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
+        observability='full', observables=obs2, dual_iters=1, max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
         custom_gates=([gf_bg, gf_wh], [gb_bg, gb_wh]), custom_metric=[bt.LocalMetric(), lm_wh],
     )
     assert float(np.max(np.abs(np.trace(r_mix_wh, axis1=1, axis2=2) - 1.0))) < 1e-13
@@ -793,7 +804,7 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     b_empty = dict(freq=[], rate=[], hr=[], temp=[])
     _, r_eb, _ = solve(
         dict(hamiltonian=h2, rho0=rho2, bath=[b_empty, b_site], dt_out=4.0, t_max=12.0),
-        step_fs=4.0, degree=4, arm_rank=8, back_rank=8, observability='full', max_lags=4,
+        step_fs=4.0, degree=4, arm_rank=8, back_rank=8, observability='full', observables=obs2, max_lags=4,
     )
     assert np.all(np.isfinite(r_eb)) and float(np.max(np.abs(np.trace(r_eb, axis1=1, axis2=2) - 1.0))) < 1e-13
 
@@ -801,7 +812,7 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     g_d3 = np.broadcast_to(np.eye(3, dtype=np.complex128), (1, 4, 3, 3)).copy()
     _, r_het, _ = solve(
         dict(hamiltonian=h2, rho0=rho2, bath=b_site, dt_out=4.0, t_max=8.0),
-        step_fs=4.0, arm_rank=6, back_rank=6, observability='full', max_lags=3,
+        step_fs=4.0, arm_rank=6, back_rank=6, observability='full', observables=obs2, max_lags=3,
         custom_gates=([g_d2, g_d3], [g_d2, g_d3]),
     )
     assert np.all(np.isfinite(r_het)) and float(np.max(np.abs(np.trace(r_het, axis1=1, axis2=2) - 1.0))) < 1e-13
@@ -834,7 +845,8 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     ]
     t_wa, r_wa, info_wa = solve(
         dict(hamiltonian=h2, rho0=rho2, bath=b_dimer, dt_out=2.0, t_max=16.0),
-        step_fs=4.0, degree=6, arm_rank=12, back_rank=12, observability='full', basis='wh_anchored', max_lags=6,
+        step_fs=4.0, degree=6, arm_rank=12, back_rank=12, observability='full',
+        observables=obs2, basis='wh_anchored', max_lags=6,
     )
     assert info_wa['basis'] == 'wh_anchored'
     assert float(np.max(np.abs(r_wa - _dense_lindblad_dimer(h2, b_dimer, rho2, t_wa, n_fock=8)))) < 2e-3
@@ -844,5 +856,5 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     c48 = dict(hamiltonian=h2, rho0=rho2, bath=b48, dt_out=4.0, t_max=12.0)
     with pytest.raises(ValueError, match='wh_anchored'):
         solve(c48, step_fs=4.0, degree=8, arm_rank=8, back_rank=8, observability='trace', basis='wh')
-    _, r48_wa, _ = solve(c48, step_fs=4.0, degree=8, arm_rank=8, back_rank=8, observability='full', basis='wh_anchored', max_lags=4)
+    _, r48_wa, _ = solve(c48, step_fs=4.0, degree=8, arm_rank=8, back_rank=8, observability='full', observables=obs2, basis='wh_anchored', max_lags=4)
     assert np.all(np.isfinite(r48_wa)) and float(np.max(np.abs(np.trace(r48_wa, axis1=1, axis2=2) - 1.0))) < 1e-13

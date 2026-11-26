@@ -137,6 +137,11 @@ def shadow_observable_network(key, sites):
     return roots
 
 
+def shadow_observables(sites, count=2, seed=0):
+    """Build `count` independent traceless unit-modulus 2-design observable comb MPSs."""
+    return [shadow_observable_network(jax.random.key(seed + idx), sites) for idx in range(count)]
+
+
 @partial(jax.jit, static_argnames=('cap', 'exact'))
 def split_right(a, cap=math.inf, *, exact='e0', prefix_sites=1):
     """Left-orthogonalize site `a` into `(q_root, bond_c)`."""
@@ -1341,15 +1346,19 @@ def compress_backbone(proj_roots, cap, seed=0):
 
 def build_future(
     hamiltonian, site_params, shared_bath, step_fs, *,
-    degree=6, observables=2, max_lags=75, stop_tol=2e-3,
+    degree=6, observables=None, max_lags=75, stop_tol=2e-3,
     dual_arm_rank=6, dual_back_rank=6, bundle_rank=16,
     backbone_bt=True, backbone_bundle_rank=16,
-    observable=shadow_observable_network, propagator=None,
-    k_exp=2, krylov_dim=6, expander=expand_bond_cbe,
-    seed=0, adjoint=True, initial=None, guide=None,
+    propagator=None, k_exp=2, krylov_dim=6, expander=expand_bond_cbe,
+    seed=0, adjoint=True, guide=None,
     basis='bargmann', custom_gates=None, custom_metric=None,
 ):
     """Run one primal or dual observability pass on `comb_1ex`."""
+    if observables is None or isinstance(observables, (int, np.integer)) or len(observables) == 0:
+        raise ValueError(
+            "observability='full' requires an explicit non-empty sequence of `observables` "
+            "(comb TNs or (N, N) matrices, e.g. `comb_1ex.shadow_observables(n, 2, seed=0)`)."
+        )
     n_sites = hamiltonian.shape[0]
     leg_metrics = bath.metric(
         basis, site_params if custom_gates is None else None, shared_bath, degree,
@@ -1379,8 +1388,10 @@ def build_future(
     with_backbone = backbone_bt and n_sites > 1
     terms = [([], []) if m > 0 else None for m in mode_counts]
     root_terms = [[] for _ in range(n_sites)] if with_backbone else None
-    init_nets = (list(initial) if initial is not None
-                 else [observable(jax.random.key(seed + idx), n_sites) for idx in range(observables)])
+    init_nets = [
+        matrix_network(obs) if isinstance(obs, (jnp.ndarray, np.ndarray)) else obs
+        for obs in observables
+    ]
 
     site_idx = [jnp.asarray(s, dtype=jnp.int64) for s in range(n_sites)]
     has_bath = any(m > 0 for m in mode_counts)

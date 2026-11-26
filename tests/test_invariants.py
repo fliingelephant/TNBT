@@ -250,10 +250,10 @@ def test_long_chain_m100_scale_invariance_di0_and_di1(basis, degree):
 
     for adjoint in (True, False):
         fut = comb_1ex.build_future(
-            h2, [params], True, 4.0, degree=degree, observables=1, max_lags=3,
-            stop_tol=0.0, dual_arm_rank=4, dual_back_rank=4, bundle_rank=4,
+            h2, [params], True, 4.0, degree=degree,
+            observables=(comb_1ex.shadow_observables(2, 1, seed=0) if adjoint else [comb_1ex.matrix_network(rho0)]),
+            max_lags=3, stop_tol=0.0, dual_arm_rank=4, dual_back_rank=4, bundle_rank=4,
             basis=basis, adjoint=adjoint,
-            initial=(None if adjoint else [comb_1ex.matrix_network(rho0)]),
         )
         _, heads = fut['bundles'][0]
         for idx in (0, 50, m_modes - 1):
@@ -812,3 +812,18 @@ def test_codex_audit_7_fixes():
             np.array([-0.1 + 1j, -0.1 - 1j, -0.2 + 2j, -0.2 - 2j]),
             [1.0, 0.5, 0.2, 0.1], 1.0, [2],
         )
+
+    # 8. `solve()` requires explicit `observables` sequence (rejects None / int; matrix == comb TN)
+    h2 = np.array([[0.0, 60.0], [60.0, 90.0]], dtype=np.float64)
+    r2 = np.array([[0.7, 0.2], [0.2, 0.3]], dtype=np.complex128)
+    c2 = dict(hamiltonian=h2, rho0=r2, bath=dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0]), dt_out=4.0, t_max=8.0)
+    with pytest.raises(ValueError, match='observables'):
+        solve(c2, step_fs=4.0, degree=4, arm_rank=6, back_rank=6, observability='full')
+    with pytest.raises(ValueError, match='observables'):
+        solve(c2, step_fs=4.0, degree=4, arm_rank=6, back_rank=6, observability='full', observables=2)
+    o_mats = [np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128),
+              np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)]
+    o_tns = [comb_1ex.matrix_network(m) for m in o_mats]
+    _, r_m, _ = solve(c2, step_fs=4.0, degree=4, arm_rank=6, back_rank=6, observability='full', observables=o_mats, max_lags=4)
+    _, r_t, _ = solve(c2, step_fs=4.0, degree=4, arm_rank=6, back_rank=6, observability='full', observables=o_tns, max_lags=4)
+    assert float(np.max(np.abs(r_m - r_t))) < 1e-14

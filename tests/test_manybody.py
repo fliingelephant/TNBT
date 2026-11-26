@@ -7,7 +7,7 @@ from scipy.linalg import expm
 from scipy.sparse.linalg import expm_multiply
 
 from tnbt import bath, solve, solve_manybody
-from tnbt.tn import comb_pauli
+from tnbt.tn import comb_1ex, comb_pauli
 
 
 def _kron_list(mats):
@@ -320,7 +320,11 @@ def test_manybody_exciton_and_n64_stability():
     assert float(np.max(np.abs(rhos_c[-1] - u @ rho0 @ u.conj().T))) < 1e-5 and info_c['max_tr_err'] < 1e-13
 
     b = dict(freq=np.array([150.0, 240.0]), rate=np.array([30.0, 20.0]), hr=np.array([0.05, 0.03]), temp=np.array([77.0, 0.0]))
-    _, r_se, _ = solve(dict(hamiltonian=h, rho0=rho0, bath=b, dt_out=8.0, t_max=32.0), step_fs=8.0, degree=6, arm_rank=10, back_rank=12, observability='full')
+    _, r_se, _ = solve(
+        dict(hamiltonian=h, rho0=rho0, bath=b, dt_out=8.0, t_max=32.0),
+        step_fs=8.0, degree=6, arm_rank=10, back_rank=12, observability='full',
+        observables=comb_1ex.shadow_observables(4, 2, seed=0),
+    )
     _, (_, r_mb), info_mb = solve_manybody(
         mpo_ex_fwd, mpo_ex_adj, init_ex, t_max=32.0, step=8.0, bath=b,
         observables=obs_ex, observe=comb_pauli.observe_single_exciton,

@@ -90,7 +90,7 @@ def solve(
     k_exp=2,
     krylov_dim=6,
     expander=comb_1ex.expand_bond_cbe,
-    observables=2,
+    observables=None,
     max_lags=75,
     stop_tol=2e-3,
     dual_arm_rank=6,
@@ -98,7 +98,6 @@ def solve(
     bundle_rank=16,
     backbone_bt=True,
     backbone_bundle_rank=16,
-    observable=comb_1ex.shadow_observable_network,
     seed=0,
     basis='bargmann',
     custom_gates=None,
@@ -107,6 +106,12 @@ def solve(
 ):
     """Evolve a single-exciton open quantum system on `comb_1ex`."""
     back_exact = _observability_exact(observability)
+    if observability == 'full' and future_metric is None:
+        if observables is None or isinstance(observables, (int, np.integer)) or len(observables) == 0:
+            raise ValueError(
+                "observability='full' requires an explicit non-empty sequence of `observables` "
+                "(comb TNs or (N, N) matrices, e.g. `comb_1ex.shadow_observables(n, 2, seed=0)`)."
+            )
     _, row_fn = bath_mod.gate_fn_for(basis)
     n_sites, hamiltonian, rho0, bath_spec, dt_out, t_max = _unpack_case(case)
     if custom_gates is not None:
@@ -140,14 +145,12 @@ def solve(
                 pilot_init = (comb_1ex.matrix_network(rho0),)
             return comb_1ex.build_future(
                 hamiltonian, site_params, shared_bath, step_fs,
-                degree=degree, observables=observables,
+                degree=degree, observables=(observables if adjoint else pilot_init),
                 max_lags=(max_lags if adjoint else pilot_lags), stop_tol=stop_tol,
                 dual_arm_rank=dual_arm_rank, dual_back_rank=dual_back_rank,
                 bundle_rank=bundle_rank, backbone_bt=backbone_bt,
                 backbone_bundle_rank=backbone_bundle_rank,
-                observable=observable, propagator=propagator,
-                seed=seed, adjoint=adjoint,
-                initial=(None if adjoint else pilot_init),
+                propagator=propagator, seed=seed, adjoint=adjoint,
                 guide=guide, basis=basis,
                 custom_gates=custom_gates, custom_metric=custom_metric,
             )

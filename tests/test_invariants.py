@@ -301,8 +301,25 @@ def test_pauli_global_identity_stripping_invariance():
     cross = float(comb_pauli.inner_product_frames(comb_pauli.vacuum_frame(zz), comb_pauli.vacuum_frame(stripped)))
     assert abs(nrm_str - nrm_orig) < 1e-12 and abs(cross - nrm_orig) < 1e-12
 
+    # Representation invariance: minimal span(S, e0) canonicalize is idempotent & invariant under ZZ vs ZZ+4I-4I (even k_exp=0)
+    c_zz = comb_pauli.canonicalize(zz, cap=6, exact='e0')
+    c_zz2 = comb_pauli.canonicalize(c_zz, cap=6, exact='e0')
+    c_str = comb_pauli.canonicalize(stripped, cap=6, exact='e0')
+    for s in range(1, n_sites):
+        q1 = np.asarray(c_zz[s]).reshape(c_zz[s].shape[0], -1)
+        q2 = np.asarray(c_zz2[s]).reshape(c_zz2[s].shape[0], -1)
+        q3 = np.asarray(c_str[s]).reshape(c_str[s].shape[0], -1)
+        assert np.linalg.norm(q1.T @ q1 - q2.T @ q2) < 1e-14
+        assert np.linalg.norm(q1.T @ q1 - q3.T @ q3) < 1e-14
+
     mpo_f = comb_pauli.build_superradiance_mpo(n_sites, 0.02, adjoint=False)
     mpo_a = comb_pauli.build_superradiance_mpo(n_sites, 0.02, adjoint=True)
+    r_step1 = comb_pauli.apply_tdvp(c_zz, mpo_a, 4.0, 0, 6, k_exp=0, exact='e0')
+    r_step2 = comb_pauli.apply_tdvp(c_str, mpo_a, 4.0, 0, 6, k_exp=0, exact='e0')
+    f1, f2 = comb_pauli.vacuum_frame(r_step1), comb_pauli.vacuum_frame(r_step2)
+    step_d2 = float(comb_pauli.inner_product_frames(f1, f1) + comb_pauli.inner_product_frames(f2, f2)
+                    - 2.0 * comb_pauli.inner_product_frames(f1, f2))
+    assert max(step_d2, 0.0) < 1e-26
     init = comb_pauli.all_excited_roots(n_sites)
     kw = dict(t_max=12.0, step=4.0, observe=comb_pauli.observe_superradiance,
               back_rank=4, observability='full', dual_back_rank=6, backbone_bundle_rank=6, max_lags=4)
@@ -660,19 +677,65 @@ def test_unified_dual_anchor_no_skip_zero_and_direct_backbone_overlap():
     )
     assert info_het['max_tr_err'] < 1e-12 and np.all(np.isfinite(out_het))
 
-    # 5. #8: Variable-dim list path in bt.compress_chain resolves sigma=1e-11 without squaring and preserves Frobenius norm
+    # 5. #8: Unified thin-QR L1 heads: no `chain_heads`, zero squaring (1e-11), exact randomized head, arm==backbone marginal
     assert 'head_mode' not in inspect.signature(bt.compress_chain).parameters
-    assert 'head_mode' not in inspect.signature(bt.chain_heads).parameters
+    assert not hasattr(bt, 'chain_heads')
     sig = 1e-11
+    c_1 = [jnp.asarray((np.diag([1.0, sig]) @ np.array([[1.0, 1.0], [-1.0, 1.0]]) / np.sqrt(2.0))[:, None, :, None])]
+    _, heads_1, _ = bt.compress_chain(c_1, jnp.ones((2, 1, 1)), cap=2, exact=True)
+    svs_1 = jnp.linalg.svd(heads_1[0], compute_uv=False)
+    assert abs(float(svs_1[0]) - 1.0) < 1e-13 and abs(float(svs_1[1]) - sig) < 0.1 * sig
     c_list = [
         jnp.zeros((2, 1, 2, 1), dtype=jnp.float64).at[0, 0, 0, 0].set(1.0).at[1, 0, 0, 0].set(1.0),
         jnp.zeros((2, 1, 2, 1), dtype=jnp.float64).at[0, 0, 0, 0].set(1.0).at[1, 0, 1, 0].set(sig),
     ]
     g_list = jnp.ones((2, 1, 1), dtype=jnp.float64)
     _, heads_l, _ = bt.compress_chain(c_list, g_list, cap=2, exact=True)
-    svs = jnp.linalg.svd(heads_l[1], compute_uv=False)
-    assert float(jnp.min(svs)) > 0.5 * sig and abs(float(jnp.min(svs)) - sig) < 0.2 * sig
-    assert abs(float(jnp.linalg.norm(heads_l[1])) - float(jnp.linalg.norm(heads_l[0]))) < 1e-13
+    svs_l = jnp.linalg.svd(heads_l[1], compute_uv=False)
+    assert abs(float(svs_l[1] / svs_l[0]) - sig) < 0.1 * sig
+
+    # Exact randomized head (head^H head == overlap^H G overlap) and arm==backbone marginal equivalence
+    rng_h = np.random.default_rng(21)
+    u_h = np.linalg.qr(rng_h.normal(size=(280, 280)))[0]
+    v_h = np.linalg.qr(rng_h.normal(size=(300, 280)))[0]
+    s_h = np.r_[np.linspace(1.0, 0.9, 8), np.linspace(0.6, 0.3, 272)]
+    tails_h = jnp.asarray(((u_h * s_h) @ v_h.T).reshape(40, 7, 300))
+    _, head_rnd, ov_rnd = bt.sketch_basis(tails_h, jnp.broadcast_to(jnp.eye(7), (40, 7, 7)), 8, key=jax.random.key(1))
+    z_ov = np.asarray(ov_rnd).reshape(280, 8)
+    g_want, g_got = z_ov.T @ z_ov, np.asarray(head_rnd.T @ head_rnd)
+    assert float(np.linalg.norm(g_want - g_got) / np.linalg.norm(g_want)) < 1e-13
+
+    w_m = jnp.array([3.0, 2.0, 1.0])[:, None, None]
+    xs_m = jnp.pad(jnp.eye(3)[:, None, :, None], ((0, 0), (0, 0), (0, 1), (0, 0))) * jnp.sqrt(w_m)[:, :, None, :]
+    ys_m = jnp.pad(jnp.array([[1.0, 0.0], [0.0, 1.0], [0.0, 1.0]])[:, None, :, None], ((0, 0), (0, 0), (0, 2), (0, 0)))
+    at_m, ah_m, _ = bt.compress_chain(jnp.stack((xs_m, ys_m)), jnp.ones_like(w_m), 2, exact=True)
+    bt_m, bh_m = comb_pauli.compress_backbone([xs_m[:, :, :, None, :], ys_m[:, :, :, None, :]], 2, exact=True)
+    ga_m = np.asarray(ah_m[1] @ at_m[1][:, :, 0]); ga_m = ga_m.T @ ga_m
+    gb_m = np.asarray(bh_m[1] @ bt_m[1].reshape(2, -1)); gb_m = gb_m.T @ gb_m
+    ea_m = np.linalg.eigvalsh(ga_m)[-2:] / np.trace(ga_m)
+    eb_m = np.linalg.eigvalsh(gb_m)[-2:] / np.trace(gb_m)
+    assert float(np.max(np.abs(ea_m - eb_m))) < 1e-14 and float(np.max(np.abs(ea_m - 0.5))) < 1e-14
+
+    # comb_1ex O -> O + cI exact invariance (matrix & comb-TN with non-vacuum bath leg) + Pauli non-spanning guard
+    h_o = np.array([[0.0, 60.0, 0.0], [60.0, 90.0, 50.0], [0.0, 50.0, 40.0]])
+    b_o = dict(freq=[180.0], rate=[40.0], hr=[0.1], temp=[150.0])
+    c_o = dict(hamiltonian=h_o, rho0=np.diag([1.0, 0.0, 0.0]).astype(np.complex128), bath=b_o, dt_out=4.0, t_max=12.0)
+    o_base = np.diag([1.0, -1.0, 0.0])
+    kw_o = dict(step_fs=4.0, degree=3, arm_rank=2, back_rank=2, observability='full', max_lags=4, dual_arm_rank=3, dual_back_rank=3)
+    _, r_o1, _ = solve(c_o, observables=[o_base], **kw_o)
+    _, r_o2, _ = solve(c_o, observables=[o_base + 4.0 * np.eye(3)], **kw_o)
+    assert float(np.max(np.abs(r_o1 - r_o2))) < 1e-13
+    # comb_1ex strip_global_identity preserves non-vacuum bath entries on comb-TN inputs
+    net_bath = [{k: jnp.pad(v, ((0, 0), (0, 1), (0, 0))) for k, v in r.items()}
+                for r in comb_1ex.matrix_network(o_base + 4.0 * np.eye(3))]
+    net_bath[0][0, 3] = net_bath[0][0, 3].at[0, 1, 0].set(0.37)
+    net_s = comb_1ex.strip_global_identity(net_bath)
+    assert float(jnp.abs(jnp.trace(comb_1ex.contract_matrix(comb_1ex.output_frame(net_s))))) < 1e-13
+    assert abs(float(net_s[0][0, 3][0, 1, 0]) - 0.37) < 1e-14
+    z_half = jnp.asarray([1.0, 1.0]) / np.sqrt(2.0)
+    r_id = jnp.zeros((1, 4, 1, 1)).at[0, 0, 0, 0].set(1.0)
+    stripped_nc = comb_pauli.strip_global_identity([r_id], [(z_half.reshape(1, 2, 1),)], [jnp.array([1.0, 0.0])])
+    assert abs(float(jnp.linalg.norm(stripped_nc[0])) - 1.0) < 1e-14
 
 
 def test_spectroscopy_explicit_pilot_controls_and_distinct_dipoles():

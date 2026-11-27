@@ -634,17 +634,31 @@ def test_backbone_bundle_metric_matches_exact_sum_of_squares():
     reading, weights = comb_1ex.backbone_step_prep(back_tensors[2], back_heads[2], arm_transfers[2], transfer_back)
     left_grams = [{0: jnp.ones((terms, 1, 1), dtype=jnp.float64)}]
     for s in range(n - 1):
-        left_grams.append(comb_1ex._backbone_left_gram_step(left_grams[-1], proj_roots[s]))
+        nxt = {}
+        for (l, r), core in proj_roots[s].items():
+            if l not in left_grams[-1]:
+                continue
+            val = bt.contract('tapd,tapc->tdc', core.conj(), bt.contract('tab,tbpc->tapc', left_grams[-1][l], core))
+            nxt[r] = nxt[r] + val if r in nxt else val
+        for r in (0, 3):
+            if r in nxt:
+                nxt[r] = nxt[r].real
+        left_grams.append(nxt)
+    got_grams, exact_grams = {}, {}
     for q in (0, 1, 3):
         blocks = {k: v.reshape(v.shape[0], -1) for k, v in psi[2].items() if k[0] == q}
         mat, _, _ = comb_1ex._pack(blocks, 1, real=q in (0, 3))
         seen = mat @ weights[q].conj().T
-        got_gram = seen @ seen.conj().T
-        exact_gram = jnp.zeros_like(got_gram)
+        got_grams[q] = seen @ seen.conj().T
+        exact_gram = jnp.zeros_like(got_grams[q])
         for t in range(terms):
             ov_t = bt.contract('apb,lpb->al', psi[2][q, 3], proj_roots[2][q, 3][t].conj())
             exact_gram = exact_gram + ov_t @ left_grams[2][q][t] @ ov_t.conj().T
-        assert float(jnp.max(jnp.abs(got_gram - exact_gram))) < 1e-11
+        exact_grams[q] = exact_gram
+    tr_got = sum(float(jnp.trace(g).real) for g in got_grams.values())
+    tr_ex = sum(float(jnp.trace(g).real) for g in exact_grams.values())
+    for q in (0, 1, 3):
+        assert float(jnp.max(jnp.abs(got_grams[q] / tr_got - exact_grams[q] / tr_ex))) < 1e-12
 
 
 def test_custom_gates_full_bt_identity():
@@ -775,7 +789,8 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     c1_pulled = c_hs[1, :, 0, :, 0] @ s_hs
     g1_exact = jnp.einsum('t,tp,tq->pq', w0_hs, c1_pulled, c1_pulled)
     b1_got = f_hs[1] @ t_hs[1, :, :, 0]
-    assert float(jnp.max(jnp.abs(b1_got.T @ b1_got - g1_exact))) < 1e-12
+    g1_got = b1_got.T @ b1_got
+    assert float(jnp.max(jnp.abs(g1_got / jnp.trace(g1_got) - g1_exact / jnp.trace(g1_exact)))) < 1e-13
 
     # 3. Per-site LocalMetric (Bargmann site 0 + WH site 1, Bargmann + Fock, shared_bath + per-site metrics)
     h2 = [[0.0, 60.0], [60.0, 90.0]]

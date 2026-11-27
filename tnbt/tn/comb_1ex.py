@@ -142,9 +142,7 @@ def shadow_observables(sites, count=2, seed=0):
     return [shadow_observable_network(jax.random.key(seed + idx), sites) for idx in range(count)]
 
 
-@partial(jax.jit, static_argnames=('cap', 'exact'))
-def split_right(a, cap=math.inf, *, exact='e0', prefix_sites=1):
-    """Left-orthogonalize site `a` into `(q_root, bond_c)`."""
+def _split_right_impl(a, cap=math.inf, *, exact='e0', prefix_sites=1, trim_tol=0.0):
     aa, c = {}, {}
     for charge in sorted({key[1] for key in a} - {2}):
         blocks = {key: value.reshape(-1, value.shape[-1])
@@ -162,10 +160,13 @@ def split_right(a, cap=math.inf, *, exact='e0', prefix_sites=1):
                 sine = jnp.sqrt(1.0 / sites)
                 cosine = jnp.sqrt((sites - 1.0) / sites)
                 matrix = _givens(matrix, prefix_row, sine, cosine, 0)
-            left_t, right_t = bt.cut(matrix.T, cap, exact=exact)
+            left_t, right_t = bt.cut(matrix.T, cap, exact=exact, trim_tol=trim_tol)
             q, r = right_t.T, left_t.T
             if rotate_trace:
                 q = _givens(q, prefix_row, sine, -cosine, 0)
+        elif trim_tol > 0.0:
+            left_t, right_t = bt.cut(matrix.T.conj(), cap, exact=None, trim_tol=trim_tol)
+            q, r = right_t.T.conj(), left_t.T.conj()
         elif cap == math.inf:
             q, r = bt.qr(matrix)
         else:
@@ -181,6 +182,12 @@ def split_right(a, cap=math.inf, *, exact='e0', prefix_sites=1):
         if charge == 1:
             c[2] = r.conj()
     return aa, c
+
+
+@partial(jax.jit, static_argnames=('cap', 'exact'))
+def split_right(a, cap=math.inf, *, exact='e0', prefix_sites=1):
+    """Left-orthogonalize site `a` into `(q_root, bond_c)`."""
+    return _split_right_impl(a, cap=cap, exact=exact, prefix_sites=prefix_sites)
 
 
 @jax.jit
@@ -202,9 +209,7 @@ def shift_right(a, b, cap=math.inf, *, exact='e0', prefix_sites=1):
     return aa, absorb_left(c, b)
 
 
-@partial(jax.jit, static_argnames=('cap', 'exact'))
-def split_left(b, cap=math.inf, *, exact='e0', suffix_sites=1, weights=None):
-    """Right-orthogonalize site `b` into `(bond_c, q_root)` with optional BT `weights`."""
+def _split_left_impl(b, cap=math.inf, *, exact='e0', suffix_sites=1, weights=None, trim_tol=0.0):
     c, bb = {}, {}
     for charge in sorted({key[0] for key in b} - {2}):
         blocks = {key: value.reshape(value.shape[0], -1)
@@ -225,7 +230,7 @@ def split_left(b, cap=math.inf, *, exact='e0', suffix_sites=1, weights=None):
             if weight is not None:
                 weight = _givens(weight, pop_col, cosine, sine, 1)
         blk_exact = exact if (exact is not None and charge in (0, 3)) else None
-        left, right = bt.cut(matrix, cap, exact=blk_exact, weight=weight)
+        left, right = bt.cut(matrix, cap, exact=blk_exact, weight=weight, trim_tol=trim_tol)
         if rotate_trace:
             right = _givens(right, pop_col, cosine, -sine, 1)
         for key, value in _unpack(right, layout, 1, inverse).items():
@@ -238,6 +243,12 @@ def split_left(b, cap=math.inf, *, exact='e0', suffix_sites=1, weights=None):
         if charge == 1:
             c[2] = left.conj()
     return c, bb
+
+
+@partial(jax.jit, static_argnames=('cap', 'exact'))
+def split_left(b, cap=math.inf, *, exact='e0', suffix_sites=1, weights=None):
+    """Right-orthogonalize site `b` into `(bond_c, q_root)` with optional BT `weights`."""
+    return _split_left_impl(b, cap=cap, exact=exact, suffix_sites=suffix_sites, weights=weights)
 
 
 @jax.jit
@@ -259,19 +270,17 @@ def shift_left(a, b, cap=math.inf, *, exact='e0', suffix_sites=1, weights=None):
     return absorb_right(a, c), bb
 
 
-def canonicalize(roots, cap=math.inf, *, exact='e0', arm_dims=None):
-    """Sweep L->R then R->L (optionally truncating to `cap` and aligning bath-arm legs) with center at site 0."""
+def canonicalize(roots, cap=math.inf, *, exact='e0', arm_dims=None, trim_tol=1e-13):
+    """Minimal-support L->R then R->L canonicalization onto `span(S, exact)` with center at site 0."""
     roots = list(roots)
     n = len(roots)
     idx_arr = [jnp.asarray(i, dtype=jnp.int64) for i in range(n + 1)]
     for site in range(n - 1):
-        roots[site], roots[site + 1] = shift_right(
-            roots[site], roots[site + 1], exact=exact, prefix_sites=idx_arr[site + 1],
-        )
+        q, c = _split_right_impl(roots[site], exact=exact, prefix_sites=idx_arr[site + 1], trim_tol=trim_tol)
+        roots[site], roots[site + 1] = q, absorb_left(c, roots[site + 1])
     for site in range(n - 1, 0, -1):
-        roots[site - 1], roots[site] = shift_left(
-            roots[site - 1], roots[site], cap=cap, exact=exact, suffix_sites=idx_arr[n - site],
-        )
+        c, q = _split_left_impl(roots[site], cap=cap, exact=exact, suffix_sites=idx_arr[n - site], trim_tol=trim_tol)
+        roots[site - 1], roots[site] = absorb_right(roots[site - 1], c), q
     if arm_dims is not None:
         roots = [
             {k: jnp.pad(v, ((0, 0), (0, max(int(a_s) - v.shape[1], 0)), (0, 0))) for k, v in r.items()}
@@ -1256,23 +1265,44 @@ def _pad_and_project_root(root, arm_overlap, left_dims, right_dims):
     return out
 
 
+_SQRT2 = math.sqrt(2.0)
+
+
 @jax.jit
-def _backbone_left_gram_step(left_grams, site_blocks):
-    nxt = {}
+def _backbone_left_factor_step(left_factors, site_blocks):
+    pieces = {}
     for (l, r), core in site_blocks.items():
-        if l not in left_grams:
+        if l not in left_factors:
             continue
-        tmp = bt.contract('tab,tbpc->tapc', left_grams[l], core)
-        val = bt.contract('tapd,tapc->tdc', core.conj(), tmp)
-        nxt[r] = nxt[r] + val if r in nxt else val
-    for r in (0, 3):
-        if r in nxt:
-            nxt[r] = nxt[r].real
-    return nxt
+        terms, b_r = core.shape[0], core.shape[3]
+        if r in (0, 3):
+            if l == 2:
+                continue
+            moved = bt.contract('tab,tbpc->tapc', left_factors[l], core).reshape(terms, -1, b_r)
+            if l == 1:
+                pieces.setdefault(r, []).extend((_SQRT2 * moved.real, _SQRT2 * moved.imag))
+            else:
+                pieces.setdefault(r, []).append(moved.real)
+        elif r == 1:
+            moved = bt.contract('tab,tbpc->tapc', left_factors[l], core).reshape(terms, -1, b_r)
+            pieces.setdefault(1, []).append(moved)
+    nxt = {}
+    sq_sum = jnp.asarray(0.0, dtype=jnp.float64)
+    for r, plist in pieces.items():
+        stacked = plist[0] if len(plist) == 1 else jnp.concatenate(plist, axis=1)
+        _, c_r = jax.vmap(bt.qr)(stacked)
+        nxt[r] = c_r
+        sq_sum = sq_sum + (2.0 if r == 1 else 1.0) * jnp.sum(jnp.abs(c_r) ** 2)
+    sc = jnp.sqrt(sq_sum)
+    inv_sc = jnp.where(sc > 0.0, 1.0 / jnp.where(sc > 0.0, sc, 1.0), 1.0)
+    out = {r: c_r * inv_sc for r, c_r in nxt.items()}
+    if 1 in out:
+        out[2] = out[1].conj()
+    return out
 
 
 @partial(jax.jit, static_argnames=('cap',))
-def _compress_backbone_site(site_blocks, left_grams, right_overlap, site, cap, seed):
+def _compress_backbone_site(site_blocks, left_factors, right_overlap, site, cap, seed):
     tensors, heads, next_overlap = {}, {}, {}
     for q in sorted({k[0] for k in site_blocks} - {2}):
         real_bond = q in (0, 3)
@@ -1286,7 +1316,7 @@ def _compress_backbone_site(site_blocks, left_grams, right_overlap, site, cap, s
         tails, layout, inverse = _pack(sub_flat, 2, real=real_bond)
         rank = min(cap, tails.shape[2])
         basis, heads[q], ov = bt.sketch_basis(
-            tails, left_grams[q], cap, key=jax.random.key(seed + 31 * site + q),
+            tails, None, cap, key=jax.random.key(seed + 31 * site + q), left_factor=left_factors[q],
         )
         for k, block in _unpack(basis, layout, 1, inverse).items():
             block = block.reshape(rank, *sub_shapes[k])
@@ -1303,17 +1333,107 @@ def _compress_backbone_site(site_blocks, left_grams, right_overlap, site, cap, s
 def compress_backbone(proj_roots, cap, seed=0):
     n = len(proj_roots)
     terms = next(iter(proj_roots[0].values())).shape[0]
-    left_grams = [{0: jnp.ones((terms, 1, 1), dtype=jnp.float64)}]
+    left_factors = [{0: jnp.ones((terms, 1, 1), dtype=jnp.float64)}]
     for s in range(n - 1):
-        left_grams.append(_backbone_left_gram_step(left_grams[-1], proj_roots[s]))
+        left_factors.append(_backbone_left_factor_step(left_factors[-1], proj_roots[s]))
     back_tensors, back_heads = [None] * n, [None] * n
     overlap = {3: jnp.ones((terms, 1, 1), dtype=jnp.float64)}
     seed_arr = jnp.asarray(seed, dtype=jnp.int64)
     for s in range(n - 1, 0, -1):
         back_tensors[s], back_heads[s], overlap = _compress_backbone_site(
-            proj_roots[s], left_grams[s], overlap, jnp.asarray(s, dtype=jnp.int64), cap, seed_arr,
+            proj_roots[s], left_factors[s], overlap, jnp.asarray(s, dtype=jnp.int64), cap, seed_arr,
         )
     return tuple(back_tensors), tuple(back_heads)
+
+
+def strip_global_identity(roots, arms=None, id_vecs=None):
+    """Quotient out physical global identity `I_S \\otimes I_B^{\\otimes N}` when representable in the arm span."""
+    n = len(roots)
+    v_ids, alphas = [], []
+    cos_prod = 1.0
+    for s, root in enumerate(roots):
+        b_arm = next(iter(root.values())).shape[1]
+        a = None if arms is None else arms[s]
+        if a is None or len(a) == 0:
+            e0 = jnp.zeros((b_arm,), dtype=jnp.float64).at[0].set(1.0)
+            v_ids.append(e0)
+            alphas.append(e0)
+        else:
+            iv = None if id_vecs is None else id_vecs[s]
+            if iv is None:
+                rows = None
+            elif isinstance(iv, (tuple, list)):
+                rows = tuple(
+                    jnp.where((nm := jnp.linalg.norm(r.conj())) > 0.0, r.conj() / jnp.where(nm > 0.0, nm, 1.0), r.conj())
+                    for r in iv
+                )
+            else:
+                rc = iv.conj()
+                nm = jnp.linalg.norm(rc, axis=-1, keepdims=True) if rc.ndim == 2 else jnp.linalg.norm(rc)
+                rows = jnp.where(nm > 0.0, rc / jnp.where(nm > 0.0, nm, 1.0), rc)
+            v = arm_ops.contract_arm(a, rows)
+            nrm = float(jnp.linalg.norm(v))
+            cos_prod *= nrm
+            if cos_prod < 1.0 - 1e-6:
+                return list(roots)
+            alpha = v.conj()
+            if v.shape[0] < b_arm:
+                pad_k = b_arm - v.shape[0]
+                v = jnp.pad(v, (0, pad_k))
+                alpha = jnp.pad(alpha, (0, pad_k))
+            v_ids.append(v)
+            alphas.append(alpha)
+
+    frame = [{k: bt.contract('aib,i->ab', val, v) for k, val in r.items()} for r, v in zip(roots, v_ids)]
+    mat = contract_matrix(frame)
+    c_val = jnp.trace(mat).real / float(n)
+    c_abs = float(jnp.abs(c_val))
+    mat_nrm = float(jnp.linalg.norm(mat))
+    if c_abs == 0.0 or c_abs <= 1e-14 * mat_nrm:
+        return list(roots)
+
+    if n == 1:
+        r0 = dict(roots[0])
+        a0 = jnp.asarray(alphas[0].real, dtype=r0[0, 3].dtype)
+        r0[0, 3] = r0[0, 3].at[0, :, 0].add(-c_val * a0)
+        return [r0]
+
+    b0 = [1] + [0] * n
+    b3 = [0] * n + [1]
+    for s, root in enumerate(roots):
+        for (l, r), val in root.items():
+            if l == 0:
+                b0[s] = max(b0[s], val.shape[0])
+            elif l == 3:
+                b3[s] = max(b3[s], val.shape[0])
+            if r == 0:
+                b0[s + 1] = max(b0[s + 1], val.shape[2])
+            elif r == 3:
+                b3[s + 1] = max(b3[s + 1], val.shape[2])
+
+    out = []
+    for s, (root, alpha) in enumerate(zip(roots, alphas)):
+        b_arm = next(iter(root.values())).shape[1]
+        dl0 = 0 if s == 0 else 1
+        dr0 = 0 if s == n - 1 else 1
+        dl3 = 0 if s == 0 else 1
+        dr3 = 0 if s == n - 1 else 1
+        nr = {}
+        for (l, r), val in root.items():
+            pl = dl0 if l == 0 else (dl3 if l == 3 else 0)
+            pr = dr0 if r == 0 else (dr3 if r == 3 else 0)
+            nr[l, r] = jnp.pad(val, ((0, pl), (0, 0), (0, pr))) if (pl or pr) else val
+        a_r = jnp.asarray(alpha.real, dtype=jnp.float64)
+        if s < n - 1:
+            blk = nr.get((0, 0), jnp.zeros((b0[s] + dl0, b_arm, b0[s + 1] + 1), dtype=jnp.float64))
+            nr[0, 0] = blk.at[b0[s] if dl0 else 0, :, b0[s + 1]].set(a_r)
+        if s > 0:
+            blk = nr.get((3, 3), jnp.zeros((b3[s] + 1, b_arm, b3[s + 1] + dr3), dtype=jnp.float64))
+            nr[3, 3] = blk.at[b3[s], :, b3[s + 1] if dr3 else 0].set(a_r)
+        blk03 = nr.get((0, 3), jnp.zeros((b0[s] + dl0, b_arm, b3[s + 1] + dr3), dtype=jnp.float64))
+        nr[0, 3] = blk03.at[b0[s] if dl0 else 0, :, b3[s + 1] if dr3 else 0].add(-c_val * a_r)
+        out.append(nr)
+    return out
 
 
 def build_future(
@@ -1369,10 +1489,17 @@ def build_future(
     with_backbone = backbone_bt and n_sites > 1
     terms = [([], []) if m > 0 else None for m in mode_counts]
     root_terms = [[] for _ in range(n_sites)] if with_backbone else None
-    init_nets = [
-        matrix_network(obs) if isinstance(obs, (jnp.ndarray, np.ndarray)) else obs
-        for obs in observables
-    ]
+    def _prep_obs_net(obs):
+        if isinstance(obs, (jnp.ndarray, np.ndarray)):
+            mat = jnp.asarray(obs, dtype=jnp.complex128)
+            if adjoint:
+                mat = mat - (jnp.trace(mat) / float(n_sites)) * jnp.eye(n_sites, dtype=mat.dtype)
+            return matrix_network(mat)
+        if adjoint:
+            return strip_global_identity(obs)
+        return obs
+
+    init_nets = [_prep_obs_net(obs) for obs in observables]
 
     site_idx = [jnp.asarray(s, dtype=jnp.int64) for s in range(n_sites)]
     has_bath = any(m > 0 for m in mode_counts)
@@ -1423,6 +1550,10 @@ def build_future(
                     exact='e0', back_bundle=g_back, arm_transfers=arm_transfers,
                 )
                 st[0] = roots
+                snap_roots = (
+                    strip_global_identity(roots, arms, init_vecs)
+                    if (with_backbone and adjoint) else roots
+                )
                 grams = root_grams(roots, dual_arm_rank)
                 for site in range(n_sites):
                     if mode_counts[site] > 0:
@@ -1436,7 +1567,7 @@ def build_future(
                         terms[site][0].append(padded)
                         terms[site][1].append(grams[site])
                     if with_backbone:
-                        root_terms[site].append(roots[site])
+                        root_terms[site].append(snap_roots[site])
             used = lag + 1
             if stop_tol > 0.0:
                 lag_mems.append(lag_mem)

@@ -11,7 +11,7 @@ Pure-JAX core with zero imports from any other `tnbt` module:
      static-shape padding (`pad=True`).
   2. Universal local leg basis/metric `LocalMetric(to_ortho, from_ortho, trace_vec, init_vec)`
      (PyTree-native) with intrinsic adjoint `dual_map` and arbitrary-leg `pullback_leg`.
-  3. Observability compression (`sketch_basis`, `compress_chain`, `chain_heads`) and
+  3. Observability compression (`sketch_basis`, `compress_chain`) and
      unified primal-dual fixed-point driver `build_observability(..., dual_iters=0)`.
 """
 from dataclasses import dataclass
@@ -212,7 +212,7 @@ def _cut_unconstrained(matrix, cap, weight):
     return frame @ r.conj().T, q.conj().T
 
 
-def cut(matrix, cap=16, *, exact=None, weight=None, pad=False):
+def cut(matrix, cap=16, *, exact=None, weight=None, pad=False, trim_tol=0.0):
     """Unified Balanced Truncation cut `M ~= L Q` for observability `Q = (exact, weight)`.
 
     - `exact=None, weight=None`: Plain SVD (`Q = empty`).
@@ -222,6 +222,7 @@ def cut(matrix, cap=16, *, exact=None, weight=None, pad=False):
     - `weight` (`(channels, cols)`): Future observability factor minimized via lexicographic square-root SVD
       (observed directions first, plain-norm tie-breaking strictly in the unobserved nullspace).
     - `pad=True`: Zero-pad bond axis to static width `cap` (zero XLA recompilation).
+    - `trim_tol > 0`: Eager rank-revealing minimal support `span(row(M), exact)` dropping singular values `<= trim_tol * ref`.
     """
     rows, columns = matrix.shape
     dtype = matrix.dtype
@@ -234,12 +235,33 @@ def cut(matrix, cap=16, *, exact=None, weight=None, pad=False):
         weight = jnp.asarray(weight, dtype=dtype)
 
     if exact is None:
+        if trim_tol > 0.0 and weight is None and not pad:
+            u, sv, vh = jnp.linalg.svd(matrix, full_matrices=False)
+            k = int(jnp.sum(sv > trim_tol * sv[0])) if (sv.size and float(sv[0]) > 0.0) else 0
+            k = max(1, k if cap == math.inf else min(k, int(cap)))
+            return u[:, :k] * sv[:k], vh[:k, :]
         left, basis = _cut_unconstrained(matrix, cap, weight)
         return _pad_cut_factors(left, basis, cap) if pad else (left, basis)
 
     if isinstance(exact, str):
         if exact != 'e0':
             raise ValueError(f"exact string must be 'e0', got {exact!r}.")
+        if trim_tol > 0.0 and weight is None and not pad:
+            c0 = matrix[:, :1]
+            rest = matrix[:, 1:]
+            if rest.shape[1] == 0 or cap == 1:
+                return c0, jnp.zeros((1, columns), dtype=matrix.dtype).at[0, 0].set(1.0)
+            u, sv, vh = jnp.linalg.svd(rest, full_matrices=False)
+            ref = max(float(sv[0]) if sv.size else 0.0, float(jnp.linalg.norm(c0)))
+            k_rest = int(jnp.sum(sv > trim_tol * ref)) if ref > 0.0 else 0
+            if cap != math.inf:
+                k_rest = min(k_rest, int(cap) - 1)
+            if k_rest == 0:
+                return c0, jnp.zeros((1, columns), dtype=matrix.dtype).at[0, 0].set(1.0)
+            left = jnp.concatenate((c0, u[:, :k_rest] * sv[:k_rest]), axis=1)
+            basis = jnp.zeros((k_rest + 1, columns), dtype=matrix.dtype)
+            basis = basis.at[0, 0].set(1.0).at[1:, 1:].set(vh[:k_rest, :])
+            return left, basis
         if columns <= min(cap, rows + 1):
             left, basis = matrix, jnp.eye(columns, dtype=matrix.dtype)
             return _pad_cut_factors(left, basis, cap) if pad else (left, basis)
@@ -273,11 +295,13 @@ def cut(matrix, cap=16, *, exact=None, weight=None, pad=False):
             m_rot = -ph * (matrix - tau * jnp.outer(matrix @ u, u.conj()))
             w_rot = (None if weight is None else
                      -ph * (weight - tau * jnp.outer(weight @ u, u.conj())))
-            left, q_rot = cut(m_rot, cap=cap, exact='e0', weight=w_rot, pad=pad)
+            left, q_rot = cut(m_rot, cap=cap, exact='e0', weight=w_rot, pad=pad, trim_tol=trim_tol)
             q = -ph.conj() * (q_rot - tau * jnp.outer(q_rot @ u, u.conj()))
             return left, q
 
         def _without_1d(_):
+            if trim_tol > 0.0 and weight is None and not pad:
+                return cut(matrix, cap=cap, exact=None, trim_tol=trim_tol)
             left, basis = _cut_unconstrained(matrix, cap, weight)
             return _pad_cut_factors(left, basis, cap) if pad else (left, basis)
 
@@ -636,15 +660,13 @@ def should_stop_lags(weights, stop_tol):
 _EXACT_SVD_THRESHOLD = 256
 
 
-def _gram_sqrt_stack(tails, left_gram):
-    """Form stacked square-root matrix `X = stack_t(C_t A_t)` with `C_t^H C_t = G_t`."""
-    terms, bond, cols = tails.shape
+def _gram_sqrt_factor(left_gram):
+    """Square-root factor `C_t` with `C_t^H C_t == left_gram[t]`."""
     is_complex = jnp.iscomplexobj(left_gram)
     g_sym = (0.5 * (left_gram + left_gram.conj().swapaxes(-1, -2))
              if is_complex else 0.5 * (left_gram + left_gram.swapaxes(-1, -2)))
     vals, vecs = jnp.linalg.eigh(g_sym)
-    c_fac = jnp.sqrt(jnp.clip(vals, 0.0))[..., None] * vecs.conj().swapaxes(-1, -2)
-    return jnp.einsum('tab,tbc->tac', c_fac, tails).reshape(terms * bond, cols)
+    return jnp.sqrt(jnp.clip(vals, 0.0))[..., None] * vecs.conj().swapaxes(-1, -2)
 
 
 def _thin_right_svd(x_mat, rank):
@@ -669,45 +691,47 @@ def _thin_right_svd(x_mat, rank):
     return vh[:rank], sv[:rank]
 
 
-def sketch_basis(tails, left_gram, cap, *, key=None, test=None, exact=None, return_head=True):
-    """Square-root SVD compression of `tails (terms, bond, cols)` under PSD `left_gram (terms, bond, bond)`.
+def sketch_basis(tails, left_gram, cap, *, key=None, test=None, exact=None,
+                 return_head=True, left_factor=None, pad_head=False):
+    """Square-root SVD compression of `tails (terms, bond, cols)` under PSD `left_gram` (or `left_factor`).
 
     Directly decomposes `X = stack_t(C_t A_t)` (`C_t^H C_t = G_t`) without forming `X^H X`.
-    Uses deterministic exact thin SVD when `exact=True` or `min(rows, cols) <= 256` (`exact=None`),
-    and square-root randomized range-finder SVD on `X` for larger matrices.
+    Always computes the exact L1 observability head `R` on the retained subspace `V` via thin QR
+    of `X V = stack_t(C_t overlap_t)`, eliminating both randomized-sketch singular-value bias
+    and Gram-squaring precision loss across all arms and backbones.
     """
-    terms, bond, cols = tails.shape
-    rows = terms * bond
+    terms, _, cols = tails.shape
+    c_fac = _gram_sqrt_factor(left_gram) if left_factor is None else left_factor
+    rows = terms * c_fac.shape[1]
     rank = min(cap, cols)
-    x_mat = _gram_sqrt_stack(tails, left_gram)
+    x_mat = jnp.einsum('tab,tbc->tac', c_fac, tails).reshape(rows, cols)
+
     if cols <= cap:
         basis = jnp.eye(cols, dtype=tails.dtype)
         overlap = tails
-        if not return_head:
-            return basis, overlap
-        vh, sv = _thin_right_svd(x_mat, cols)
-        head = sv[:, None].astype(tails.dtype) * vh
-        return basis, head, overlap
-
-    use_exact = (exact is True) or (exact is None and min(rows, cols) <= _EXACT_SVD_THRESHOLD)
-    if use_exact or cols <= rank + _OVERSAMPLE:
-        basis, sv_kept = _thin_right_svd(x_mat, rank)
     else:
-        if test is None:
-            sketch_dim = min(cols, rank + _OVERSAMPLE)
-            if jnp.iscomplexobj(tails):
-                rw = jax.random.normal(key, (2, cols, sketch_dim), dtype=jnp.float64)
-                test = lax.complex(rw[0], rw[1])
-            else:
-                test = jax.random.normal(key, (cols, sketch_dim), dtype=jnp.float64)
-        q_l, _ = qr(x_mat @ test)
-        b_mat = q_l.conj().T @ x_mat
-        basis, sv_kept = _thin_right_svd(b_mat, rank)
+        use_exact = (exact is True) or (exact is None and min(rows, cols) <= _EXACT_SVD_THRESHOLD)
+        if use_exact or cols <= rank + _OVERSAMPLE:
+            basis, _ = _thin_right_svd(x_mat, rank)
+        else:
+            if test is None:
+                sketch_dim = min(cols, rank + _OVERSAMPLE)
+                if jnp.iscomplexobj(tails):
+                    rw = jax.random.normal(key, (2, cols, sketch_dim), dtype=jnp.float64)
+                    test = lax.complex(rw[0], rw[1])
+                else:
+                    test = jax.random.normal(key, (cols, sketch_dim), dtype=jnp.float64)
+            q_l, _ = qr(x_mat @ test)
+            b_mat = q_l.conj().T @ x_mat
+            basis, _ = _thin_right_svd(b_mat, rank)
+        overlap = jnp.einsum('tac,kc->tak', tails, basis.conj())
 
-    overlap = jnp.einsum('tac,kc->tak', tails, basis.conj())
     if not return_head:
         return basis, overlap
-    head = jnp.diag(sv_kept.astype(tails.dtype))
+    y_mat = jnp.einsum('tab,tbk->tak', c_fac, overlap).reshape(rows, rank)
+    _, head = qr(y_mat)
+    if pad_head and head.shape[0] < rank:
+        head = jnp.pad(head, ((0, rank - head.shape[0]), (0, 0)))
     return basis, head, overlap
 
 
@@ -727,47 +751,29 @@ def pad_chain(chain, bond):
 @partial(jax.jit, static_argnames=('cap', 'exact'))
 def _compress_chain_jit(chains, grams, tests, cap, exact):
     _, terms, bond, dim, _ = chains.shape
-    is_complex = jnp.iscomplexobj(chains)
+    c0 = _gram_sqrt_factor(grams)
 
-    def left_scan(gram, tensors):
-        moved = jnp.einsum('tij,tjps->tips', gram, tensors)
-        nxt = jnp.einsum('tipr,tips->trs', tensors.conj(), moved)
-        sc = jnp.linalg.norm(nxt)
-        nxt = jnp.where(sc > 0.0, nxt / jnp.where(sc > 0.0, sc, 1.0), nxt)
-        return nxt, gram
+    def left_scan(c_cur, tensors):
+        moved = jnp.einsum('tab,tbps->taps', c_cur, tensors).reshape(terms, bond * dim, bond)
+        _, c_next = jax.vmap(qr)(moved)
+        sc = jnp.linalg.norm(c_next)
+        c_next = jnp.where(sc > 0.0, c_next / jnp.where(sc > 0.0, sc, 1.0), c_next)
+        return c_next, c_cur
 
-    _, lefts = lax.scan(left_scan, grams, chains)
+    _, left_factors = lax.scan(left_scan, c0, chains)
 
     def right_sweep(overlap, data):
-        tensors, gram, test = data
+        tensors, c_fac, test = data
         tails = jnp.einsum('tipr,trk->tipk', tensors, overlap).reshape(terms, bond, dim * cap)
-        basis, next_ov = sketch_basis(
-            tails, gram, cap, test=(None if exact else test), exact=exact, return_head=False,
+        basis, head, next_ov = sketch_basis(
+            tails, None, cap, test=(None if exact else test), exact=exact,
+            left_factor=c_fac, pad_head=True,
         )
-        return next_ov, basis.reshape(cap, dim, cap)
+        return next_ov, (basis.reshape(cap, dim, cap), head)
 
     start = jnp.zeros((terms, bond, cap), dtype=chains.dtype).at[:, 0, 0].set(1.0)
-    overlap, tensors = lax.scan(right_sweep, start, (chains, lefts, tests), reverse=True)
-    weight = jnp.einsum('tik,til->kl', overlap.conj(), jnp.einsum('tij,tjl->til', grams, overlap))
-    if is_complex:
-        weight = 0.5 * (weight + weight.conj().T)
-    return tensors, weight, overlap
-
-
-@jax.jit
-def chain_heads(tensors, weight):
-    """Square-root L1 partial-trace factors `R_m (L, cap, cap)` propagated as exact Frobenius isometries."""
-    is_complex = jnp.iscomplexobj(tensors)
-    g0 = 0.5 * (weight + weight.conj().T) if is_complex else 0.5 * (weight + weight.T)
-    values, vectors = jnp.linalg.eigh(g0)
-    r0 = jnp.sqrt(jnp.clip(values, 0.0))[:, None] * vectors.conj().T
-
-    def step(r_cur, tensor):
-        _, r_next = qr(jnp.einsum('ab,bpk->apk', r_cur, tensor).reshape(-1, tensor.shape[2]))
-        return r_next, r_cur
-
-    _, factors = lax.scan(step, r0, tensors)
-    return factors
+    overlap, (tensors, heads) = lax.scan(right_sweep, start, (chains, left_factors, tests), reverse=True)
+    return tensors, heads, overlap
 
 
 def _pullback_list(items, metric, axis, adjoint_guide):
@@ -788,7 +794,7 @@ def compress_chain(
     chains, grams, cap, *,
     seed=0, metric=None, adjoint_guide=False, exact=None,
 ):
-    """Compress 1D chain terms in physical orthonormal coordinates (`g = S c`) with L1 partial-trace heads.
+    """Compress 1D chain terms in physical orthonormal coordinates (`g = S c`) with exact thin-QR L1 heads.
 
     - `adjoint_guide=False` (dual `g` -> primal `c`): compress in `g`, then pull covectors via `S^H`.
     - `adjoint_guide=True`  (primal `c` -> dual `g`): push `c -> g` via `S`, then compress in `g`.
@@ -808,10 +814,9 @@ def compress_chain(
                 tests = lax.complex(rw[0], rw[1])
             else:
                 tests = jax.random.normal(key, (length, dim * cap, cap + _OVERSAMPLE), dtype=jnp.float64)
-        tensors_ortho, weight, overlap = _compress_chain_jit(chains, grams, tests, cap, use_exact)
+        tensors_ortho, factors, overlap = _compress_chain_jit(chains, grams, tests, cap, use_exact)
         tensors = (pullback_leg(tensors_ortho, metric, axis=2, adjoint_guide=False)
                    if (metric is not None and not adjoint_guide) else tensors_ortho)
-        factors = chain_heads(tensors_ortho, weight)
         return tensors, factors, overlap
 
     # Variable-dim chain list: each element has shape (terms, b_l, d_j, b_r)
@@ -819,40 +824,31 @@ def compress_chain(
     if metric is not None and adjoint_guide:
         site_chains = _pullback_list(site_chains, metric, axis=2, adjoint_guide=True)
     length = len(site_chains)
-    is_complex = jnp.iscomplexobj(site_chains[0])
     n_terms = site_chains[0].shape[0]
-    g_cur = grams
-    lefts = [g_cur]
+    c_cur = _gram_sqrt_factor(grams)
+    left_factors = [c_cur]
     for j in range(length - 1):
-        moved = jnp.einsum('tij,tjps->tips', g_cur, site_chains[j])
-        g_cur = jnp.einsum('tipr,tips->trs', site_chains[j].conj(), moved)
-        sc = jnp.linalg.norm(g_cur)
-        g_cur = jnp.where(sc > 0.0, g_cur / jnp.where(sc > 0.0, sc, 1.0), g_cur)
-        lefts.append(g_cur)
+        t_j = site_chains[j]
+        moved = jnp.einsum('tab,tbps->taps', c_cur, t_j).reshape(n_terms, c_cur.shape[1] * t_j.shape[2], t_j.shape[3])
+        _, c_cur = jax.vmap(qr)(moved)
+        sc = jnp.linalg.norm(c_cur)
+        c_cur = jnp.where(sc > 0.0, c_cur / jnp.where(sc > 0.0, sc, 1.0), c_cur)
+        left_factors.append(c_cur)
 
     overlap = jnp.ones((n_terms, 1, 1), dtype=site_chains[0].dtype)
     tensors_ortho = [None] * length
+    heads = [None] * length
     for j in range(length - 1, -1, -1):
         t_j = site_chains[j]
         b_l, d_j = t_j.shape[1], t_j.shape[2]
         cap_r = overlap.shape[2]
         tails = jnp.einsum('tipr,trk->tipk', t_j, overlap).reshape(n_terms, b_l, d_j * cap_r)
-        basis, overlap = sketch_basis(
-            tails, lefts[j], cap,
-            key=jax.random.key(int(seed) + 37 * j), exact=exact, return_head=False,
+        basis, heads[j], overlap = sketch_basis(
+            tails, None, cap,
+            key=jax.random.key(int(seed) + 37 * j), exact=exact, left_factor=left_factors[j],
         )
         tensors_ortho[j] = basis.reshape(basis.shape[0], d_j, cap_r)
 
     tensors = (_pullback_list(tensors_ortho, metric, axis=1, adjoint_guide=False)
                if (metric is not None and not adjoint_guide) else tensors_ortho)
-
-    weight = jnp.einsum('tik,til->kl', overlap.conj(), jnp.einsum('tij,tjl->til', grams, overlap))
-    weight = 0.5 * (weight + weight.conj().T) if is_complex else 0.5 * (weight + weight.T)
-    vals, vecs = jnp.linalg.eigh(weight)
-    r_cur = jnp.sqrt(jnp.clip(vals, 0.0))[:, None] * vecs.conj().T
-
-    heads = []
-    for t_j in tensors_ortho:
-        heads.append(r_cur)
-        _, r_cur = qr(jnp.einsum('ab,bpk->apk', r_cur, t_j).reshape(-1, t_j.shape[2]))
     return tuple(tensors), tuple(heads), overlap

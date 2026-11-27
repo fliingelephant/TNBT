@@ -142,14 +142,16 @@ def kick_bra(roots, mu, create=True):
     return [{((l[1], l[0]), (r[1], r[0])): v.conj() for (l, r), v in r_s.items()} for r_s in kicked]
 
 
-@partial(jax.jit, static_argnames=('cap',))
-def split_right(a, cap=math.inf):
+def _split_right_impl(a, cap=math.inf, trim_tol=0.0):
     aa, c = {}, {}
     for q in sorted({r for _, r in a}):
         keys = sorted(k for k in a if k[1] == q)
         pieces = [a[k].reshape(-1, a[k].shape[-1]) for k in keys]
         mat = jnp.concatenate(pieces, axis=0)
-        if cap == math.inf:
+        if trim_tol > 0.0:
+            left_t, right_t = bt.cut(mat.T.conj(), cap, exact=None, trim_tol=trim_tol)
+            q_mat, r_mat = right_t.T.conj(), left_t.T.conj()
+        elif cap == math.inf:
             q_mat, r_mat = bt.qr(mat)
         else:
             left_t, right_t = bt.svd_right(mat.T.conj(), cap)
@@ -163,6 +165,11 @@ def split_right(a, cap=math.inf):
     return aa, c
 
 
+@partial(jax.jit, static_argnames=('cap',))
+def split_right(a, cap=math.inf):
+    return _split_right_impl(a, cap=cap)
+
+
 @jax.jit
 def absorb_left(c, b):
     return {k: jnp.einsum('ab,bcr->acr', c[k[0]], v) for k, v in b.items() if k[0] in c}
@@ -174,15 +181,14 @@ def shift_right(a, b, cap=math.inf):
     return aa, absorb_left(c, b)
 
 
-@partial(jax.jit, static_argnames=('cap',))
-def split_left(b, cap=math.inf, weights=None):
+def _split_left_impl(b, cap=math.inf, weights=None, trim_tol=0.0):
     c, bb = {}, {}
     for q in sorted({l for l, _ in b}):
         keys = sorted(k for k in b if k[0] == q)
         pieces = [b[k].reshape(b[k].shape[0], -1) for k in keys]
         mat = jnp.concatenate(pieces, axis=1)
         weight = None if weights is None else weights.get(q)
-        left, right = bt.cut(mat, cap, exact=None, weight=weight)
+        left, right = bt.cut(mat, cap, exact=None, weight=weight, trim_tol=trim_tol)
         off = 0
         for k, piece in zip(keys, pieces):
             nc = piece.shape[1]
@@ -190,6 +196,11 @@ def split_left(b, cap=math.inf, weights=None):
             off += nc
         c[q] = left
     return c, bb
+
+
+@partial(jax.jit, static_argnames=('cap',))
+def split_left(b, cap=math.inf, weights=None):
+    return _split_left_impl(b, cap=cap, weights=weights)
 
 
 @jax.jit
@@ -235,13 +246,16 @@ def ensure_sectors(roots):
     return out
 
 
-def canonicalize(roots, cap=math.inf):
+def canonicalize(roots, cap=math.inf, *, trim_tol=1e-13):
+    """Minimal-support L->R then R->L canonicalization with center at site 0."""
     roots = list(roots)
     n = len(roots)
     for s in range(n - 1):
-        roots[s], roots[s + 1] = shift_right(roots[s], roots[s + 1])
+        q, c = _split_right_impl(roots[s], trim_tol=trim_tol)
+        roots[s], roots[s + 1] = q, absorb_left(c, roots[s + 1])
     for s in range(n - 1, 0, -1):
-        roots[s - 1], roots[s] = shift_left(roots[s - 1], roots[s], cap=cap)
+        c, q = _split_left_impl(roots[s], cap=cap, trim_tol=trim_tol)
+        roots[s - 1], roots[s] = absorb_right(roots[s - 1], c), q
     return roots
 
 
@@ -1131,22 +1145,31 @@ def _pad_and_project_root_complex(root, arm_overlap, left_dims, right_dims):
 
 
 @jax.jit
-def _backbone_left_gram_step_complex(left_grams, site_blocks):
-    nxt = {}
+def _backbone_left_factor_step_complex(left_factors, site_blocks):
+    pieces = {}
     for (l, r), core in site_blocks.items():
-        if l not in left_grams:
+        if l not in left_factors:
             continue
-        tmp = jnp.einsum('tab,tbpc->tapc', left_grams[l], core)
-        val = jnp.einsum('tapd,tapc->tdc', core.conj(), tmp)
-        nxt[r] = nxt[r] + val if r in nxt else val
-    return nxt
+        terms = core.shape[0]
+        moved = jnp.einsum('tab,tbpc->tapc', left_factors[l], core).reshape(terms, -1, core.shape[3])
+        pieces.setdefault(r, []).append(moved)
+    nxt = {}
+    sq_sum = jnp.asarray(0.0, dtype=jnp.float64)
+    for r, plist in pieces.items():
+        stacked = plist[0] if len(plist) == 1 else jnp.concatenate(plist, axis=1)
+        _, c_r = jax.vmap(bt.qr)(stacked)
+        nxt[r] = c_r
+        sq_sum = sq_sum + jnp.sum(jnp.abs(c_r) ** 2)
+    sc = jnp.sqrt(sq_sum)
+    inv_sc = jnp.where(sc > 0.0, 1.0 / jnp.where(sc > 0.0, sc, 1.0), 1.0)
+    return {r: c_r * inv_sc for r, c_r in nxt.items()}
 
 
 @partial(jax.jit, static_argnames=('cap',))
-def _compress_backbone_site_complex(site_blocks, left_grams, right_overlap, site, cap, seed):
+def _compress_backbone_site_complex(site_blocks, left_factors, right_overlap, site, cap, seed):
     tensors, heads, next_overlap = {}, {}, {}
     for q in sorted({k[0] for k in site_blocks}):
-        if q not in left_grams:
+        if q not in left_factors:
             continue
         sub_keys = sorted(k for k in site_blocks if k[0] == q and k[1] in right_overlap)
         if not sub_keys:
@@ -1159,7 +1182,8 @@ def _compress_backbone_site_complex(site_blocks, left_grams, right_overlap, site
         tails = jnp.concatenate(pieces, axis=2)
         rank = min(cap, tails.shape[2])
         basis, heads[q], ov = bt.sketch_basis(
-            tails, left_grams[q], cap, key=jax.random.key(seed + 41 * site + 7 * q[0] + q[1]),
+            tails, None, cap, key=jax.random.key(seed + 41 * site + 7 * q[0] + q[1]),
+            left_factor=left_factors[q],
         )
         off = 0
         for k, piece in zip(sub_keys, pieces):
@@ -1174,14 +1198,14 @@ def _compress_backbone_complex(proj_roots, cap, seed=0):
     n = len(proj_roots)
     terms = next(iter(proj_roots[0].values())).shape[0]
     q_end = next(iter(proj_roots[-1]))[1]
-    left_grams = [{(0, 0): jnp.ones((terms, 1, 1), dtype=jnp.complex128)}]
+    left_factors = [{(0, 0): jnp.ones((terms, 1, 1), dtype=jnp.complex128)}]
     for s in range(n - 1):
-        left_grams.append(_backbone_left_gram_step_complex(left_grams[-1], proj_roots[s]))
+        left_factors.append(_backbone_left_factor_step_complex(left_factors[-1], proj_roots[s]))
     back_tensors, back_heads = [None] * n, [None] * n
     overlap = {q_end: jnp.ones((terms, 1, 1), dtype=jnp.complex128)}
     for s in range(n - 1, 0, -1):
         back_tensors[s], back_heads[s], overlap = _compress_backbone_site_complex(
-            proj_roots[s], left_grams[s], overlap, s, cap, seed,
+            proj_roots[s], left_factors[s], overlap, s, cap, seed,
         )
     return tuple(back_tensors), tuple(back_heads)
 

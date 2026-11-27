@@ -490,12 +490,11 @@ def observe_ising(frame):
 # 3. Backbone canonicalization, padding, and arm coupling
 # ---------------------------------------------------------------------------
 
-@partial(jax.jit, static_argnames=('cap', 'exact'))
-def split_right(a, cap=math.inf, *, exact='e0'):
+def _split_right_impl(a, cap=math.inf, *, exact='e0', trim_tol=0.0):
     b_l, _, a_s, b_r = a.shape
     mat = a.reshape(b_l * 4 * a_s, b_r)
-    if exact is not None:
-        left_t, right_t = bt.cut(mat.T, cap, exact=exact)
+    if exact is not None or trim_tol > 0.0:
+        left_t, right_t = bt.cut(mat.T, cap, exact=exact, trim_tol=trim_tol)
         q, r = right_t.T, left_t.T
     elif cap == math.inf:
         q, r = bt.qr(mat)
@@ -503,6 +502,11 @@ def split_right(a, cap=math.inf, *, exact='e0'):
         left_t, right_t = bt.svd_right(mat.T, cap)
         q, r = right_t.T, left_t.T
     return q.reshape(b_l, 4, a_s, q.shape[1]), r
+
+
+@partial(jax.jit, static_argnames=('cap', 'exact'))
+def split_right(a, cap=math.inf, *, exact='e0'):
+    return _split_right_impl(a, cap=cap, exact=exact)
 
 
 @jax.jit
@@ -516,12 +520,16 @@ def shift_right(a, b, cap=math.inf, *, exact='e0'):
     return q, absorb_left(c, b)
 
 
-@partial(jax.jit, static_argnames=('cap', 'exact'))
-def split_left(b, cap=math.inf, *, exact='e0', weight=None):
+def _split_left_impl(b, cap=math.inf, *, exact='e0', weight=None, trim_tol=0.0):
     b_l, _, a_s, b_r = b.shape
     mat = b.reshape(b_l, 4 * a_s * b_r)
-    left, right = bt.cut(mat, cap, exact=exact, weight=weight)
+    left, right = bt.cut(mat, cap, exact=exact, weight=weight, trim_tol=trim_tol)
     return left, right.reshape(right.shape[0], 4, a_s, b_r)
+
+
+@partial(jax.jit, static_argnames=('cap', 'exact'))
+def split_left(b, cap=math.inf, *, exact='e0', weight=None):
+    return _split_left_impl(b, cap=cap, exact=exact, weight=weight)
 
 
 @jax.jit
@@ -535,14 +543,16 @@ def shift_left(a, b, cap=math.inf, *, exact='e0', weight=None):
     return absorb_right(a, c), q
 
 
-def canonicalize(roots, cap=math.inf, *, exact='e0', arm_dims=None):
-    """Sweep L->R then R->L (optionally truncating to `cap` and aligning bath-arm legs) with center at site 0."""
+def canonicalize(roots, cap=math.inf, *, exact='e0', arm_dims=None, trim_tol=1e-13):
+    """Minimal-support L->R then R->L canonicalization onto `span(S, exact)` with center at site 0."""
     n = len(roots)
     roots = list(roots)
     for s in range(n - 1):
-        roots[s], roots[s + 1] = shift_right(roots[s], roots[s + 1], exact=exact)
+        q, c = _split_right_impl(roots[s], exact=exact, trim_tol=trim_tol)
+        roots[s], roots[s + 1] = q, absorb_left(c, roots[s + 1])
     for s in range(n - 1, 0, -1):
-        roots[s - 1], roots[s] = shift_left(roots[s - 1], roots[s], cap=cap, exact=exact)
+        c, q = _split_left_impl(roots[s], cap=cap, exact=exact, trim_tol=trim_tol)
+        roots[s - 1], roots[s] = absorb_right(roots[s - 1], c), q
     if arm_dims is not None:
         roots = [
             jnp.pad(r, ((0, 0), (0, 0), (0, max(int(a_s) - r.shape[2], 0)), (0, 0)))
@@ -1121,17 +1131,22 @@ def root_grams(roots, pad_bond):
 
 
 @jax.jit
-def _backbone_left_gram_step(left_gram, site_core):
-    return jnp.einsum('tapur,tapus->trs', site_core, jnp.einsum('tab,tbpur->tapur', left_gram, site_core))
+def _backbone_left_factor_step(left_factor, site_core):
+    terms, r_l, _ = left_factor.shape
+    _, _, d_p, p_arm, b_r = site_core.shape
+    moved = jnp.einsum('tab,tbpur->tapur', left_factor, site_core).reshape(terms, r_l * d_p * p_arm, b_r)
+    _, c_next = jax.vmap(bt.qr)(moved)
+    sc = jnp.linalg.norm(c_next)
+    return jnp.where(sc > 0.0, c_next / jnp.where(sc > 0.0, sc, 1.0), c_next)
 
 
 @partial(jax.jit, static_argnames=('cap', 'exact'))
-def _compress_backbone_site(site_core, left_gram, right_overlap, site, cap, seed, exact=None):
+def _compress_backbone_site(site_core, left_factor, right_overlap, site, cap, seed, exact=None):
     contracted = jnp.einsum('tlpuk,tkr->tlpur', site_core, right_overlap)
     terms, b_l, d_p, p_arm, cap_r = contracted.shape
     basis, head, ov = bt.sketch_basis(
-        contracted.reshape(terms, b_l, d_p * p_arm * cap_r), left_gram, cap,
-        key=jax.random.key(seed + 31 * site), exact=exact,
+        contracted.reshape(terms, b_l, d_p * p_arm * cap_r), None, cap,
+        key=jax.random.key(seed + 31 * site), exact=exact, left_factor=left_factor,
     )
     return basis.reshape(basis.shape[0], d_p, p_arm, cap_r), head, ov
 
@@ -1145,14 +1160,33 @@ def strang_substeps(n_substeps, has_bath=True):
     return sub_half, 2 * sub_half
 
 
+def _unit_id_rows(iv):
+    if iv is None:
+        return None
+    if isinstance(iv, (tuple, list)):
+        out = []
+        for r in iv:
+            rc = r.conj()
+            nrm = jnp.linalg.norm(rc)
+            out.append(jnp.where(nrm > 0.0, rc / jnp.where(nrm > 0.0, nrm, 1.0), rc))
+        return tuple(out)
+    rc = iv.conj()
+    if rc.ndim == 2:
+        nrm = jnp.linalg.norm(rc, axis=-1, keepdims=True)
+        return jnp.where(nrm > 0.0, rc / jnp.where(nrm > 0.0, nrm, 1.0), rc)
+    nrm = jnp.linalg.norm(rc)
+    return jnp.where(nrm > 0.0, rc / jnp.where(nrm > 0.0, nrm, 1.0), rc)
+
+
 def strip_global_identity(roots, arms=None, id_vecs=None):
-    """Quotient out the physical global identity `I_S^{\\otimes N} \\otimes I_B^{\\otimes N}` from a dual comb."""
+    """Quotient out physical global identity `I_S^{\\otimes N} \\otimes I_B^{\\otimes N}` when representable in the arm span."""
     n = len(roots)
     if arms is None:
         v_ids = [jnp.zeros((r.shape[2],), dtype=r.dtype).at[0].set(1.0) for r in roots]
         alphas = v_ids
     else:
         v_ids, alphas = [], []
+        cos_prod = 1.0
         for s, (r, a) in enumerate(zip(roots, arms)):
             b_arm = r.shape[2]
             if a is None or len(a) == 0:
@@ -1160,12 +1194,13 @@ def strip_global_identity(roots, arms=None, id_vecs=None):
                 v_ids.append(e0)
                 alphas.append(e0)
             else:
-                iv = None if id_vecs is None else id_vecs[s]
-                rows = (None if iv is None
-                        else (tuple(r.conj() for r in iv) if isinstance(iv, (tuple, list)) else iv.conj()))
+                rows = None if id_vecs is None else _unit_id_rows(id_vecs[s])
                 v = arm_ops.contract_arm(a, rows)
-                nrm = jnp.linalg.norm(v)
-                v = jnp.where(nrm > 0.0, v / jnp.where(nrm > 0.0, nrm, 1.0), 0.0)
+                nrm = float(jnp.linalg.norm(v))
+                cos_prod *= nrm
+                if cos_prod < 1.0 - 1e-6:
+                    # Finite-rank bath arm does not contain physical I_B; avoid corrupting traceless operators.
+                    return list(roots)
                 alpha = v.conj()
                 if v.shape[0] < b_arm:
                     pad_k = b_arm - v.shape[0]
@@ -1174,6 +1209,8 @@ def strip_global_identity(roots, arms=None, id_vecs=None):
                 v_ids.append(v)
                 alphas.append(alpha)
     c_val = trace_frame(tuple(jnp.einsum('lpib,i->lpb', r, v) for r, v in zip(roots, v_ids)))
+    if float(jnp.abs(c_val)) == 0.0:
+        return list(roots)
     if n == 1:
         return [roots[0].at[0, 0, :, 0].add(-c_val * alphas[0])]
     out = []
@@ -1189,7 +1226,7 @@ def strip_global_identity(roots, arms=None, id_vecs=None):
             ext = jnp.zeros((bl + 1, d_p, b_arm, br + 1), dtype=r.dtype)
             ext = ext.at[:bl, :, :, :br].set(r).at[bl, 0, :, br].set(alpha)
         out.append(ext)
-    return canonicalize(out, exact='e0')
+    return out
 
 
 def compress_backbone(proj_roots, cap, seed=0, *, metric=None, adjoint_guide=False, exact=None):
@@ -1197,16 +1234,14 @@ def compress_backbone(proj_roots, cap, seed=0, *, metric=None, adjoint_guide=Fal
         proj_roots = [bt.pullback_leg(p, metric, axis=2, adjoint_guide=True) for p in proj_roots]
     n = len(proj_roots)
     terms = proj_roots[0].shape[0]
-    left_grams = [jnp.ones((terms, 1, 1), dtype=jnp.float64)]
+    left_factors = [jnp.ones((terms, 1, 1), dtype=proj_roots[0].dtype)]
     for s in range(n - 1):
-        g_next = _backbone_left_gram_step(left_grams[-1], proj_roots[s])
-        sc = jnp.linalg.norm(g_next)
-        left_grams.append(jnp.where(sc > 0.0, g_next / jnp.where(sc > 0.0, sc, 1.0), g_next))
+        left_factors.append(_backbone_left_factor_step(left_factors[-1], proj_roots[s]))
     back_tensors, back_heads = [None] * n, [None] * n
-    overlap = jnp.ones((terms, 1, 1), dtype=jnp.float64)
+    overlap = jnp.ones((terms, 1, 1), dtype=proj_roots[0].dtype)
     for s in range(n - 1, 0, -1):
         t_s, back_heads[s], overlap = _compress_backbone_site(
-            proj_roots[s], left_grams[s], overlap, s, cap, seed, exact,
+            proj_roots[s], left_factors[s], overlap, s, cap, seed, exact,
         )
         back_tensors[s] = (bt.pullback_leg(t_s, metric, axis=1, adjoint_guide=False)
                            if (metric is not None and not adjoint_guide) else t_s)

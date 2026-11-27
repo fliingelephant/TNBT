@@ -461,8 +461,9 @@ def test_manybody_complex_exciton_observer_and_backbone_metric_invariance():
     proj = [jnp.asarray(rng.standard_normal((2, 1 if s == 0 else 2, 4, 1, 1 if s == 2 else 2))) for s in range(3)]
     bt_d, bh_d = comb_pauli.compress_backbone(proj, cap=16, seed=0, metric=pm, adjoint_guide=False)
     lg0 = jnp.ones((2, 1, 1), dtype=jnp.float64)
-    lg1 = comb_pauli._backbone_left_gram_step(lg0, proj[0])
-    lg2 = comb_pauli._backbone_left_gram_step(lg1, proj[1])
+    _lg_step = lambda g, c: jnp.einsum('tapur,tapus->trs', c, jnp.einsum('tab,tbpur->tapur', g, c))
+    lg1 = _lg_step(lg0, proj[0])
+    lg2 = _lg_step(lg1, proj[1])
     s2_pulled = jnp.einsum('qp,tlqab->tlpab', s_rel, proj[2]).reshape(2, 2, -1)
     g_exact = jnp.einsum('tac,tad->cd', s2_pulled, jnp.einsum('tab,tbd->tad', lg2, s2_pulled))
     w_got = (bh_d[2] @ bt_d[2].reshape(bt_d[2].shape[0], -1))
@@ -470,8 +471,8 @@ def test_manybody_complex_exciton_observer_and_backbone_metric_invariance():
     assert float(jnp.max(jnp.abs(g_got / jnp.linalg.norm(g_got) - g_exact / jnp.linalg.norm(g_exact)))) < 1e-12
     bt_p, bh_p = comb_pauli.compress_backbone(proj, cap=16, seed=0, metric=pm, adjoint_guide=True)
     p_ortho = [jnp.einsum('pq,tlqab->tlpab', s_rel, x) for x in proj]
-    lg1_p = comb_pauli._backbone_left_gram_step(lg0, p_ortho[0])
-    lg2_p = comb_pauli._backbone_left_gram_step(lg1_p, p_ortho[1])
+    lg1_p = _lg_step(lg0, p_ortho[0])
+    lg2_p = _lg_step(lg1_p, p_ortho[1])
     s2_p = p_ortho[2].reshape(2, 2, -1)
     g_exact_p = jnp.einsum('tac,tad->cd', s2_p, jnp.einsum('tab,tbd->tad', lg2_p, s2_p))
     w_got_p = (bh_p[2] @ bt_p[2].reshape(bt_p[2].shape[0], -1))

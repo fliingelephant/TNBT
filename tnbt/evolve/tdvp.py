@@ -269,8 +269,9 @@ def sweep_1site(
     init_back_carry_fn=None,
     prep_weight_fn=None,
     carry_back_fn=None,
+    pre_expand_fn=None,
 ):
-    """Topology-independent 2nd-order symmetric 1-site TDVP (+ optional CBE & Backbone BT) driver."""
+    """Topology-independent 2nd-order symmetric 1-site TDVP (+ optional pre-sweep/inline CBE & Backbone BT) driver."""
     n = len(roots)
     roots = list(roots)
     if n == 1:
@@ -284,6 +285,18 @@ def sweep_1site(
     right_envs[n] = empty_env() if callable(empty_env) else empty_env
     for s in range(n - 1, 0, -1):
         right_envs[s] = update_right_env_fn(s, right_envs[s + 1], roots[s])
+
+    if pre_expand_fn is not None and pre_expand_fn(roots):
+        left_env = empty_env() if callable(empty_env) else empty_env
+        for s in range(n - 1):
+            roots[s], bond = split_or_expand_right_fn(
+                s, roots[s], roots[s + 1], left_env, right_envs[s + 2],
+            )
+            left_env = update_left_env_fn(s, left_env, roots[s])
+            roots[s + 1] = absorb_left_fn(bond, roots[s + 1])
+        for s in range(n - 1, 0, -1):
+            roots[s - 1], roots[s] = shift_left_fn(s, roots[s - 1], roots[s])
+            right_envs[s] = update_right_env_fn(s, right_envs[s + 1], roots[s])
 
     half_dt = jnp.asarray(duration / (2.0 * n_substeps), dtype=jnp.float64)
     neg_half_dt = -half_dt

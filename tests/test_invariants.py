@@ -1018,8 +1018,9 @@ def test_physical_metric_arm_truncation_and_custom_metric_interface():
         )
 
 
-def test_half_window_stop_tol_coupled_lags_and_pad_roots_canonical():
-    """Half-window `should_stop_lags` is dt-invariant, coupled BT honors `stop_tol`, and `pad_roots` sweeps L->R before cutting."""
+def test_half_window_stop_tol_coupled_lags_and_canonical_truncation():
+    """Half-window `should_stop_lags` is dt-invariant, coupled BT honors `stop_tol`, and `canonicalize(..., cap=...)` truncates without backbone zero-padding."""
+    assert not hasattr(comb_1ex, 'pad_roots') and not hasattr(comb_pauli, 'pad_roots')
     # 1. Half-window early stopping: dt-invariant, oscillation-immune, disabled at stop_tol=0
     assert not bt.should_stop_lags([1.0], 1e-2)
     assert not bt.should_stop_lags([1.0, 0.0, 1.0, 0.0], 1e-2)
@@ -1058,11 +1059,11 @@ def test_half_window_stop_tol_coupled_lags_and_pad_roots_canonical():
     )
     assert f_primal['info']['lags_used'] == [8]
 
-    # 3. `pad_roots` L->R + R->L keeps dominant Schmidt component when input bond > back_rank (no blind isometry cut)
+    # 3. `canonicalize(..., cap=...)` L->R + R->L keeps dominant Schmidt component when input bond > back_rank (no blind isometry cut)
     z_site = jnp.zeros((1, 4, 1, 1), dtype=jnp.float64).at[0, 3, 0, 0].set(1.0)
     x_site = jnp.zeros((1, 4, 1, 1), dtype=jnp.float64).at[0, 1, 0, 0].set(1.0)
     y_site = jnp.zeros((1, 4, 1, 1), dtype=jnp.float64).at[0, 2, 0, 0].set(1.0)
-    # Build 10*XXXX + 2*YYYY + 0.1*ZZZZ as bond-3 MPS, right-canonicalize, then cut to back_rank=2 (exact=None)
+    # Build 10*XXXX + 2*YYYY + 0.1*ZZZZ as bond-3 MPS, right-canonicalize, then cut to cap=2 (exact=None)
     def _sum3(ws, ops):
         out = []
         for s in range(4):
@@ -1075,7 +1076,7 @@ def test_half_window_stop_tol_coupled_lags_and_pad_roots_canonical():
         return out
     dom_mps = _sum3((10.0, 2.0, 0.1), (x_site, y_site, z_site))
     dom_can = comb_pauli.canonicalize(dom_mps, exact=None)
-    p_cut = comb_pauli.pad_roots(dom_can, 1, 2, None, exact=None)
+    p_cut = comb_pauli.canonicalize(dom_can, cap=2, exact=None)
     f_ref, f_cut = comb_pauli.vacuum_frame(dom_mps), comb_pauli.vacuum_frame(p_cut)
     err2 = float(
         comb_pauli.inner_product_frames(f_ref, f_ref)

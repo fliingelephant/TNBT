@@ -535,51 +535,20 @@ def shift_left(a, b, cap=math.inf, *, exact='e0', weight=None):
     return absorb_right(a, c), q
 
 
-def canonicalize(roots, *, exact='e0'):
+def canonicalize(roots, cap=math.inf, *, exact='e0', arm_dims=None):
+    """Sweep L->R then R->L (optionally truncating to `cap` and aligning bath-arm legs) with center at site 0."""
     n = len(roots)
     roots = list(roots)
     for s in range(n - 1):
         roots[s], roots[s + 1] = shift_right(roots[s], roots[s + 1], exact=exact)
     for s in range(n - 1, 0, -1):
-        roots[s - 1], roots[s] = shift_left(roots[s - 1], roots[s], exact=exact)
+        roots[s - 1], roots[s] = shift_left(roots[s - 1], roots[s], cap=cap, exact=exact)
+    if arm_dims is not None:
+        roots = [
+            jnp.pad(r, ((0, 0), (0, 0), (0, max(int(a_s) - r.shape[2], 0)), (0, 0)))
+            for r, a_s in zip(roots, arm_dims)
+        ]
     return roots
-
-
-def pad_roots(roots, arm_rank, back_rank, site_dims=None, *, exact='e0'):
-    n = len(roots)
-    if site_dims is None:
-        a_site = [int(r.shape[2]) for r in roots]
-    else:
-        a_site = []
-        for dims in site_dims:
-            r = 1
-            for d in reversed(dims):
-                r = min(arm_rank, d * r)
-            a_site.append(r)
-
-    l_max = [1] * (n + 1)
-    for s in range(n):
-        l_max[s + 1] = min(back_rank, l_max[s] * 4 * a_site[s])
-    r_max = [1] * (n + 1)
-    for s in range(n - 1, -1, -1):
-        r_max[s] = min(back_rank, r_max[s + 1] * 4 * a_site[s])
-    b = [min(back_rank, l_max[s], r_max[s]) for s in range(n + 1)]
-    for s, r in enumerate(roots):
-        b[s] = max(b[s], r.shape[0])
-        a_site[s] = max(a_site[s], r.shape[2])
-        b[s + 1] = max(b[s + 1], r.shape[3])
-
-    padded = [
-        jnp.pad(r, ((0, b[s] - r.shape[0]), (0, 0), (0, a_site[s] - r.shape[2]), (0, b[s + 1] - r.shape[3])))
-        for s, r in enumerate(roots)
-    ]
-    for s in range(n - 1):
-        padded[s], padded[s + 1] = shift_right(padded[s], padded[s + 1], exact=exact)
-    for s in range(n - 1, 0, -1):
-        padded[s - 1], padded[s] = shift_left(
-            padded[s - 1], padded[s], cap=back_rank, exact=exact,
-        )
-    return padded
 
 
 @jax.jit
@@ -1388,9 +1357,10 @@ def build_future(
              for s in range(n_sites)]
             if has_bath else None
         )
-        roots = pad_roots(
+        arm_dims = ([a[0].shape[0] if len(a) > 0 else 1 for a in arms] if has_bath else None)
+        roots = canonicalize(
             [obs_eff[0] / common_scale] + list(obs_eff[1:]),
-            dual_arm_rank if has_bath else 1, dual_back_rank, site_dims, exact='e0',
+            cap=dual_back_rank, exact='e0', arm_dims=arm_dims,
         )
         roots_t = tuple(roots)
         arms_t = tuple(arms) if arms is not None else None

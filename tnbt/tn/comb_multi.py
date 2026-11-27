@@ -656,6 +656,20 @@ def _backbone_carry(reading, root_site):
     return nxt
 
 
+def _needs_pre_expand(roots, cap, batch=False):
+    o = 1 if batch else 0
+    for s in range(len(roots) - 1):
+        for q in {r for _, r in roots[s]}:
+            cur_b = next(v.shape[o + 2] for (_, r), v in roots[s].items() if r == q)
+            if cur_b >= cap:
+                continue
+            rows_l = sum(v.shape[o] * v.shape[o + 1] for (_, r), v in roots[s].items() if r == q)
+            cols_r = sum(v.shape[o + 1] * v.shape[o + 2] for (l, _), v in roots[s + 1].items() if l == q)
+            if cur_b < min(cap, rows_l, cols_r):
+                return True
+    return False
+
+
 def apply_tdvp(roots, mpo, duration_fs, center, cap=16, *,
                k_exp=2, krylov_dim=6, back_bundle=None, arm_transfers=None):
     n = len(roots)
@@ -715,6 +729,7 @@ def apply_tdvp(roots, mpo, duration_fs, center, cap=16, *,
         init_back_carry_fn=(lambda: {q_end: jnp.ones((1, 1), dtype=jnp.complex128)}) if use_bt else None,
         prep_weight_fn=_prep_w if use_bt else None,
         carry_back_fn=_backbone_carry if use_bt else None,
+        pre_expand_fn=(lambda rs: _needs_pre_expand(rs, cap)) if k_exp > 0 else None,
     )
 
 
@@ -982,6 +997,7 @@ def apply_tdvp_batch(roots, mpo, duration_fs, center, cap=16, *,
         init_back_carry_fn=(lambda: {q_end: jnp.ones((batch_n, 1, 1), dtype=jnp.complex128)}) if use_bt else None,
         prep_weight_fn=_prep_w if use_bt else None,
         carry_back_fn=ops['bb_carry'] if use_bt else None,
+        pre_expand_fn=(lambda rs: _needs_pre_expand(rs, cap, batch=True)) if k_exp > 0 else None,
     )
 
 

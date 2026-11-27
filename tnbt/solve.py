@@ -192,7 +192,8 @@ def solve(
         arm_ops.initial_arms((site_dims[s],), 1, init_vec=leg_metrics[s].init_vec, bond=arm_rank)[0]
         for s in range(n_sites)
     ]
-    roots = comb_1ex.pad_roots(comb_1ex.matrix_network(rho0), arm_rank, back_rank, site_dims, exact=back_exact)
+    arm_dims = [a[0].shape[0] if len(a) > 0 else 1 for a in arms]
+    roots = comb_1ex.canonicalize(comb_1ex.matrix_network(rho0), cap=back_rank, exact=back_exact, arm_dims=arm_dims)
     arm_transfers = (
         [arm_ops.bundle_overlap(
             bundles[s][0] if (bundles is not None and bundles[s] is not None) else None,
@@ -995,7 +996,8 @@ def solve_manybody(
         else:
             gates = arms = site_dims = None
 
-        roots = comb_pauli.pad_roots(init_roots, arm_rank if has_bath else 1, back_rank, site_dims, exact=back_exact)
+        arm_dims = ([a[0].shape[0] if len(a) > 0 else 1 for a in arms] if has_bath else None)
+        roots = comb_pauli.canonicalize(init_roots, cap=back_rank, exact=back_exact, arm_dims=arm_dims)
         arm_transfers = (
             tuple(
                 arm_ops.bundle_overlap(

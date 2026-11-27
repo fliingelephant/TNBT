@@ -259,8 +259,8 @@ def shift_left(a, b, cap=math.inf, *, exact='e0', suffix_sites=1, weights=None):
     return absorb_right(a, c), bb
 
 
-def canonicalize(roots, *, exact='e0'):
-    """Sweep right then left so the comb center sits at site 0."""
+def canonicalize(roots, cap=math.inf, *, exact='e0', arm_dims=None):
+    """Sweep L->R then R->L (optionally truncating to `cap` and aligning bath-arm legs) with center at site 0."""
     roots = list(roots)
     n = len(roots)
     idx_arr = [jnp.asarray(i, dtype=jnp.int64) for i in range(n + 1)]
@@ -270,75 +270,14 @@ def canonicalize(roots, *, exact='e0'):
         )
     for site in range(n - 1, 0, -1):
         roots[site - 1], roots[site] = shift_left(
-            roots[site - 1], roots[site], exact=exact, suffix_sites=idx_arr[n - site],
+            roots[site - 1], roots[site], cap=cap, exact=exact, suffix_sites=idx_arr[n - site],
         )
+    if arm_dims is not None:
+        roots = [
+            {k: jnp.pad(v, ((0, 0), (0, max(int(a_s) - v.shape[1], 0)), (0, 0))) for k, v in r.items()}
+            for r, a_s in zip(roots, arm_dims)
+        ]
     return roots
-
-
-def pad_roots(roots, arm_rank, back_rank, site_dims, *, exact='e0'):
-    """Zero-pad `roots` to static `(b[s][l], a_site[s], b[s+1][r])` and right-canonicalize."""
-    n = len(roots)
-    a_site = []
-    for dims in site_dims:
-        r = 1
-        for d in reversed(dims):
-            r = min(arm_rank, d * r)
-        a_site.append(r)
-
-    lq = [{0: 1, 1: 0, 3: 0}]
-    for s in range(n):
-        a = a_site[s]
-        lq.append({
-            0: min(back_rank, lq[s][0] * a),
-            1: min(back_rank, (lq[s][0] + lq[s][1]) * a),
-            3: min(back_rank, (lq[s][0] + 2 * lq[s][1] + lq[s][3]) * a),
-        })
-    rq = [None] * (n + 1)
-    rq[n] = {0: 0, 1: 0, 3: 1}
-    for s in range(n - 1, -1, -1):
-        a = a_site[s]
-        rq[s] = {
-            3: min(back_rank, rq[s + 1][3] * a),
-            1: min(back_rank, (rq[s + 1][1] + rq[s + 1][3]) * a),
-            0: min(back_rank, (rq[s + 1][0] + 2 * rq[s + 1][1] + rq[s + 1][3]) * a),
-        }
-
-    b = [{0: 1}]
-    for s in range(1, n):
-        b0 = min(back_rank, lq[s][0], rq[s][0])
-        b1 = min(back_rank, lq[s][1], rq[s][1])
-        b3 = min(back_rank, lq[s][3], rq[s][3])
-        b.append({0: b0, 1: b1, 2: b1, 3: b3})
-    b.append({3: 1})
-
-    for s, root in enumerate(roots):
-        for (l, r), val in root.items():
-            b[s][l] = max(b[s][l], val.shape[0])
-            a_site[s] = max(a_site[s], val.shape[1])
-            b[s + 1][r] = max(b[s + 1][r], val.shape[2])
-
-    padded = [
-        {
-            (l, r): jnp.pad(
-                val,
-                ((0, b[s][l] - val.shape[0]),
-                 (0, a_site[s] - val.shape[1]),
-                 (0, b[s + 1][r] - val.shape[2])),
-            )
-            for (l, r), val in root.items()
-        }
-        for s, root in enumerate(roots)
-    ]
-    idx_arr = [jnp.asarray(i, dtype=jnp.int64) for i in range(n + 1)]
-    for s in range(n - 1):
-        padded[s], padded[s + 1] = shift_right(
-            padded[s], padded[s + 1], exact=exact, prefix_sites=idx_arr[s + 1],
-        )
-    for s in range(n - 1, 0, -1):
-        padded[s - 1], padded[s] = shift_left(
-            padded[s - 1], padded[s], cap=back_rank, exact=exact, suffix_sites=idx_arr[n - s],
-        )
-    return padded
 
 
 # ---------------------------------------------------------------------------
@@ -960,12 +899,25 @@ def backbone_carry(reading, root_site):
     return nxt
 
 
+def _needs_pre_expand(roots, cap):
+    for s in range(len(roots) - 1):
+        for q in (0, 1, 3):
+            cur_b = next((v.shape[2] for (_, r), v in roots[s].items() if r == q), 0)
+            if cur_b == 0 or cur_b >= cap:
+                continue
+            rows_l = sum(v.shape[0] * v.shape[1] for (_, r), v in roots[s].items() if r == q)
+            cols_r = sum(v.shape[1] * v.shape[2] for (l, _), v in roots[s + 1].items() if l == q)
+            if cur_b < min(cap, rows_l, cols_r):
+                return True
+    return False
+
+
 def apply_tdvp(
     roots, mpo, duration_fs, center, cap=16, *,
     k_exp=2, krylov_dim=6, n_substeps=1,
     expander=expand_bond_cbe, back_bundle=None, arm_transfers=None, exact='e0',
 ):
-    """Symmetric 2nd-order 1-site TDVP + CBE + optional Backbone BT on `comb_1ex`."""
+    """Symmetric 2nd-order 1-site TDVP + pre-sweep/inline CBE + optional Backbone BT on `comb_1ex`."""
     n = len(roots)
     if n == 1:
         return list(roots)
@@ -997,6 +949,7 @@ def apply_tdvp(
         init_back_carry_fn=(lambda: {3: jnp.ones((1, 1), dtype=jnp.float64)}) if use_bt else None,
         prep_weight_fn=(lambda s, tb: backbone_step_prep(back_tensors[s], back_heads[s], arm_transfers[s], tb)) if use_bt else None,
         carry_back_fn=backbone_carry if use_bt else None,
+        pre_expand_fn=(lambda rs: _needs_pre_expand(rs, cap)) if (expander is not None and k_exp > 0) else None,
     )
 
 
@@ -1409,7 +1362,8 @@ def build_future(
             arm_ops.initial_arms((site_dims[s],), 1, init_vec=init_vecs[s], bond=dual_arm_rank)[0]
             for s in range(n_sites)
         ]
-        roots = pad_roots(net0, dual_arm_rank, dual_back_rank, site_dims, exact='e0')
+        arm_dims = [a[0].shape[0] if len(a) > 0 else 1 for a in arms]
+        roots = canonicalize(net0, cap=dual_back_rank, exact='e0', arm_dims=arm_dims)
         if has_bath:
             # Opening Strang half-step aligns backward/pilot lags with the forward staggered cut boundary.
             roots = propagator(roots, 0.5 * dt_signed, 0, dual_back_rank, exact='e0')

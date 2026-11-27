@@ -115,7 +115,20 @@ def solve(
     _, row_fn = bath_mod.gate_fn_for(basis)
     n_sites, hamiltonian, rho0, bath_spec, dt_out, t_max = _unpack_case(case)
     if custom_gates is not None:
-        site_params, shared_bath = None, isinstance(custom_gates[0], (jnp.ndarray, np.ndarray))
+        cg_fwd = custom_gates[0]
+        shared_bath = isinstance(cg_fwd, (jnp.ndarray, np.ndarray))
+        site_params = None
+        if bath_spec is not None:
+            raw_baths, raw_shared = bath_mod.normalize_bath(bath_spec, n_sites)
+            cand_params = [bath_mod.bath_parameters(raw) for raw in raw_baths]
+            gate_counts = ([cg_fwd.shape[0]] * n_sites if shared_bath else [g.shape[0] for g in cg_fwd])
+            spec_counts = ([cand_params[0].shape[0]] * n_sites if raw_shared else [p.shape[0] for p in cand_params])
+            if gate_counts == spec_counts:
+                if shared_bath and raw_shared:
+                    site_params = cand_params
+                else:
+                    site_params = [cand_params[0]] * n_sites if raw_shared else cand_params
+                    shared_bath = False
     else:
         raw_baths, shared_bath = bath_mod.normalize_bath(bath_spec, n_sites)
         site_params = [bath_mod.bath_parameters(raw) for raw in raw_baths]
@@ -321,19 +334,19 @@ def linear_absorption(
             observability='full', bundle_rank=bundle_rank, leg_metrics=prep['leg_metrics'],
         )
 
-    fwd_steps = list(range(n_steps + 1))
-    saved = comb_multi.evolve_state(
+    corr = np.empty(n_steps + 1, dtype=np.complex128)
+
+    def _record(step_idx, r_cur, a_cur):
+        corr[step_idx] = complex(comb_multi.comb_inner(
+            init_r, init_a_bwd, r_cur, a_cur, pair_mats=prep['pair_mats'], log_scales=prep['log_scales'],
+        ))
+
+    comb_multi.evolve_state(
         init_r, init_a, h_rot, bath, n_steps, step_fs,
         degree=degree, arm_rank=arm_rank, back_rank=back_rank,
         k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut,
-        save_steps=fwd_steps, prebuilt=prep, basis=basis, exact=exact_flag,
+        save_steps=range(n_steps + 1), on_save=_record, prebuilt=prep, basis=basis, exact=exact_flag,
     )
-    corr = np.array([
-        complex(comb_multi.comb_inner(
-            init_r, init_a_bwd, *saved[k], pair_mats=prep['pair_mats'], log_scales=prep['log_scales'],
-        ))
-        for k in fwd_steps
-    ], dtype=np.complex128)
     return np.arange(n_steps + 1, dtype=np.float64) * step_fs, corr, w_ref
 
 

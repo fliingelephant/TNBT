@@ -651,13 +651,16 @@ def expand_bond_cbe(root_l, root_r, w_l, w_r, env_l, env_r_next, cap, k_exp, sit
     q_root, r_mat = split_right(root_l, cap=math.inf, exact=exact)
     q_l = q_root.reshape(b_l * 4 * a_l, q_root.shape[3])
     rows_q, b_cur = q_l.shape
-    k_add = max(0, min(k_exp, rows_q - b_cur, (cap + k_exp) - b_cur))
-    if k_add == 0:
+    max_add = max(0, min(rows_q, cap + k_exp) - b_cur)
+    if max_add == 0:
         return q_root, r_mat
 
     tr1 = jnp.einsum('bpaz,uvz->bpauv', root_r, env_r_next)
     tr2 = jnp.einsum('wvqp,bpauv->wbqau', w_r, tr1)
     f_r = tdvp.right_hop_factor(tr2.reshape(w_r.shape[0] * b_m, -1))
+    k_add = min(max_add, f_r.shape[1])
+    if k_add == 0:
+        return q_root, r_mat
 
     tl1 = jnp.einsum('xwy,ypab->xwpab', env_l, root_l)
     tl2 = jnp.einsum('xwpab,wvqp->xqavb', tl1, w_l)
@@ -932,7 +935,7 @@ def _tdvp_core(roots, mpo, duration, center, cap, k_exp, krylov_dim, n_substeps,
         for s in range(n - 1):
             roots[s], bond = expand_bond_cbe(
                 roots[s], roots[s + 1], mpo[s], mpo[s + 1],
-                left_env, right_envs[s + 2], cap, k_exp, jnp.asarray(s, dtype=jnp.int64), exact=exact,
+                left_env, right_envs[s + 2], cap, 0, jnp.asarray(s, dtype=jnp.int64), exact=exact,
             )
             left_env = update_left_env(left_env, roots[s], mpo[s])
             roots[s + 1] = absorb_left(bond, roots[s + 1])

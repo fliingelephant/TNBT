@@ -595,6 +595,14 @@ def _split_lr(theta, trace_vec_l, t_left, trace_vec_r, t_right, cap,
               b_tensor=None, head=None, transfer=None):
     al, p1, p2, ar = theta.shape
     mat = theta.reshape(al * p1, p2 * ar)
+    t_row = None if t_left is None else jnp.outer(t_left, trace_vec_l.astype(theta.dtype)).reshape(-1)
+    if (t_left is None and min(mat.shape[0], mat.shape[1]) <= cap) or (
+        mat.shape[0] <= cap and mat.shape[0] <= mat.shape[1]
+    ):
+        u_l, sv_r = bt.qr(mat)
+        next_t_l = None if t_row is None else (u_l.T @ t_row)
+        return u_l.reshape(al, p1, u_l.shape[1]), sv_r.reshape(sv_r.shape[0], p2, ar), next_t_l
+
     t_col = (None if (trace_vec_r is None or t_right is None)
              else jnp.outer(trace_vec_r.astype(theta.dtype), t_right).reshape(-1))
     if b_tensor is not None:
@@ -612,7 +620,6 @@ def _split_lr(theta, trace_vec_l, t_left, trace_vec_r, t_right, cap,
             u_l, sv_r = q_l, r_l @ right
         return u_l.reshape(al, p1, u_l.shape[1]), sv_r.reshape(sv_r.shape[0], p2, ar), None
 
-    t_row = jnp.outer(t_left, trace_vec_l.astype(theta.dtype)).reshape(-1)
     t_vec = t_row.conj()
     tmax = jnp.max(jnp.abs(t_vec))
     has_tr = tmax > 0.0
@@ -625,7 +632,34 @@ def _split_lr(theta, trace_vec_l, t_left, trace_vec_r, t_right, cap,
         sv_r = row0[None, :]
     else:
         mat_perp = mat - jnp.outer(t_hat, row0)
-        l_p, r_p = bt.cut(mat_perp, cap - 1, exact=t_col, weight=weight)
+        if t_col is None or min(mat.shape[0], mat.shape[1]) <= cap - 1:
+            l_p, r_p = bt.cut(mat_perp, cap - 1, exact=None, weight=weight)
+        else:
+            # Joint two-sided trace preservation: only spend a 2nd rank slot if mat_perp @ t_col != 0.
+            tc_max = jnp.max(jnp.abs(t_col))
+            has_tc = tc_max > 0.0
+            tc_sc = jnp.where(has_tc, t_col / jnp.where(has_tc, tc_max, 1.0), 0.0)
+            tc_n = jnp.linalg.norm(tc_sc)
+            tc_hat = jnp.where(has_tc, tc_sc / jnp.where(has_tc, tc_n, 1.0), jnp.zeros_like(t_col))
+            a_vec = mat_perp @ tc_hat
+            a_vec = a_vec - t_hat * jnp.vdot(t_hat, a_vec)
+            a_n = jnp.linalg.norm(a_vec)
+            mp_n = jnp.linalg.norm(mat_perp)
+            has_a = has_tc & (a_n > 1e-14 * jnp.maximum(mp_n, 1e-30))
+
+            def _with_a(_):
+                a_hat = a_vec / jnp.where(has_a, a_n, 1.0)
+                row1 = a_hat.conj() @ mat_perp
+                if cap == 2:
+                    return a_hat[:, None], row1[None, :]
+                mat_pp = mat_perp - jnp.outer(a_hat, row1)
+                l_sub, r_sub = bt.cut(mat_pp, cap - 2, exact=None, weight=weight)
+                return jnp.concatenate((a_hat[:, None], l_sub), axis=1), jnp.concatenate((row1[None, :], r_sub), axis=0)
+
+            def _no_a(_):
+                return bt.cut(mat_perp, cap - 1, exact=None, weight=weight)
+
+            l_p, r_p = lax.cond(has_a, _with_a, _no_a, None)
         u_l, r_all = bt.qr(jnp.concatenate((t_hat[:, None], l_p), axis=1))
         sv_r = jnp.outer(r_all[:, 0], row0) + r_all[:, 1:] @ r_p
     next_t_l = u_l.T @ t_row
@@ -706,23 +740,30 @@ def _compress_coupled_site(br_j_tuple, cur_centers, trace_vec, t_right, charges,
 
 
 def _tdvp2_branch(psi, mpo, trace_vecs, dt, cap=16, krylov_dim=10,
-                  bundle=None, heads=None, t_left_init=None):
+                  bundle=None, heads=None, t_left_init=None,
+                  t_rights=None, tr_rights=None):
     m = len(psi)
     dtype = psi[0].dtype
     has_trace = trace_vecs is not None
     weighted = bundle is not None
 
-    t_rights = [None] * m
-    if has_trace:
-        t_rights[m - 1] = jnp.ones((1,), dtype=dtype)
-        for j in range(m - 1, 0, -1):
-            t_rights[j - 1] = jnp.einsum('apb,p,b->a', psi[j], trace_vecs[j].astype(dtype), t_rights[j])
-    tr_rights = [None] * m
-    if weighted:
-        tr_rights[m - 1] = jnp.ones((bundle[-1].shape[-1], 1), dtype=dtype)
-        for j in range(m - 1, 0, -1):
-            reading = jnp.einsum('lpk,kr->lpr', bundle[j].astype(dtype), tr_rights[j])
-            tr_rights[j - 1] = jnp.einsum('lpr,spr->ls', reading, psi[j].conj())
+    if t_rights is None:
+        t_rights = [None] * m
+        if has_trace:
+            t_rights[m - 1] = jnp.ones((1,), dtype=dtype)
+            for j in range(m - 1, 0, -1):
+                t_rights[j - 1] = jnp.einsum('apb,p,b->a', psi[j], trace_vecs[j].astype(dtype), t_rights[j])
+    else:
+        t_rights = [None if v is None else v.astype(dtype) for v in t_rights]
+    if tr_rights is None:
+        tr_rights = [None] * m
+        if weighted:
+            tr_rights[m - 1] = jnp.ones((bundle[-1].shape[-1], 1), dtype=dtype)
+            for j in range(m - 1, 0, -1):
+                reading = jnp.einsum('lpk,kr->lpr', bundle[j].astype(dtype), tr_rights[j])
+                tr_rights[j - 1] = jnp.einsum('lpr,spr->ls', reading, psi[j].conj())
+    else:
+        tr_rights = [None if v is None else v.astype(dtype) for v in tr_rights]
 
     r_q = psi[0].shape[0]
     if not has_trace:
@@ -784,6 +825,20 @@ def advance_coupled_arm(centers, arm, mpos, trace_vecs, charges, dt, cap=16,
     """Coupled-arm 2-site Arnoldi TDVP + BT compression (`trace_vecs=None` runs unconstrained SVD)."""
     m = len(arm)
     has_trace = trace_vecs is not None
+    weighted = bundle is not None
+    # All charge branches share the exact same suffix `arm[1:]`; compute right contractions once.
+    shared_t_rights = [None] * m
+    if has_trace:
+        shared_t_rights[m - 1] = jnp.ones((1,), dtype=arm[-1].dtype)
+        for j in range(m - 1, 0, -1):
+            shared_t_rights[j - 1] = jnp.einsum('apb,p,b->a', arm[j], trace_vecs[j].astype(arm[j].dtype), shared_t_rights[j])
+    shared_tr_rights = [None] * m
+    if weighted:
+        shared_tr_rights[m - 1] = jnp.ones((bundle[-1].shape[-1], 1), dtype=arm[-1].dtype)
+        for j in range(m - 1, 0, -1):
+            reading = jnp.einsum('lpk,kr->lpr', bundle[j].astype(arm[j].dtype), shared_tr_rights[j])
+            shared_tr_rights[j - 1] = jnp.einsum('lpr,spr->ls', reading, arm[j].conj())
+
     branch_mps = []
     for idx, (center, q) in enumerate(zip(centers, charges)):
         c0 = bt.contract('ra,apb->rpb', center, arm[0])
@@ -792,12 +847,12 @@ def advance_coupled_arm(centers, arm, mpos, trace_vecs, charges, dt, cap=16,
         psi_q = _tdvp2_branch(
             psi_q, mpos[q], trace_vecs, dt, cap=tdvp_cap, krylov_dim=krylov_dim,
             bundle=bundle, heads=heads, t_left_init=tl_init,
+            t_rights=shared_t_rights, tr_rights=shared_tr_rights,
         )
         for j in range(m - 1):
             psi_q[j], psi_q[j + 1] = _left_qr_step(psi_q[j], psi_q[j + 1])
         branch_mps.append(psi_q)
 
-    weighted = bundle is not None
     cur_centers = tuple(jnp.ones((psi[-1].shape[-1], 1), dtype=psi[-1].dtype) for psi in branch_mps)
     updated = [None] * m
     t_right = jnp.ones((1,), dtype=jnp.float64) if has_trace else None

@@ -808,8 +808,8 @@ def expand_bond_cbe(root_l, root_r, w_l, w_r, env_l, env_r_next, cap, k_exp, pre
         r = c_base[charge]
 
         rows_q, b_cur = q_l.shape
-        k_add = max(0, min(k_exp, rows_q - b_cur, (cap + k_exp) - b_cur))
-        if k_add > 0:
+        max_add = max(0, min(rows_q, cap + k_exp) - b_cur)
+        if max_add > 0:
             row_keys = tuple(sorted({key[0] for key in blocks}))
             cand_cols = []
             if real_bond:
@@ -853,9 +853,11 @@ def expand_bond_cbe(root_l, root_r, w_l, w_r, env_l, env_r_next, cap, k_exp, pre
                     cand_cols.append(jnp.concatenate([per_l[SWAP[l]].conj() for l in row_keys], axis=0))
             cand = (jnp.concatenate(cand_cols, axis=1) if cand_cols
                     else jnp.zeros((rows_q, 0), dtype=q_l.dtype))
-            u_exp = tdvp.orthogonal_expand(q_l, cand, k_add, jax.random.key(charge + 17 * prefix_sites))
-            q_l = jnp.concatenate((q_l, u_exp), axis=1)
-            r = jnp.pad(r, ((0, k_add), (0, 0)))
+            k_add = min(max_add, cand.shape[1])
+            if k_add > 0:
+                u_exp = tdvp.orthogonal_expand(q_l, cand, k_add, jax.random.key(charge + 17 * prefix_sites))
+                q_l = jnp.concatenate((q_l, u_exp), axis=1)
+                r = jnp.pad(r, ((0, k_add), (0, 0)))
 
         for key, value in _unpack(q_l, layout, 0, inverse).items():
             value = value.reshape(root_l[key].shape[0], root_l[key].shape[1], q_l.shape[1])
@@ -933,6 +935,11 @@ def apply_tdvp(
             return expander(r_l, r_r, mpo[s], mpo[s + 1], el, er_next, cap, k_exp, idx_arr[s + 1])
         return split_right(r_l, exact=exact, prefix_sites=idx_arr[s + 1])
 
+    def _pre_expand_step(s, r_l, r_r, el, er_next):
+        if expander is expand_bond_cbe:
+            return expander(r_l, r_r, mpo[s], mpo[s + 1], el, er_next, cap, 0, idx_arr[s + 1], exact=exact)
+        return _split_or_expand(s, r_l, r_r, el, er_next)
+
     return tdvp.sweep_1site(
         roots, duration_fs, center,
         n_substeps=n_substeps,
@@ -950,6 +957,7 @@ def apply_tdvp(
         prep_weight_fn=(lambda s, tb: backbone_step_prep(back_tensors[s], back_heads[s], arm_transfers[s], tb)) if use_bt else None,
         carry_back_fn=backbone_carry if use_bt else None,
         pre_expand_fn=(lambda rs: _needs_pre_expand(rs, cap)) if (expander is not None and k_exp > 0) else None,
+        pre_expand_right_fn=_pre_expand_step if (expander is not None and k_exp > 0) else None,
     )
 
 
@@ -986,9 +994,9 @@ def _apply_onsite_phase(root, phase):
     return out
 
 
-@partial(jax.jit, static_argnames=('cap', 'exact', 'center_right'))
-def _pair_gate_swap(root_l, root_r, phi, cap, exact, center_right, prefix_sites, suffix_sites):
-    """Exact 2-site unitary `exp(-i (phi |A><B| + phi^* |B><A|))` composed with site SWAP and split."""
+@partial(jax.jit, static_argnames=('cap', 'exact', 'center_right', 'swap'))
+def _pair_gate_swap(root_l, root_r, phi, cap, exact, center_right, prefix_sites, suffix_sites, swap=True):
+    """Exact 2-site unitary `exp(-i (phi |A><B| + phi^* |B><A|))` (optionally composed with site SWAP) and split."""
     if jnp.iscomplexobj(phi):
         mag = jnp.abs(phi)
         phase = jnp.where(mag > 0.0, phi / jnp.where(mag > 0.0, mag, 1.0), 1.0 + 0.0j)
@@ -1006,35 +1014,47 @@ def _pair_gate_swap(root_l, root_r, phi, cap, exact, center_right, prefix_sites,
             if m == m2:
                 raw[l, m, r] = bt.contract('lia,ajr->lijr', vl, vr)
 
+    def _orient(x):
+        return jnp.swapaxes(x, 1, 2) if swap else x
+
     swapped = {}
     for q in (0, 1, 3):
         if (q, q, q) in raw:
-            swapped[q, q, q] = jnp.swapaxes(raw[q, q, q], 1, 2)
+            swapped[q, q, q] = _orient(raw[q, q, q])
     if (1, 1, 1) in swapped:
         swapped[2, 2, 2] = swapped[1, 1, 1].conj()
 
     if (0, 1, 1) in raw or (0, 0, 1) in raw:
         t_a, t_b = raw[0, 1, 1], raw[0, 0, 1]
-        swapped[0, 1, 1] = jnp.swapaxes(is_p * t_a + c * t_b, 1, 2)
-        swapped[0, 0, 1] = jnp.swapaxes(c * t_a + is_m * t_b, 1, 2)
+        a_out, b_out = c * t_a + is_m * t_b, is_p * t_a + c * t_b
+        swapped[0, 1, 1] = _orient(b_out if swap else a_out)
+        swapped[0, 0, 1] = _orient(a_out if swap else b_out)
         swapped[0, 2, 2] = swapped[0, 1, 1].conj()
         swapped[0, 0, 2] = swapped[0, 0, 1].conj()
 
     if (1, 3, 3) in raw or (1, 1, 3) in raw:
         t_a, t_b = raw[1, 3, 3], raw[1, 1, 3]
-        swapped[1, 3, 3] = jnp.swapaxes(-is_m * t_a + c * t_b, 1, 2)
-        swapped[1, 1, 3] = jnp.swapaxes(c * t_a - is_p * t_b, 1, 2)
+        a_out, b_out = c * t_a - is_p * t_b, -is_m * t_a + c * t_b
+        swapped[1, 3, 3] = _orient(b_out if swap else a_out)
+        swapped[1, 1, 3] = _orient(a_out if swap else b_out)
         swapped[2, 3, 3] = swapped[1, 3, 3].conj()
         swapped[2, 2, 3] = swapped[1, 1, 3].conj()
 
     if (0, 3, 3) in raw:
         t_aa, t_bb, t_ba = raw[0, 3, 3], raw[0, 0, 3], raw[0, 1, 3]
         imag_ba = (phase * t_ba).imag
-        swapped[0, 3, 3] = jnp.swapaxes(s2 * t_aa + c2 * t_bb - 2.0 * cs * imag_ba, 1, 2)
-        swapped[0, 0, 3] = jnp.swapaxes(c2 * t_aa + s2 * t_bb + 2.0 * cs * imag_ba, 1, 2)
-        swapped[0, 1, 3] = jnp.swapaxes(
-            1j * cs * phase * (t_aa - t_bb) + c2 * t_ba.conj() + s2 * (phase * phase) * t_ba, 1, 2,
-        )
+        aa_out = c2 * t_aa + s2 * t_bb + 2.0 * cs * imag_ba
+        bb_out = s2 * t_aa + c2 * t_bb - 2.0 * cs * imag_ba
+        swapped[0, 3, 3] = _orient(bb_out if swap else aa_out)
+        swapped[0, 0, 3] = _orient(aa_out if swap else bb_out)
+        if swap:
+            swapped[0, 1, 3] = jnp.swapaxes(
+                1j * cs * phase * (t_aa - t_bb) + c2 * t_ba.conj() + s2 * (phase * phase) * t_ba, 1, 2,
+            )
+        else:
+            swapped[0, 1, 3] = (
+                -1j * cs * phase_c * (t_aa - t_bb) + c2 * t_ba + s2 * (phase_c * phase_c) * t_ba.conj()
+            )
         swapped[0, 2, 3] = swapped[0, 1, 3].conj()
 
     new_l, new_r = {}, {}
@@ -1313,7 +1333,7 @@ def build_future(
         )
     n_sites = hamiltonian.shape[0]
     leg_metrics = bath.metric(
-        basis, site_params if custom_gates is None else None, shared_bath, degree,
+        basis, site_params, shared_bath, degree,
         n_sites=n_sites, custom_metric=custom_metric,
     )
     init_vecs = [lm.dual_init_vec if adjoint else lm.init_vec for lm in leg_metrics]

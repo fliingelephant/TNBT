@@ -24,6 +24,29 @@ def odd_even_swap_schedule(n):
     return tuple(layers)
 
 
+def coupling_layers(n, off_rad):
+    """Build minimal `(fwd_layers, bwd_layers, uses_swap)` from the non-zero off-diagonal coupling graph."""
+    if n <= 1:
+        return (), (), False
+    off = abs(off_rad)
+    has_nn = any(float(off[s, s + 1]) > 0.0 or float(off[s + 1, s]) > 0.0 for s in range(n - 1))
+    has_lr = any(
+        float(off[i, j]) > 0.0
+        for i in range(n) for j in range(n) if abs(i - j) > 1
+    )
+    if not has_nn and not has_lr:
+        return (), (), False
+    if not has_lr:
+        even = tuple((s, s, s + 1) for s in range(0, n - 1, 2) if float(off[s, s + 1]) > 0.0 or float(off[s + 1, s]) > 0.0)
+        odd = tuple((s, s, s + 1) for s in range(1, n - 1, 2) if float(off[s, s + 1]) > 0.0 or float(off[s + 1, s]) > 0.0)
+        fwd = tuple(layer for layer in (even, odd) if layer)
+        bwd = tuple(tuple(reversed(layer)) for layer in reversed(fwd))
+        return fwd, bwd, False
+    fwd = odd_even_swap_schedule(n)
+    bwd = tuple(tuple((s, j, i) for (s, i, j) in reversed(layer)) for layer in reversed(fwd))
+    return fwd, bwd, True
+
+
 def make_swap_propagator(
     n_sites,
     *,
@@ -41,12 +64,8 @@ def make_swap_propagator(
     n_substeps=1,
     slack=2,
 ):
-    """Build a 2nd-order swap-network TEBD propagator decoupled from TN internals."""
-    fwd_layers = odd_even_swap_schedule(n_sites)
-    bwd_layers = tuple(
-        tuple((s, j, i) for (s, i, j) in reversed(layer))
-        for layer in reversed(fwd_layers)
-    )
+    """Build a 2nd-order TEBD propagator using minimal coupling-graph layers (diagonal / NN / swap)."""
+    fwd_layers, bwd_layers, uses_swap = coupling_layers(n_sites, off_rad)
     idx_arr = [jnp.asarray(i, dtype=jnp.int64) for i in range(n_sites + 1)]
 
     def _move_center(roots, cur, target, exact):
@@ -87,7 +106,7 @@ def make_swap_propagator(
                     phi = jnp.asarray(off_rad[i, j] * half_dt)
                     roots[s], roots[s + 1] = apply_pair(
                         roots[s], roots[s + 1], phi, swap_cap, exact, True,
-                        idx_arr[s + 1], idx_arr[n_sites - (s + 1)],
+                        idx_arr[s + 1], idx_arr[n_sites - (s + 1)], uses_swap,
                     )
                     cur = s + 1
             for layer in bwd_layers:
@@ -96,13 +115,13 @@ def make_swap_propagator(
                     phi = jnp.asarray(off_rad[i, j] * half_dt)
                     roots[s], roots[s + 1] = apply_pair(
                         roots[s], roots[s + 1], phi, swap_cap, exact, False,
-                        idx_arr[s + 1], idx_arr[n_sites - (s + 1)],
+                        idx_arr[s + 1], idx_arr[n_sites - (s + 1)], uses_swap,
                     )
                     cur = s
             for s in range(n_sites):
                 roots[s] = apply_onsite(roots[s], half_phases[s])
 
-            if use_bt or slack > 0:
+            if fwd_layers and (use_bt or slack > 0):
                 cur = _move_center(roots, cur, n_sites - 1, exact)
                 transfer_back = init_back_carry_fn() if use_bt else None
                 for s in range(n_sites - 1, 0, -1):
@@ -120,7 +139,7 @@ def make_swap_propagator(
                         transfer_back = backbone_carry(reading, roots[s])
                     roots[s - 1] = absorb_right(roots[s - 1], bond)
                 cur = 0
-            else:
+            elif fwd_layers:
                 cur = _move_center(roots, cur, 0, exact)
 
         return roots

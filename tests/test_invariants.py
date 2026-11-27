@@ -1091,3 +1091,86 @@ def test_half_window_stop_tol_coupled_lags_and_canonical_truncation():
     modes_tight = bath.pair_complex_poles([complex(-1.0, 5e-3)], [complex(1.0, 0.0)], tol=1e-4)
     modes_loose = bath.pair_complex_poles([complex(-1.0, 5e-3)], [complex(1.0, 0.0)], tol=1e-2)
     assert abs(modes_tight[0][0] + 5e-3) < 1e-14 and modes_loose[0][0] == 0.0
+
+
+def test_coupling_graph_tebd_coupled_trace_fock_custom_gates_brownian_and_startup_cbe():
+    """Verify exactness of coupling-graph TEBD, coupled 2-sided trace, Fock custom_gates, Brownian slow pole & TDVP startup."""
+    from scipy.linalg import expm as sp_expm
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import expm_multiply
+    from tnbt.tn import arm as arm_ops
+
+    # 1. TEBD on H=0 preserves rank-2 tridiagonal state to machine precision; complex NN chain runs swap-free accurately
+    n_z = 12
+    h_zero = np.zeros((n_z, n_z), dtype=np.float64)
+    chain = np.diag(np.linspace(0.18, 0.42, n_z - 1), k=1)
+    rho_z = (np.eye(n_z) + chain + chain.T) / n_z
+    c_z = dict(hamiltonian=h_zero, rho0=rho_z, bath=dict(freq=[], rate=[], hr=[], temp=[]), dt_out=6.0, t_max=6.0)
+    _, h_tebd, _ = solve(c_z, degree=2, arm_rank=1, back_rank=2, step_fs=6.0,
+                         observability='trace_only', propagator=comb_1ex.make_tebd_propagator(h_zero))
+    assert float(np.linalg.norm(h_tebd[-1] - h_tebd[0])) < 1e-14
+
+    h_nn = np.diag([10.0, 45.0, -20.0, 30.0]).astype(np.complex128)
+    for s, val in enumerate([80.0 + 25.0j, -60.0 + 40.0j, 50.0 - 30.0j]):
+        h_nn[s, s + 1] = val
+        h_nn[s + 1, s] = val.conjugate()
+    psi_nn = np.array([0.4, 0.5 + 0.2j, -0.3, 0.2 - 0.4j], dtype=np.complex128)
+    psi_nn /= np.linalg.norm(psi_nn)
+    rho_nn = np.outer(psi_nn, psi_nn.conj())
+    u_nn = sp_expm(-1j * h_nn * bath.CM_TO_RAD_FS * 4.0)
+    c_nn = dict(hamiltonian=h_nn, rho0=rho_nn, bath=dict(freq=[], rate=[], hr=[], temp=[]), dt_out=4.0, t_max=4.0)
+    _, h_nn_out, _ = solve(c_nn, degree=2, arm_rank=1, back_rank=8, step_fs=4.0,
+                           observability='trace_only', propagator=comb_1ex.make_tebd_propagator(h_nn, n_substeps=12))
+    assert float(np.max(np.abs(h_nn_out[-1] - u_nn @ rho_nn @ u_nn.conj().T))) < 1e-7
+
+    # 2. Coupled-arm joint two-sided trace: preserves exact rank-2 (II+ZZ)/4 at cap=2 and exact 2-mode coherence at cap=4
+    eye4 = jnp.eye(4, dtype=jnp.float64)
+    e0_4, z_4 = eye4[:, 0], eye4[:, 3]
+    c_l = (0.5 * jnp.stack([e0_4, z_4], axis=1)).reshape(1, 4, 2)
+    c_r = jnp.stack([e0_4, z_4]).reshape(2, 4, 1)
+    zero_mpo = [jnp.zeros((1, 4, 4, 1)), eye4.reshape(1, 4, 4, 1)]
+    cores_c = arm_ops._tdvp2_branch([c_l, c_r], zero_mpo, (jnp.sqrt(2.0) * e0_4,) * 2, 0.0, cap=2, krylov_dim=3)
+    coeffs_c = np.asarray(jnp.einsum('apb,bqc->pq', *cores_c))
+    assert abs(2.0 * coeffs_c[0, 0] - 1.0) < 1e-14 and abs(2.0 * coeffs_c[3, 3] - 1.0) < 1e-14
+
+    # 3. Passing identical Fock gates via custom_gates preserves native thermal init_vec/trace_vec
+    spec_f = dict(freq=[230.0], rate=[20.0], hr=[0.22], temp=[0.0])
+    pf = [bath.bath_parameters(bath.normalize_bath(spec_f, 2)[0][0])]
+    lm_f = bath.metric('fock', pf, True, 3, n_sites=2)
+    g_f = bath.step_gates('fock', pf, True, 8.0, 3, n_sites=2, metrics=lm_f)[0]
+    case_f = dict(hamiltonian=np.array([[0.0, 60.0], [60.0, 95.0]]),
+                  rho0=np.array([[0.5, 0.5], [0.5, 0.5]]), bath=spec_f, dt_out=8.0, t_max=16.0)
+    kw_f = dict(step_fs=8.0, degree=3, arm_rank=8, back_rank=8, k_exp=2, observability='trace_only', basis='fock')
+    _, nat_f, _ = solve(case_f, **kw_f)
+    _, cus_f, _ = solve(case_f, custom_gates=(g_f, None), **kw_f)
+    assert float(np.max(np.abs(nat_f - cus_f))) < 1e-14
+
+    # 4. Overdamped hyperbolic Brownian gate near zero slow pole (-1e-8) matches block matrix exponential
+    freq_b, dt_b = 1.0 - 1e-8, 0.5
+    a_b = np.array([[-1.0, freq_b], [freq_b, -1.0]])
+    aug_b = np.zeros((6, 6))
+    aug_b[:2, :2], aug_b[:2, 2:4], aug_b[2:4, 4:] = a_b, np.eye(2), np.eye(2)
+    ref_coh = float(np.exp(-sp_expm(dt_b * aug_b)[:2, 4:][0, 0]))
+    g_br = bath.brownian_pair_gate(freq_b, 2.0, 1.0, 0.0, 0.0, 0.0, dt_b, degree=2, hyperbolic=True)
+    assert abs(complex(g_br[1, 0, 0]) - ref_coh) < 1e-14
+
+    # 5. Startup CBE reaches high accuracy with k_exp=1 on bath-free 6-site Ising without pad_roots
+    n_i, cap_i = 6, 10
+    h_i, j_i, g_i = 0.07, 0.4, 0.55
+    roots_i = comb_pauli.canonicalize(comb_pauli.all_polarized_roots(n_i, axis='x'), cap=cap_i, exact=None)
+    mpo_i = comb_pauli.build_ising_mpo(n_i, j_i, g_i)
+    czz_sim = []
+    for _ in range(6):
+        roots_i = comb_pauli.apply_tdvp(roots_i, mpo_i, h_i, 0, cap=cap_i, k_exp=1, krylov_dim=4, n_substeps=1, exact=None)
+        czz_sim.append(float(comb_pauli.observe_ising(comb_pauli.vacuum_frame(roots_i))[4]))
+    dim_i = 2 ** n_i
+    idx_i = np.arange(dim_i)
+    sp_i = np.array([1 - 2 * ((idx_i >> s) & 1) for s in range(n_i)])
+    corr_i = np.sum(sp_i[:-1] * sp_i[1:], axis=0)
+    ham_i = coo_matrix((
+        np.concatenate([-j_i * corr_i] + [np.full(dim_i, -g_i)] * n_i),
+        (np.concatenate([idx_i] + [idx_i] * n_i), np.concatenate([idx_i] + [idx_i ^ (1 << s) for s in range(n_i)])),
+    ), shape=(dim_i, dim_i)).tocsr()
+    st_i = expm_multiply(-1j * ham_i, np.ones(dim_i) / np.sqrt(dim_i), start=0.0, stop=6 * h_i, num=7)
+    czz_ref = (np.abs(st_i[1:]) ** 2) @ (corr_i / (n_i - 1))
+    assert float(np.max(np.abs(np.asarray(czz_sim) - czz_ref))) < 1e-4

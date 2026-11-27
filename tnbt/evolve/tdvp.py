@@ -270,6 +270,7 @@ def sweep_1site(
     prep_weight_fn=None,
     carry_back_fn=None,
     pre_expand_fn=None,
+    pre_expand_right_fn=None,
 ):
     """Topology-independent 2nd-order symmetric 1-site TDVP (+ optional pre-sweep/inline CBE & Backbone BT) driver."""
     n = len(roots)
@@ -287,9 +288,10 @@ def sweep_1site(
         right_envs[s] = update_right_env_fn(s, right_envs[s + 1], roots[s])
 
     if pre_expand_fn is not None and pre_expand_fn(roots):
+        pre_step = split_or_expand_right_fn if pre_expand_right_fn is None else pre_expand_right_fn
         left_env = empty_env() if callable(empty_env) else empty_env
         for s in range(n - 1):
-            roots[s], bond = split_or_expand_right_fn(
+            roots[s], bond = pre_step(
                 s, roots[s], roots[s + 1], left_env, right_envs[s + 2],
             )
             left_env = update_left_env_fn(s, left_env, roots[s])

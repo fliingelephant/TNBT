@@ -607,8 +607,8 @@ def expand_bond_cbe(root_l, root_r, w_l, w_r, lk, lb, rk_next, rb_next, cap, k_e
         r_mat = c_base[q]
         rows_q, b_cur = q_l.shape
         target = min(rows_q, cap + k_exp)
-        k_add = max(0, target - b_cur)
-        if k_add > 0:
+        max_add = max(0, target - b_cur)
+        if max_add > 0:
             cand_cols = []
             if use_ket:
                 cand_cols.extend(_leg_left_candidates(root_l, w_l, lk, root_r, w_r, rk_next, q, row_keys, 0))
@@ -616,10 +616,12 @@ def expand_bond_cbe(root_l, root_r, w_l, w_r, lk, lb, rk_next, rb_next, cap, k_e
                 cand_cols.extend(_leg_left_candidates(root_l, w_l, lb, root_r, w_r, rb_next, q, row_keys, 1))
             cand = (jnp.concatenate(cand_cols, axis=1) if cand_cols
                     else jnp.zeros((rows_q, 0), dtype=jnp.complex128))
-            key = jax.random.key(seed + 17 * q[0] + 3 * q[1])
-            u_exp = tdvp.orthogonal_expand(q_l, cand, k_add, key)
-            q_l = jnp.concatenate((q_l, u_exp), axis=1)
-            r_mat = jnp.pad(r_mat, ((0, k_add), (0, 0)))
+            k_add = min(max_add, cand.shape[1])
+            if k_add > 0:
+                key = jax.random.key(seed + 17 * q[0] + 3 * q[1])
+                u_exp = tdvp.orthogonal_expand(q_l, cand, k_add, key)
+                q_l = jnp.concatenate((q_l, u_exp), axis=1)
+                r_mat = jnp.pad(r_mat, ((0, k_add), (0, 0)))
         off = 0
         for l, piece in zip(row_keys, pieces):
             nr = piece.shape[0]
@@ -713,6 +715,12 @@ def apply_tdvp(roots, mpo, duration_fs, center, cap=16, *,
             return None, None
         return _backbone_step_prep(back_tensors[s], back_heads[s], arm_transfers[s], tb)
 
+    def _pre_expand_step(s, rl, rr, el, er_next):
+        return expand_bond_cbe(
+            rl, rr, mpo[s], mpo[s + 1], el[0], el[1], er_next[0], er_next[1],
+            cap, 0, jnp.asarray(101 * s, dtype=jnp.int32), use_ket, use_bra,
+        )
+
     return tdvp.sweep_1site(
         roots, duration_fs, center,
         n_substeps=1,
@@ -730,6 +738,7 @@ def apply_tdvp(roots, mpo, duration_fs, center, cap=16, *,
         prep_weight_fn=_prep_w if use_bt else None,
         carry_back_fn=_backbone_carry if use_bt else None,
         pre_expand_fn=(lambda rs: _needs_pre_expand(rs, cap)) if k_exp > 0 else None,
+        pre_expand_right_fn=_pre_expand_step if k_exp > 0 else None,
     )
 
 
@@ -958,6 +967,7 @@ def apply_tdvp_batch(roots, mpo, duration_fs, center, cap=16, *,
     upd_rk, upd_rb = _v_upd_right(0), _v_upd_right(1)
     ev_b = _v_evolve_bond(krylov_dim, use_ket, use_bra)
     cbe_fn = _v_expand_cbe(cap, k_exp, use_ket, use_bra) if k_exp > 0 else None
+    pre_cbe_fn = _v_expand_cbe(cap, 0, use_ket, use_bra) if k_exp > 0 else None
     sp_l_w, sp_l_p = _v_split_left(cap, True), _v_split_left(cap, False)
     use_bt = back_bundle is not None and arm_transfers is not None
     back_tensors, back_heads = back_bundle if use_bt else (None, None)
@@ -975,6 +985,9 @@ def apply_tdvp_batch(roots, mpo, duration_fs, center, cap=16, *,
         if k_exp > 0:
             return cbe_fn(rl, rr, mpo[s], mpo[s + 1], el[0], el[1], er_next[0], er_next[1], jnp.asarray(101 * s, dtype=jnp.int32))
         return ops['split_r'](rl)
+
+    def _pre_expand_step(s, rl, rr, el, er_next):
+        return pre_cbe_fn(rl, rr, mpo[s], mpo[s + 1], el[0], el[1], er_next[0], er_next[1], jnp.asarray(101 * s, dtype=jnp.int32))
 
     def _prep_w(s, tb):
         if back_tensors[s] is None:
@@ -998,6 +1011,7 @@ def apply_tdvp_batch(roots, mpo, duration_fs, center, cap=16, *,
         prep_weight_fn=_prep_w if use_bt else None,
         carry_back_fn=ops['bb_carry'] if use_bt else None,
         pre_expand_fn=(lambda rs: _needs_pre_expand(rs, cap, batch=True)) if k_exp > 0 else None,
+        pre_expand_right_fn=_pre_expand_step if k_exp > 0 else None,
     )
 
 
@@ -1261,7 +1275,7 @@ def _resolve_arm_exact(prebuilt, adjoint, exact, site=0):
 
 def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
                  degree=6, arm_rank=16, back_rank=16, k_exp=2, krylov_dim=6,
-                 adjoint=False, fut=None, save_steps=None, prebuilt=None,
+                 adjoint=False, fut=None, save_steps=None, on_save=None, prebuilt=None,
                  basis='bargmann', exact='auto', custom_metric=None):
     n_sites = hamiltonian.shape[0]
     if prebuilt is None:
@@ -1292,8 +1306,15 @@ def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
     )
     save_set = None if save_steps is None else set(int(i) for i in save_steps)
     saved = {}
+
+    def _emit(step_idx, r_cur, a_cur):
+        if on_save is not None:
+            on_save(step_idx, r_cur, a_cur)
+        else:
+            saved[step_idx] = (r_cur, a_cur)
+
     if save_set is not None and 0 in save_set:
-        saved[0] = (roots, tuple(arms))
+        _emit(0, roots, tuple(arms))
 
     # Fixed staggered Strang grid decoupled from `save_steps`: intermediate saves close a readout copy only.
     center = 0
@@ -1324,13 +1345,15 @@ def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
             )
             center = 0
             if save_set is not None and step in save_set:
-                saved[step] = (roots, tuple(arms))
+                _emit(step, roots, tuple(arms))
         elif save_set is not None and step in save_set:
             r_out = apply_tdvp(
                 roots, mpo, 0.5 * dt_e, center, back_rank, k_exp=k_exp, krylov_dim=krylov_dim,
                 back_bundle=back_bundle, arm_transfers=arm_transfers,
             )
-            saved[step] = (r_out, tuple(arms))
+            _emit(step, r_out, tuple(arms))
+    if on_save is not None:
+        return None
     return saved if save_set is not None else (roots, tuple(arms))
 
 

@@ -56,19 +56,25 @@ def bath_parameters(raw):
 # 1. Thermal Bargmann polynomial basis
 # ---------------------------------------------------------------------------
 
+def _exp_phi12(lam, dt):
+    """Singularity-free `(exp(lam*dt), dt*phi1(lam*dt), dt^2*phi2(lam*dt))` for real or complex `lam`."""
+    z = lam * dt
+    ez = jnp.exp(z)
+    small = jnp.abs(z) < 1e-4
+    safe_z = jnp.where(small, 1.0, z)
+    expm1_z = jnp.expm1(z)
+    p1 = jnp.where(small, 1.0 + z * (0.5 + z * (1.0 / 6.0 + z * (1.0 / 24.0 + z / 120.0))), expm1_z / safe_z)
+    p2 = jnp.where(small, 0.5 + z * (1.0 / 6.0 + z * (1.0 / 24.0 + z * (1.0 / 120.0 + z / 720.0))),
+                   (expm1_z - z) / (safe_z * safe_z))
+    return ez, dt * p1, (dt * dt) * p2
+
+
 @jax.jit
 def integrals(frequency, damping, duration):
     """Exact 2x2 real transport matrix and first/second exponential integrals."""
     pole = lax.complex(-0.5 * damping, frequency)
-    phase = pole * duration
-    increment = jnp.expm1(phase)
-    first, second = lax.cond(
-        jnp.abs(pole) > 0.0,
-        lambda _: (increment / pole, (increment - phase) / (pole * pole)),
-        lambda _: (duration.astype(jnp.complex128), (0.5 * duration * duration).astype(jnp.complex128)),
-        None,
-    )
-    values = jnp.stack((jnp.exp(phase), first, second))
+    ez, first, second = _exp_phi12(pole, duration)
+    values = jnp.stack((ez, first, second))
     return jnp.stack((jnp.stack((values.real, -values.imag), axis=-1),
                       jnp.stack((values.imag, values.real), axis=-1)), axis=-2)
 
@@ -415,7 +421,7 @@ def step_gates(
     if n_sites is None:
         n_sites = len(metrics) if metrics is not None else len(site_params)
     if metrics is None:
-        metrics = metric(basis, site_params if custom_gates is None else None, shared_bath, degree, n_sites=n_sites)
+        metrics = metric(basis, site_params, shared_bath, degree, n_sites=n_sites)
     if custom_gates is not None:
         cg_fwd = custom_gates[0]
         fwd_list = ([jnp.asarray(cg_fwd)] * n_sites
@@ -461,12 +467,13 @@ def brownian_pair_gate(freq, damp, a, b, c, d_cos, dt, degree=6,
     s0, s1 = float(eig_vals[0]), float(eig_vals[1])
     freq_f, damp_f, dt_f = float(freq), float(damp), float(dt)
     if hyperbolic:
-        a_mat = np.array([[-0.5 * damp_f, freq_f], [freq_f, -0.5 * damp_f]], dtype=np.float64)
-        eye2 = np.eye(2, dtype=np.float64)
-        t_m = np.asarray(expm(jnp.asarray(a_mat * dt_f)), dtype=np.float64)
-        a_inv = np.linalg.inv(a_mat)
-        i1_m = a_inv @ (t_m - eye2)
-        i2_m = a_inv @ (i1_m - dt_f * eye2)
+        # A = [[-g/2, w], [w, -g/2]] has exact orthonormal eigenbasis (1/sqrt(2))[[1,1],[1,-1]] with lam = -g/2 +- w.
+        lam_p, lam_m = -0.5 * damp_f + freq_f, -0.5 * damp_f - freq_f
+        ep, i1p, i2p = (float(x) for x in _exp_phi12(jnp.asarray(lam_p, dtype=jnp.float64), dt_f))
+        em, i1m, i2m = (float(x) for x in _exp_phi12(jnp.asarray(lam_m, dtype=jnp.float64), dt_f))
+        t_m = 0.5 * np.array([[ep + em, ep - em], [ep - em, ep + em]], dtype=np.float64)
+        i1_m = 0.5 * np.array([[i1p + i1m, i1p - i1m], [i1p - i1m, i1p + i1m]], dtype=np.float64)
+        i2_m = 0.5 * np.array([[i2p + i2m, i2p - i2m], [i2p - i2m, i2p + i2m]], dtype=np.float64)
         s_a = float(np.sqrt(2.0 * max(abs(a), abs(b), abs(c), abs(d_cos), 1e-12)))
     else:
         ints = np.asarray(integrals(jnp.asarray(freq_f), jnp.asarray(damp_f), jnp.asarray(dt_f)))

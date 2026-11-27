@@ -350,7 +350,7 @@ def solve_2des(
     degree=6, arm_rank=16, back_rank=16, bundle_rank=16,
     dual_arm_rank=None, dual_back_rank=None,
     k_exp=2, krylov_dim=6, observability='full', backbone_bt=True,
-    dual_iters=1, frame_freq=None, t2_save=None,
+    dual_iters=0, frame_freq=None, t2_save=None,
     pathways=('R1', 'R2', 'R3', 'R4', 'R5', 'R6'),
     q_samples=24, t2_pilot_samples=4, sample_stride=1, t1_batch_size=16,
     basis='bargmann', custom_metric=None,

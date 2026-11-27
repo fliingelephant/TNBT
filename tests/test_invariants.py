@@ -1237,3 +1237,81 @@ def test_coupling_graph_tebd_coupled_trace_fock_custom_gates_brownian_and_startu
     st_i = expm_multiply(-1j * ham_i, np.ones(dim_i) / np.sqrt(dim_i), start=0.0, stop=6 * h_i, num=7)
     czz_ref = (np.abs(st_i[1:]) ** 2) @ (corr_i / (n_i - 1))
     assert float(np.max(np.abs(np.asarray(czz_sim) - czz_ref))) < 1e-4
+
+
+def test_2des_gsb_arm_reortho_optical_horizon_and_magic_angle_reuse():
+    """Verify Batch 3: GSB arm re-orthonormality, within-t1/t2 optical horizon, and lossless magic_angle reuse."""
+    from unittest.mock import patch
+
+    # 1. GSB non-unitary waiting gates re-orthogonalized into roots -> exact sibling arm Gramian (< 1e-13)
+    h_g = np.array([[10.0, 90.0], [90.0, 110.0]])
+    b_g = dict(freq=[130.0], rate=[160.0], hr=[0.75], temp=[170.0])
+    mu_g = (np.array([0.8, 1.0]), np.array([1.0, 0.5]), np.array([0.7, 1.0]), np.array([1.0, -0.4]))
+    with patch.object(comb_multi, 'build_observability_from_states', wraps=comb_multi.build_observability_from_states) as b_spy:
+        solve_2des(h_g, b_g, mu_g, 1, 2, 2, 15.0, degree=4, arm_rank=5, back_rank=6,
+                   k_exp=1, observability='full', dual_iters=0, pathways=('R5',),
+                   q_samples=4, t2_pilot_samples=4, t1_batch_size=1)
+        terms_g = b_spy.call_args_list[0].args[0]
+    for rs, arms in terms_g:
+        pad_b = max(v.shape[1] for s in rs for v in s.values())
+        cur_g = np.asarray(comb_multi._root_grams(rs, pad_b)[0][0])
+        sib = np.asarray(comb_multi._arm_overlap(arms[1], arms[1]))
+        phys = np.zeros_like(cur_g)
+        for (l, q), a in rs[0].items():
+            for (q2, r), b in rs[1].items():
+                if q2 != q:
+                    continue
+                coeff = np.einsum('aik,kjb->ij', a, b)
+                phys[:len(coeff), :len(coeff)] += coeff.conj() @ sib @ coeff.T
+        assert float(np.linalg.norm(phys - cur_g) / max(np.linalg.norm(phys), 1e-30)) < 1e-13
+
+    # 2. Within-t2 (R1), within-t1 (R5), and primal SE pilot (R4, dual_iters=1) cover full optical horizon
+    x_v, y_v = np.eye(2)
+    jac = 200.0
+    h_sw = np.array([[0.0, jac], [jac, 0.0]])
+    dt_sw = np.pi / (2.0 * jac * bath.CM_TO_RAD_FS * 4.0)
+    b_empty = dict(freq=[], rate=[], hr=[], temp=[])
+    base_sw = dict(degree=2, arm_rank=4, back_rank=4, dual_arm_rank=4, dual_back_rank=4,
+                   krylov_dim=8, k_exp=1, backbone_bt=True, q_samples=8, t2_pilot_samples=8,
+                   t1_batch_size=1, observability='full', frame_freq=0.0)
+    vac_sw = comb_multi.vacuum_network(2)
+    arms_sw = comb_multi.initial_arms([(), ()])
+    y_eg = comb_multi.kick_ket(vac_sw, y_v)
+    y_ee = comb_multi.kick_bra(y_eg, y_v)
+
+    def _wt(states, pair):
+        return sum(abs(complex(comb_multi.comb_inner(*s, *pair))) ** 2 for s in states)
+
+    with patch.object(comb_multi, 'build_observability_from_states', wraps=comb_multi.build_observability_from_states) as c1:
+        solve_2des(h_sw, b_empty, (y_v, y_v, x_v, x_v), 0, 4, 0, dt_sw, pathways=('R1',), dual_iters=0, **base_sw)
+        assert _wt(c1.call_args_list[0].args[0], (y_ee, arms_sw)) > 0.5
+    with patch.object(comb_multi, 'build_observability_from_states', wraps=comb_multi.build_observability_from_states) as c2:
+        solve_2des(h_sw, b_empty, (y_v, x_v, x_v, x_v), 4, 0, 0, dt_sw, pathways=('R5',), dual_iters=0, **base_sw)
+        assert _wt(c2.call_args_list[0].args[0], (y_eg, arms_sw)) > 0.5
+    with patch.object(comb_multi, 'build_observability_from_states', wraps=comb_multi.build_observability_from_states) as c3:
+        solve_2des(h_sw, b_empty, (x_v, x_v, x_v, y_v), 4, 0, 0, dt_sw, pathways=('R4',), dual_iters=1, **base_sw)
+        p_calls = [c for c in c3.call_args_list if c.kwargs.get('adjoint_guide', False)]
+        assert _wt(p_calls[0].args[0], (y_eg, arms_sw)) > 0.5
+
+    # 3. Lossless magic_angle reuse: exact match to 9 independent solves (trace_only & full) with 9->3 stage counts
+    h_ma = np.array([[0.0, 75.0], [75.0, 120.0]])
+    b_ma = dict(freq=[180.0], rate=[40.0], hr=[0.08], temp=[300.0])
+    vecs = np.array([[1.0, 0.3, 0.2], [-0.4, 0.9, 0.5]])
+    kw_ma = dict(degree=4, arm_rank=6, back_rank=6, k_exp=1, pathways=('R1', 'R2', 'R4', 'R5'),
+                 t1_batch_size=1, q_samples=4, t2_pilot_samples=2, dual_iters=0)
+    for obs_mode in ('trace_only', 'full'):
+        with patch.object(comb_multi, 'prepare_propagator', wraps=comb_multi.prepare_propagator) as p_spy, \
+             patch.object(comb_multi, 'evolve_state', wraps=comb_multi.evolve_state) as e_spy:
+            _, _, _, r_iso, _ = isotropic_2des(h_ma, b_ma, vecs, 2, 1, 2, 4.0, polarization='magic_angle',
+                                               observability=obs_mode, **kw_ma)
+            assert p_spy.call_count == 1
+            if obs_mode == 'trace_only':
+                assert e_spy.call_count == 15
+        ref_ma = None
+        for a in range(3):
+            for b_i in range(3):
+                _, _, _, r_ab, _ = solve_2des(h_ma, b_ma, (vecs[:, a], vecs[:, a], vecs[:, b_i], vecs[:, b_i]),
+                                              2, 1, 2, 4.0, observability=obs_mode, **kw_ma)
+                ref_ma = {k: v / 9.0 for k, v in r_ab.items()} if ref_ma is None else {k: ref_ma[k] + r_ab[k] / 9.0 for k in ref_ma}
+        for k in ref_ma:
+            assert float(np.max(np.abs(r_iso[k] - ref_ma[k]))) < 1e-14

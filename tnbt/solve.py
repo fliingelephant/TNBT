@@ -362,7 +362,7 @@ def isotropic_linear(hamiltonian, bath, dipole_vectors, n_steps, step_fs, **kwar
     return times, corr_avg, w_ref
 
 
-def solve_2des(
+def _solve_2des_impl(
     hamiltonian, bath, dipoles, n1, n2, n3, step_fs, *,
     degree=6, arm_rank=16, back_rank=16, bundle_rank=16,
     dual_arm_rank=None, dual_back_rank=None,
@@ -370,9 +370,9 @@ def solve_2des(
     dual_iters=0, frame_freq=None, t2_save=None,
     pathways=('R1', 'R2', 'R3', 'R4', 'R5', 'R6'),
     q_samples=24, t2_pilot_samples=4, sample_stride=1, t1_batch_size=16,
-    basis='bargmann', custom_metric=None,
+    basis='bargmann', custom_metric=None, cache=None,
 ):
-    """3rd-order 2DES response functions `R1..R6(t1, t2, t3)` driven by `bt.build_observability`."""
+    """Core 3rd-order 2DES solver with optional lossless stage reuse cache for `isotropic_2des`."""
     exact_flag = None if _observability_exact(observability) is None else 'auto'
     h_rot, w_ref = _shift_hamiltonian(hamiltonian, frame_freq)
     n_sites = h_rot.shape[0]
@@ -383,11 +383,6 @@ def solve_2des(
         mu1 = mu2 = mu3 = mu4 = m
 
     stride = max(1, int(sample_stride))
-    prep = comb_multi.prepare_propagator(
-        h_rot, bath, step_fs, degree=degree, basis=basis,
-        exact=exact_flag, custom_metric=custom_metric,
-    )
-    leg_metrics = prep['leg_metrics']
     t1_steps = list(range(0, n1 + 1, stride))
     bwd_steps = list(range(0, n3 + 1, stride))
     t2_steps = list(range(n2 + 1)) if t2_save is None else sorted(set(int(i) for i in t2_save))
@@ -399,33 +394,48 @@ def solve_2des(
     need_reph_se = bool(p_set & {'R1'}) or (bool(p_set & {'R3'}) and need_fe)
     need_nr_se = bool(p_set & {'R4'}) or (bool(p_set & {'R6'}) and need_fe)
 
-    vac_r = comb_multi.vacuum_network(n_sites)
-    vac_a = [
-        arm_ops.initial_arms((dims,), 1, init_vec=lm.init_vec, stacked=True)[0]
-        for dims, lm in zip(prep['site_dims'], leg_metrics)
-    ]
-    vac_a_bwd = [
-        arm_ops.initial_arms((dims,), 1, init_vec=lm.dual_init_vec, stacked=True)[0]
-        for dims, lm in zip(prep['site_dims'], leg_metrics)
-    ]
+    if cache is not None and 'prep' in cache:
+        prep, vac_r, vac_a, vac_a_bwd, gsb_gates, gsb_gates_adj = cache['prep']
+        leg_metrics = prep['leg_metrics']
+    else:
+        prep = comb_multi.prepare_propagator(
+            h_rot, bath, step_fs, degree=degree, basis=basis,
+            exact=exact_flag, custom_metric=custom_metric,
+        )
+        leg_metrics = prep['leg_metrics']
+        vac_r = comb_multi.vacuum_network(n_sites)
+        vac_a = [
+            arm_ops.initial_arms((dims,), 1, init_vec=lm.init_vec, stacked=True)[0]
+            for dims, lm in zip(prep['site_dims'], leg_metrics)
+        ]
+        vac_a_bwd = [
+            arm_ops.initial_arms((dims,), 1, init_vec=lm.dual_init_vec, stacked=True)[0]
+            for dims, lm in zip(prep['site_dims'], leg_metrics)
+        ]
+        gsb_gates = gsb_gates_adj = None
+        if need_gsb:
+            gsb_gates = [
+                [g[:, 0] for g in bath_mod.step_gates(
+                    basis, prep['site_params'], prep['shared'], s2 * step_fs, degree,
+                    n_sites=n_sites, adjoint=False, metrics=leg_metrics,
+                )]
+                for s2 in t2_steps
+            ]
+            gsb_gates_adj = [
+                [bt.dual_map(g, lm) for g, lm in zip(gates_j, leg_metrics)]
+                for gates_j in gsb_gates
+            ]
+        if cache is not None:
+            cache['prep'] = (prep, vac_r, vac_a, vac_a_bwd, gsb_gates, gsb_gates_adj)
+
     pil_arm = arm_rank if dual_arm_rank is None else dual_arm_rank
     pil_back = back_rank if dual_back_rank is None else dual_back_rank
     pil_t1_idx = _sample_from(t1_steps, q_samples)
     pil_t2_idx = _sample_from(list(range(t2_max + 1)), q_samples)
-
-    gsb_gates = gsb_gates_adj = None
-    if need_gsb:
-        gsb_gates = [
-            [g[:, 0] for g in bath_mod.step_gates(
-                basis, prep['site_params'], prep['shared'], s2 * step_fs, degree,
-                n_sites=n_sites, adjoint=False, metrics=leg_metrics,
-            )]
-            for s2 in t2_steps
-        ]
-        gsb_gates_adj = [
-            [bt.dual_map(g, lm) for g, lm in zip(gates_j, leg_metrics)]
-            for gates_j in gsb_gates
-        ]
+    can_reuse_bwd = cache is not None and (observability != 'full' or dual_iters == 0)
+    k_mu4 = mu4.tobytes()
+    k_mu34 = (mu3.tobytes(), k_mu4)
+    k_mu12 = (mu1.tobytes(), mu2.tobytes())
 
     def _transform_arms(arms, mats):
         if mats is None:
@@ -434,6 +444,12 @@ def solve_2des(
             arms[s] if arms[s].shape[0] == 0 else jnp.einsum('mpq,mlqr->mlpr', mats[s], arms[s])
             for s in range(n_sites)
         )
+
+    def _apply_gsb_reortho(roots, arms, mats, *, primal=False):
+        a_tr = _transform_arms(arms, mats)
+        if mats is None or all(a.shape[0] == 0 for a in a_tr):
+            return roots, a_tr
+        return comb_multi.reorthogonalize_arms(roots, a_tr, leg_metrics=leg_metrics, primal=primal)
 
     def _transform_arms_b(arms_b, mats):
         if mats is None:
@@ -455,7 +471,20 @@ def solve_2des(
         kicked = [fn([{k: v[i] for k, v in rs.items()} for rs in roots_b], mu_vec, create=create) for i in range(b_n)]
         return [{k: jnp.stack([r[s][k] for r in kicked], axis=0) for k in kicked[0][s]} for s in range(n_sites)]
 
+    def _unpack_batch_snapshots(saved, steps, n_batch):
+        out_list = []
+        for step_k in steps:
+            rb_s, ab_s = saved[step_k]
+            for i in range(n_batch):
+                out_list.append((
+                    [{k: v[i] for k, v in rs.items()} for rs in rb_s],
+                    tuple(a[i] for a in ab_s),
+                ))
+        return out_list
+
     def _run_backward(f_bwd_eg, f_bwd_fe, bwd_exact):
+        if can_reuse_bwd and f_bwd_eg is None and f_bwd_fe is None and k_mu4 in cache.setdefault('bwd', {}):
+            return cache['bwd'][k_mu4][:2]
         b_eg = b_fe = None
         if need_eg:
             o_eg0 = comb_multi.kick_ket(vac_r, mu4, create=True)
@@ -473,6 +502,14 @@ def solve_2des(
                 k_exp=k_exp, krylov_dim=krylov_dim, adjoint=True,
                 fut=f_bwd_fe, save_steps=bwd_steps, prebuilt=prep, basis=basis, exact=bwd_exact,
             )
+        if can_reuse_bwd and f_bwd_eg is None and f_bwd_fe is None:
+            batch_eg_c = (comb_multi.prepare_bra_batch(
+                [b_eg[k] for k in bwd_steps], pair_mats=prep['pair_mats'], log_scales=prep['log_scales'],
+            ) if b_eg is not None else None)
+            batch_fe_c = (comb_multi.prepare_bra_batch(
+                [b_fe[k] for k in bwd_steps], pair_mats=prep['pair_mats'], log_scales=prep['log_scales'],
+            ) if b_fe is not None else None)
+            cache['bwd'][k_mu4] = (b_eg, b_fe, batch_eg_c, batch_fe_c)
         return b_eg, b_fe
 
     def _run_2des_pass(adjoint, guide):
@@ -482,65 +519,84 @@ def solve_2des(
             b_eg, b_fe = _run_backward(f_bwd_eg, f_bwd_fe, 'auto')
             f_t1 = f_t2 = None
             q_idx2 = _sample_from(bwd_steps, q_samples)
+
+            # Build waiting-period (t2) observability targets including within-t2 backward evolution.
             q_states_2_raw = []
-            if need_reph_se or need_nr_se:
+            q2_at_t1 = []
+            reuse_t2 = can_reuse_bwd and f_bwd_eg is None and f_bwd_fe is None
+            if reuse_t2 and k_mu34 in cache.setdefault('f_t2', {}):
+                q_states_2_raw, q2_at_t1, f_t2 = cache['f_t2'][k_mu34]
+            elif need_reph_se or need_nr_se:
                 for k in q_idx2:
                     if b_eg is not None and (p_set & {'R1', 'R4'}):
                         q_states_2_raw.append((comb_multi.kick_bra(b_eg[k][0], mu3, create=True), b_eg[k][1]))
                     if b_fe is not None and (p_set & {'R3', 'R6'}):
                         q_states_2_raw.append((comb_multi.kick_ket(b_fe[k][0], mu3, create=False), b_fe[k][1]))
+                if t2_max == 0:
+                    q2_for_t2 = q_states_2_raw
+                    q2_at_t1 = q_states_2_raw
+                else:
+                    seed_idx = _sample_from(list(range(len(q_states_2_raw))), t2_pilot_samples)
+                    t2_samp_f2 = _sample_from(list(range(t2_max + 1)), t2_pilot_samples)
+                    t2_samp_t1 = _sample_from(t2_steps, t2_pilot_samples)
+                    t2_samp_all = sorted(set(t2_samp_f2) | set(t2_samp_t1))
+                    q2_b, aq2_b = comb_multi.stack_states([q_states_2_raw[i] for i in seed_idx], arm_rank=pil_arm)
+                    q2_bwd = comb_multi.evolve_states_batch(
+                        q2_b, aq2_b, h_rot, bath, t2_samp_all[-1], step_fs,
+                        degree=degree, arm_rank=pil_arm, back_rank=pil_back,
+                        k_exp=k_exp, krylov_dim=krylov_dim, adjoint=True,
+                        save_steps=t2_samp_all, prebuilt=prep, basis=basis, exact='auto',
+                    )
+                    n_seed = len(seed_idx)
+                    q2_for_t2 = q_states_2_raw + _unpack_batch_snapshots(q2_bwd, [s2 for s2 in t2_samp_f2 if s2 > 0], n_seed)
+                    q2_at_t1 = _unpack_batch_snapshots(q2_bwd, t2_samp_t1, n_seed)
                 q_states_2 = (
-                    q_states_2_raw + [comb_multi.adjoint_state(*q) for q in q_states_2_raw]
-                    if (need_reph_se and need_nr_se) else q_states_2_raw
+                    q2_for_t2 + [comb_multi.adjoint_state(*q) for q in q2_for_t2]
+                    if (need_reph_se and need_nr_se) else q2_for_t2
                 )
                 f_t2 = comb_multi.build_observability_from_states(
                     q_states_2, prep['mode_counts'], observability='full',
                     bundle_rank=bundle_rank, backbone_bt=backbone_bt,
                     backbone_bundle_rank=bundle_rank, leg_metrics=leg_metrics,
                 )
+                if reuse_t2:
+                    cache['f_t2'][k_mu34] = (q_states_2_raw, q2_at_t1, f_t2)
 
-            # Build exact reversed t1 observability targets across active GSB (R2/R5) and SE/ESA (R1/R3/R4/R6) pathways.
+            # Build reversed t1 observability targets across GSB (R2/R5) and SE/ESA (R1/R3/R4/R6), including within-t1 backward horizon.
             if n1 > 0:
-                q_states_1 = []
+                q1_seeds = []
                 if b_eg is not None and need_gsb:
                     t2_idx_g = _sample_from(list(range(len(t2_steps))), t2_pilot_samples)
                     for k in q_idx2:
                         r_g0, a_g0 = comb_multi.kick_ket(b_eg[k][0], mu3, create=False), b_eg[k][1]
                         for j2 in t2_idx_g:
-                            a_gw = _transform_arms(a_g0, gsb_gates_adj[j2])
+                            r_gw, a_gw = _apply_gsb_reortho(r_g0, a_g0, gsb_gates_adj[j2], primal=False)
                             if 'R5' in p_set:
-                                q_states_1.append((comb_multi.kick_ket(r_g0, mu2, create=True), a_gw))
+                                q1_seeds.append((comb_multi.kick_ket(r_gw, mu2, create=True), a_gw))
                             if 'R2' in p_set:
-                                r_gd, a_gd = comb_multi.adjoint_state(r_g0, a_gw)
-                                q_states_1.append((comb_multi.kick_ket(r_gd, mu2, create=True), a_gd))
-                if q_states_2_raw:
-                    if t2_max == 0:
-                        q2_at_t1 = q_states_2_raw
-                    else:
-                        seed_idx = _sample_from(list(range(len(q_states_2_raw))), t2_pilot_samples)
-                        t2_samp = _sample_from(t2_steps, t2_pilot_samples)
-                        q2_b, aq2_b = comb_multi.stack_states([q_states_2_raw[i] for i in seed_idx], arm_rank=pil_arm)
-                        q2_bwd = comb_multi.evolve_states_batch(
-                            q2_b, aq2_b, h_rot, bath, t2_samp[-1], step_fs,
-                            degree=degree, arm_rank=pil_arm, back_rank=pil_back,
-                            k_exp=k_exp, krylov_dim=krylov_dim, adjoint=True,
-                            save_steps=t2_samp, prebuilt=prep, basis=basis, exact='auto',
-                        )
-                        q2_at_t1 = []
-                        n_seed = len(seed_idx)
-                        for s2 in t2_samp:
-                            rb_s, ab_s = q2_bwd[s2]
-                            for i in range(n_seed):
-                                q2_at_t1.append((
-                                    [{k: v[i] for k, v in rs.items()} for rs in rb_s],
-                                    tuple(a[i] for a in ab_s),
-                                ))
+                                r_gd, a_gd = comb_multi.adjoint_state(r_gw, a_gw)
+                                q1_seeds.append((comb_multi.kick_ket(r_gd, mu2, create=True), a_gd))
+                if q2_at_t1:
                     for r_q, a_q in q2_at_t1:
                         if need_reph_se:
-                            q_states_1.append(comb_multi.adjoint_state(comb_multi.kick_ket(r_q, mu2, create=False), a_q))
+                            q1_seeds.append(comb_multi.adjoint_state(comb_multi.kick_ket(r_q, mu2, create=False), a_q))
                         if need_nr_se:
-                            q_states_1.append((comb_multi.kick_bra(r_q, mu2, create=False), a_q))
-                if q_states_1:
+                            q1_seeds.append((comb_multi.kick_bra(r_q, mu2, create=False), a_q))
+                if q1_seeds:
+                    t1_bwd_samp = _sample_from(list(range(t1_steps[-1] + 1)), t2_pilot_samples)
+                    t1_bwd_pos = [s1 for s1 in t1_bwd_samp if s1 > 0]
+                    if t1_bwd_pos:
+                        s1_idx = _sample_from(list(range(len(q1_seeds))), t2_pilot_samples)
+                        q1_b, aq1_b = comb_multi.stack_states([q1_seeds[i] for i in s1_idx], arm_rank=pil_arm)
+                        q1_bwd = comb_multi.evolve_states_batch(
+                            q1_b, aq1_b, h_rot, bath, t1_bwd_pos[-1], step_fs,
+                            degree=degree, arm_rank=pil_arm, back_rank=pil_back,
+                            k_exp=k_exp, krylov_dim=krylov_dim, adjoint=True,
+                            save_steps=t1_bwd_pos, prebuilt=prep, basis=basis, exact='auto',
+                        )
+                        q_states_1 = q1_seeds + _unpack_batch_snapshots(q1_bwd, t1_bwd_pos, len(s1_idx))
+                    else:
+                        q_states_1 = q1_seeds
                     f_t1 = comb_multi.build_observability_from_states(
                         q_states_1, prep['mode_counts'], observability='full',
                         bundle_rank=bundle_rank, backbone_bt=backbone_bt,
@@ -551,7 +607,8 @@ def solve_2des(
         f_t1 = None if guide is None else guide['fut_t1']
         f_t2 = None if guide is None else guide['fut_t2']
         p_eg_states, p_fe_states = [], []
-        if need_gsb and pil_t1_idx:
+        a_pil = None
+        if (need_gsb or need_reph_se or need_nr_se) and pil_t1_idx:
             a_pil0 = comb_multi.kick_ket(vac_r, mu1, create=True)
             a_pil = comb_multi.evolve_state(
                 a_pil0, vac_a, h_rot, bath, pil_t1_idx[-1], step_fs,
@@ -559,6 +616,7 @@ def solve_2des(
                 k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False,
                 fut=f_t1, save_steps=pil_t1_idx, prebuilt=prep, basis=basis, exact='auto',
             )
+        if need_gsb and a_pil is not None:
             t2_idx_g = _sample_from(list(range(len(t2_steps))), t2_pilot_samples)
             for k in pil_t1_idx:
                 r1_nr, a1_nr = a_pil[k]
@@ -566,27 +624,42 @@ def solve_2des(
                     r1_re, a1_re = comb_multi.adjoint_state(r1_nr, a1_nr)
                     r2_g = comb_multi.kick_ket(comb_multi.kick_bra(r1_re, mu2, create=False), mu3, create=True)
                     for j2 in t2_idx_g:
-                        p_eg_states.append((r2_g, _transform_arms(a1_re, gsb_gates[j2])))
+                        p_eg_states.append(_apply_gsb_reortho(r2_g, a1_re, gsb_gates[j2], primal=True))
                 if 'R5' in p_set:
                     r5_g = comb_multi.kick_ket(comb_multi.kick_ket(r1_nr, mu2, create=False), mu3, create=True)
                     for j2 in t2_idx_g:
-                        p_eg_states.append((r5_g, _transform_arms(a1_nr, gsb_gates[j2])))
-        if (need_fe or (need_eg and (need_reph_se or need_nr_se))) and pil_t2_idx:
-            y_pil0 = (
-                comb_multi.kick_ket(comb_multi.kick_bra(vac_r, mu1, create=True), mu2, create=True)
-                if need_reph_se
-                else comb_multi.kick_bra(comb_multi.kick_ket(vac_r, mu1, create=True), mu2, create=True)
-            )
-            y_pil = comb_multi.evolve_state(
-                y_pil0, vac_a, h_rot, bath, pil_t2_idx[-1], step_fs,
-                degree=degree, arm_rank=pil_arm, back_rank=pil_back,
-                k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False,
-                fut=f_t2, save_steps=pil_t2_idx, prebuilt=prep, basis=basis, exact='auto',
-            )
-            for k in pil_t2_idx:
-                pil_pairs = [y_pil[k]]
+                        p_eg_states.append(_apply_gsb_reortho(r5_g, a1_nr, gsb_gates[j2], primal=True))
+        if (need_fe or (need_eg and (need_reph_se or need_nr_se))) and pil_t2_idx and a_pil is not None:
+            t1_seed_idx = _sample_from(pil_t1_idx, t2_pilot_samples)
+            y0_seeds = []
+            for k in t1_seed_idx:
+                r1_nr, a1_nr = a_pil[k]
+                if need_reph_se:
+                    r1_re, a1_re = comb_multi.adjoint_state(r1_nr, a1_nr)
+                    y0_seeds.append((comb_multi.kick_ket(r1_re, mu2, create=True), a1_re))
+                else:
+                    y0_seeds.append((comb_multi.kick_bra(r1_nr, mu2, create=True), a1_nr))
+            if len(y0_seeds) == 1:
+                y_pil = comb_multi.evolve_state(
+                    y0_seeds[0][0], y0_seeds[0][1], h_rot, bath, pil_t2_idx[-1], step_fs,
+                    degree=degree, arm_rank=pil_arm, back_rank=pil_back,
+                    k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False,
+                    fut=f_t2, save_steps=pil_t2_idx, prebuilt=prep, basis=basis, exact='auto',
+                )
+                y_snaps = [y_pil[k] for k in pil_t2_idx]
+            else:
+                y0_b, ay0_b = comb_multi.stack_states(y0_seeds, arm_rank=pil_arm)
+                y_pil_b = comb_multi.evolve_states_batch(
+                    y0_b, ay0_b, h_rot, bath, pil_t2_idx[-1], step_fs,
+                    degree=degree, arm_rank=pil_arm, back_rank=pil_back,
+                    k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False,
+                    fut=f_t2, save_steps=pil_t2_idx, prebuilt=prep, basis=basis, exact='auto',
+                )
+                y_snaps = _unpack_batch_snapshots(y_pil_b, pil_t2_idx, len(y0_seeds))
+            for r_y, a_y in y_snaps:
+                pil_pairs = [(r_y, a_y)]
                 if need_reph_se and need_nr_se:
-                    pil_pairs.append(comb_multi.adjoint_state(*y_pil[k]))
+                    pil_pairs.append(comb_multi.adjoint_state(r_y, a_y))
                 for r_p, a_p in pil_pairs:
                     if need_eg and (p_set & {'R1', 'R4'}):
                         p_eg_states.append((comb_multi.kick_bra(r_p, mu3, create=False), a_p))
@@ -612,20 +685,31 @@ def solve_2des(
         bwd_eg, bwd_fe = _run_backward(None, None, exact_flag)
         fut_t1 = fut_t2 = None
 
-    batch_eg = (comb_multi.prepare_bra_batch(
-        [bwd_eg[k] for k in bwd_steps], pair_mats=prep['pair_mats'], log_scales=prep['log_scales'],
-    ) if bwd_eg is not None else None)
-    batch_fe = (comb_multi.prepare_bra_batch(
-        [bwd_fe[k] for k in bwd_steps], pair_mats=prep['pair_mats'], log_scales=prep['log_scales'],
-    ) if bwd_fe is not None else None)
+    if can_reuse_bwd and k_mu4 in cache.get('bwd', {}):
+        batch_eg, batch_fe = cache['bwd'][k_mu4][2], cache['bwd'][k_mu4][3]
+    else:
+        batch_eg = (comb_multi.prepare_bra_batch(
+            [bwd_eg[k] for k in bwd_steps], pair_mats=prep['pair_mats'], log_scales=prep['log_scales'],
+        ) if bwd_eg is not None else None)
+        batch_fe = (comb_multi.prepare_bra_batch(
+            [bwd_fe[k] for k in bwd_steps], pair_mats=prep['pair_mats'], log_scales=prep['log_scales'],
+        ) if bwd_fe is not None else None)
 
-    a0_r = comb_multi.kick_ket(vac_r, mu1, create=True)
-    a_saved = comb_multi.evolve_state(
-        a0_r, vac_a, h_rot, bath, t1_steps[-1], step_fs,
-        degree=degree, arm_rank=arm_rank, back_rank=back_rank,
-        k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut_t1,
-        save_steps=t1_steps, prebuilt=prep, basis=basis, exact=exact_flag,
-    )
+    reuse_fwd = cache is not None and observability != 'full'
+    fwd_cache = cache.setdefault('fwd_unweighted', {}) if reuse_fwd else None
+    if reuse_fwd and k_mu12 in fwd_cache:
+        a_saved, y2_cache = fwd_cache[k_mu12]
+    else:
+        a0_r = comb_multi.kick_ket(vac_r, mu1, create=True)
+        a_saved = comb_multi.evolve_state(
+            a0_r, vac_a, h_rot, bath, t1_steps[-1], step_fs,
+            degree=degree, arm_rank=arm_rank, back_rank=back_rank,
+            k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut_t1,
+            save_steps=t1_steps, prebuilt=prep, basis=basis, exact=exact_flag,
+        )
+        y2_cache = {}
+        if reuse_fwd:
+            fwd_cache[k_mu12] = (a_saved, y2_cache)
 
     out = {k: np.zeros((len(t1_steps), len(t2_steps), len(bwd_steps)), dtype=np.complex128) for k in pathways}
 
@@ -671,16 +755,21 @@ def solve_2des(
                     _write(key, start, end, j2, inner_op(batch_eg, rg, xform_op(ag, gsb_gates[j2])))
 
         if need_reph_se or need_nr_se:
-            if need_reph_se:
-                y0_r, y0_a = _prep_state([(comb_multi.kick_ket(r, mu2, create=True), a) for r, a in reph_list])
+            if reuse_fwd and start in y2_cache:
+                y2_saved = y2_cache[start]
             else:
-                y0_r, y0_a = _prep_state([(comb_multi.kick_bra(r, mu2, create=True), a) for r, a in nr_list])
-            y2_saved = evolve_op(
-                y0_r, y0_a, h_rot, bath, t2_max, step_fs,
-                degree=degree, arm_rank=arm_rank, back_rank=back_rank,
-                k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut_t2,
-                save_steps=t2_steps, prebuilt=prep, basis=basis, exact=exact_flag,
-            )
+                if need_reph_se:
+                    y0_r, y0_a = _prep_state([(comb_multi.kick_ket(r, mu2, create=True), a) for r, a in reph_list])
+                else:
+                    y0_r, y0_a = _prep_state([(comb_multi.kick_bra(r, mu2, create=True), a) for r, a in nr_list])
+                y2_saved = evolve_op(
+                    y0_r, y0_a, h_rot, bath, t2_max, step_fs,
+                    degree=degree, arm_rank=arm_rank, back_rank=back_rank,
+                    k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut_t2,
+                    save_steps=t2_steps, prebuilt=prep, basis=basis, exact=exact_flag,
+                )
+                if reuse_fwd:
+                    y2_cache[start] = y2_saved
             for j2, s2 in enumerate(t2_steps):
                 r2, a2 = y2_saved[s2]
                 if need_reph_se:
@@ -695,6 +784,29 @@ def solve_2des(
     t2 = np.asarray(t2_steps, dtype=np.float64) * step_fs
     t3 = np.asarray(bwd_steps, dtype=np.float64) * step_fs
     return t1, t2, t3, out, w_ref
+
+
+def solve_2des(
+    hamiltonian, bath, dipoles, n1, n2, n3, step_fs, *,
+    degree=6, arm_rank=16, back_rank=16, bundle_rank=16,
+    dual_arm_rank=None, dual_back_rank=None,
+    k_exp=2, krylov_dim=6, observability='full', backbone_bt=True,
+    dual_iters=0, frame_freq=None, t2_save=None,
+    pathways=('R1', 'R2', 'R3', 'R4', 'R5', 'R6'),
+    q_samples=24, t2_pilot_samples=4, sample_stride=1, t1_batch_size=16,
+    basis='bargmann', custom_metric=None,
+):
+    """3rd-order 2DES response functions `R1..R6(t1, t2, t3)` driven by `bt.build_observability`."""
+    return _solve_2des_impl(
+        hamiltonian, bath, dipoles, n1, n2, n3, step_fs,
+        degree=degree, arm_rank=arm_rank, back_rank=back_rank, bundle_rank=bundle_rank,
+        dual_arm_rank=dual_arm_rank, dual_back_rank=dual_back_rank,
+        k_exp=k_exp, krylov_dim=krylov_dim, observability=observability, backbone_bt=backbone_bt,
+        dual_iters=dual_iters, frame_freq=frame_freq, t2_save=t2_save,
+        pathways=pathways, q_samples=q_samples, t2_pilot_samples=t2_pilot_samples,
+        sample_stride=sample_stride, t1_batch_size=t1_batch_size,
+        basis=basis, custom_metric=custom_metric,
+    )
 
 
 def isotropic_2des(hamiltonian, bath, dipole_vectors, n1, n2, n3, step_fs, *, polarization='parallel', **kwargs):
@@ -721,9 +833,12 @@ def isotropic_2des(hamiltonian, bath, dipole_vectors, n1, n2, n3, step_fs, *, po
                 if isinstance(dip, tuple) else bool(np.any(dip != 0.0)))
 
     active = [t for t in terms if _nonzero(t[1])] or terms[:1]
+    cache = {}
     out_avg = None
     for weight, dip in active:
-        t1, t2, t3, res, w_ref = solve_2des(hamiltonian, bath, dip, n1, n2, n3, step_fs, **kwargs)
+        t1, t2, t3, res, w_ref = _solve_2des_impl(
+            hamiltonian, bath, dip, n1, n2, n3, step_fs, cache=cache, **kwargs,
+        )
         if out_avg is None:
             out_avg = {k: weight * v for k, v in res.items()}
         else:

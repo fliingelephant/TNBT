@@ -1210,6 +1210,68 @@ def _compress_backbone_complex(proj_roots, cap, seed=0):
     return tuple(back_tensors), tuple(back_heads)
 
 
+@jax.jit
+def _reortho_arm_ortho(arm):
+    """Exact R->L right-orthonormalization of stacked arm `(M, b, d, b)` (tip col 0 only), returning `(r0, q_arm)`."""
+    m_cnt, b, d, _ = arm.shape
+    dtype = arm.dtype
+    qs = [None] * m_cnt
+    r_carry = jnp.ones((b, 1), dtype=dtype)
+    # Handle tip modes where active right bond `r_dim < b` (at most ceil(log_d(b)) modes)
+    j = m_cnt - 1
+    r_dim = 1
+    while j >= 0 and r_dim < b:
+        t_j = arm[j, :, :, :r_dim]
+        cur = (t_j if j == m_cnt - 1 else jnp.einsum('lpk,kr->lpr', arm[j], r_carry)).reshape(b, d * r_dim)
+        q_t, r_t = bt.qr(cur.conj().T)
+        k_new = q_t.shape[1]
+        q_blk = q_t.conj().T.reshape(k_new, d, r_dim)
+        qs[j] = jnp.zeros((b, d, b), dtype=dtype).at[:k_new, :, :r_dim].set(q_blk)
+        r_carry = r_t.conj().T
+        r_dim = k_new
+        j -= 1
+    if j >= 0:
+        def _bulk_step(r_c, t_s):
+            cur = jnp.einsum('lpk,kr->lpr', t_s, r_c).reshape(b, d * b)
+            q_t, r_t = bt.qr(cur.conj().T)
+            return r_t.conj().T, q_t.conj().T.reshape(b, d, b)
+        r_carry, q_bulk = lax.scan(_bulk_step, r_carry, arm[:j + 1], reverse=True)
+        for idx in range(j + 1):
+            qs[idx] = q_bulk[idx]
+    if r_carry.shape[1] < b:
+        r0 = jnp.pad(r_carry, ((0, 0), (0, b - r_carry.shape[1])))
+    else:
+        r0 = r_carry
+    return r0, jnp.stack(qs, axis=0)
+
+
+def reorthogonalize_arms(roots, arms, *, leg_metrics=None, primal=False):
+    """Restore right-orthonormality of bath arms in physical-HS coordinates, absorbing `R0` into `roots`."""
+    new_roots = [dict(r_s) for r_s in roots]
+    new_arms = []
+    for s, arm in enumerate(arms):
+        if arm.shape[0] == 0:
+            new_arms.append(arm)
+            continue
+        lm = None if leg_metrics is None else leg_metrics[s]
+        need_metric = primal and lm is not None and not lm.is_ortho
+        arm_work = bt.pullback_leg(arm, lm, axis=2, adjoint_guide=True) if need_metric else arm
+        r0, q_work = _reortho_arm_ortho(arm_work)
+        if need_metric:
+            s_inv = lm.from_ortho
+            if s_inv.ndim == 2:
+                q_arm = jnp.einsum('qp,mlpr->mlqr', s_inv, q_work)
+            else:
+                q_arm = jnp.einsum('mqp,mlpr->mlqr', s_inv, q_work)
+        else:
+            q_arm = q_work
+        new_arms.append(q_arm)
+        b_arm = next(iter(new_roots[s].values())).shape[1]
+        r0_use = r0[:b_arm, :]
+        new_roots[s] = {k: jnp.einsum('aib,ij->ajb', v, r0_use) for k, v in new_roots[s].items()}
+    return new_roots, tuple(new_arms)
+
+
 def build_observability_from_states(
     state_list, mode_counts, *, observability='full', bundle_rank=16, backbone_bt=True,
     backbone_bundle_rank=16, leg_metrics=None, adjoint_guide=False, seed=0,

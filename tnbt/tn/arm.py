@@ -5,6 +5,7 @@ delegates directly to `bt.cut(..., exact=..., weight=...)` and every coupled-arm
 exponential delegates to `evolve.tdvp.arnoldi_expm`.
 """
 from functools import partial
+import math
 
 import jax
 import jax.numpy as jnp
@@ -44,7 +45,7 @@ def _align_root_covector(centers, arm0, t_root, transfer=None):
     centers_out = tuple(bt.contract('ra,ba->rb', c, h_arm.conj()) for c in centers)
     if transfer is not None:
         transfer = bt.contract('la,ba->lb', transfer, h_arm.conj())
-    log_tau = jnp.where(has_t, jnp.log(jnp.where(has_t, alpha, 1.0)), 0.0).astype(jnp.float64)
+    log_tau = jnp.where(has_t, jnp.log(jnp.where(has_t, alpha, 1.0)), -jnp.inf).astype(jnp.float64)
     return centers_out, arm0_out, transfer, log_tau
 
 
@@ -144,6 +145,84 @@ def contract_arm(arm, rows=()):
             value, _ = lax.scan(step, value, data, reverse=True)
         index = start - 1
     return value
+
+
+def _unit_id_rows(iv):
+    if iv is None:
+        return None
+    if isinstance(iv, (tuple, list)):
+        out = []
+        for r in iv:
+            rc = r.conj()
+            nrm = jnp.linalg.norm(rc)
+            out.append(jnp.where(nrm > 0.0, rc / jnp.where(nrm > 0.0, nrm, 1.0), rc))
+        return tuple(out)
+    rc = iv.conj()
+    if rc.ndim == 2:
+        nrm = jnp.linalg.norm(rc, axis=-1, keepdims=True)
+        return jnp.where(nrm > 0.0, rc / jnp.where(nrm > 0.0, nrm, 1.0), rc)
+    nrm = jnp.linalg.norm(rc)
+    return jnp.where(nrm > 0.0, rc / jnp.where(nrm > 0.0, nrm, 1.0), rc)
+
+
+def _project_arm_with_residual(arm, rows=None):
+    """Contract isometric 1D arm against unit product `rows` and return `(v, err2)` without `1 - ||v||^2` cancellation."""
+    if rows is None or (not hasattr(rows, 'ndim') and len(rows) == 0):
+        vacuum, row_arr, row_seq = True, None, ()
+        dt = arm[0].dtype
+    elif hasattr(rows, 'ndim'):
+        vacuum = False
+        r_j = jnp.asarray(rows)
+        row_arr = jnp.broadcast_to(r_j, (len(arm), r_j.shape[-1]))
+        row_seq = None
+        dt = jnp.result_type(arm[0], row_arr)
+    else:
+        vacuum, row_arr, row_seq = False, None, rows
+        dt = jnp.result_type(arm[0], *rows)
+
+    value = jnp.ones((1,), dtype=dt)
+    err2 = jnp.asarray(0.0, dtype=jnp.float64)
+    for m in range(len(arm) - 1, -1, -1):
+        tensor = arm[m]
+        if vacuum:
+            w = jnp.zeros((tensor.shape[1], value.shape[0]), dtype=dt).at[0, :].set(value)
+        else:
+            row = row_arr[m] if row_arr is not None else row_seq[m]
+            w = jnp.outer(row, value)
+        value = bt.contract('adr,dr->a', tensor, w)
+        resid = w - bt.contract('adr,a->dr', tensor.conj(), value)
+        err2 = err2 + jnp.vdot(resid, resid).real
+    return value, err2
+
+
+def arm_identity_coords(arms, b_arms, id_vecs=None, *, dtype=jnp.float64, tol=None):
+    """Return `(v_ids, alphas)` for physical bath identity `I_B^{\\otimes N}` iff representable within `tol`."""
+    if arms is None:
+        v_ids = [jnp.zeros((b,), dtype=dtype).at[0].set(1.0) for b in b_arms]
+        return v_ids, v_ids
+    tol_eff = 1e4 * float(jnp.finfo(dtype).eps) if tol is None else float(tol)
+    v_ids, alphas = [], []
+    total_err2 = 0.0
+    for s, (b_arm, a) in enumerate(zip(b_arms, arms)):
+        if a is None or len(a) == 0:
+            e0 = jnp.zeros((b_arm,), dtype=dtype).at[0].set(1.0)
+            v_ids.append(e0)
+            alphas.append(e0)
+            continue
+        rows = None if id_vecs is None else _unit_id_rows(id_vecs[s])
+        v, s_err2 = _project_arm_with_residual(a, rows)
+        s2 = min(max(float(s_err2), 0.0), 1.0)
+        total_err2 = total_err2 + s2 - total_err2 * s2
+        if math.sqrt(max(total_err2, 0.0)) > tol_eff:
+            return None
+        alpha = v.conj()
+        if v.shape[0] < b_arm:
+            pad_k = b_arm - v.shape[0]
+            v = jnp.pad(v, (0, pad_k))
+            alpha = jnp.pad(alpha, (0, pad_k))
+        v_ids.append(v)
+        alphas.append(alpha)
+    return v_ids, alphas
 
 
 def bundle_overlap(bundle, arm, *, a_dim=None, dtype=jnp.float64):
@@ -375,7 +454,8 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
         start = index
         if stationary:
             while (start > 0
-                   and (not weighted or bundle[start - 1].shape == bundle[index].shape)
+                   and (not weighted or (bundle[start - 1].shape == bundle[index].shape
+                                         and heads[start - 1].shape == heads[index].shape))
                    and all(p.shape == c.shape for p, c in zip(branches[start - 1], block))):
                 start -= 1
         if start == index:
@@ -626,16 +706,16 @@ def _split_lr(theta, trace_vec_l, t_left, trace_vec_r, t_right, cap,
     t_sc = jnp.where(has_tr, t_vec / jnp.where(has_tr, tmax, 1.0), 0.0)
     t_n = jnp.linalg.norm(t_sc)
     t_hat = jnp.where(has_tr, t_sc / jnp.where(has_tr, t_n, 1.0), jnp.zeros_like(t_vec).at[0].set(1.0))
-    row0 = t_hat.conj() @ mat
-    if cap == 1 or mat.shape[0] == 1:
-        u_l = t_hat[:, None]
-        sv_r = row0[None, :]
-    else:
+
+    def _with_left(_):
+        row0 = t_hat.conj() @ mat
+        if cap == 1 or mat.shape[0] == 1:
+            return t_hat[:, None], row0[None, :]
         mat_perp = mat - jnp.outer(t_hat, row0)
         if t_col is None or min(mat.shape[0], mat.shape[1]) <= cap - 1:
             l_p, r_p = bt.cut(mat_perp, cap - 1, exact=None, weight=weight)
         else:
-            # Joint two-sided trace preservation: only spend a 2nd rank slot if mat_perp @ t_col != 0.
+            # Joint two-sided trace preservation: spend a 2nd slot only if mat_perp @ t_col != 0.
             tc_max = jnp.max(jnp.abs(t_col))
             has_tc = tc_max > 0.0
             tc_sc = jnp.where(has_tc, t_col / jnp.where(has_tc, tc_max, 1.0), 0.0)
@@ -643,12 +723,20 @@ def _split_lr(theta, trace_vec_l, t_left, trace_vec_r, t_right, cap,
             tc_hat = jnp.where(has_tc, tc_sc / jnp.where(has_tc, tc_n, 1.0), jnp.zeros_like(t_col))
             a_vec = mat_perp @ tc_hat
             a_vec = a_vec - t_hat * jnp.vdot(t_hat, a_vec)
-            a_n = jnp.linalg.norm(a_vec)
-            mp_n = jnp.linalg.norm(mat_perp)
-            has_a = has_tc & (a_n > 1e-14 * jnp.maximum(mp_n, 1e-30))
+            a_max = jnp.max(jnp.abs(a_vec))
+            a_nz = a_max > 0.0
+            a_sc = jnp.where(a_nz, a_vec / jnp.where(a_nz, a_max, 1.0), 0.0)
+            a_sc_n = jnp.linalg.norm(a_sc)
+            a_n = jnp.where(a_nz, a_max * a_sc_n, 0.0)
+            b_vec = jnp.abs(mat_perp) @ jnp.abs(tc_hat)
+            b_max = jnp.max(b_vec)
+            b_nz = b_max > 0.0
+            b_n = jnp.where(b_nz, b_max * jnp.linalg.norm(jnp.where(b_nz, b_vec / jnp.where(b_nz, b_max, 1.0), 0.0)), 0.0)
+            tol_a = max(mat.shape[1], 1) * 16.0 * float(jnp.finfo(mat.dtype).eps)
+            has_a = has_tc & a_nz & (a_n > tol_a * b_n)
 
             def _with_a(_):
-                a_hat = a_vec / jnp.where(has_a, a_n, 1.0)
+                a_hat = jnp.where(has_a, a_sc / jnp.where(has_a, a_sc_n, 1.0), 0.0)
                 row1 = a_hat.conj() @ mat_perp
                 if cap == 2:
                     return a_hat[:, None], row1[None, :]
@@ -660,8 +748,18 @@ def _split_lr(theta, trace_vec_l, t_left, trace_vec_r, t_right, cap,
                 return bt.cut(mat_perp, cap - 1, exact=None, weight=weight)
 
             l_p, r_p = lax.cond(has_a, _with_a, _no_a, None)
-        u_l, r_all = bt.qr(jnp.concatenate((t_hat[:, None], l_p), axis=1))
-        sv_r = jnp.outer(r_all[:, 0], row0) + r_all[:, 1:] @ r_p
+        q_all, r_all = bt.qr(jnp.concatenate((t_hat[:, None], l_p), axis=1))
+        return q_all, jnp.outer(r_all[:, 0], row0) + r_all[:, 1:] @ r_p
+
+    def _without_left(_):
+        left, right = bt.cut(mat, cap, exact=t_col, weight=weight)
+        q_l, r_l = bt.qr(left)
+        return q_l, r_l @ right
+
+    if cap == 1 or (mat.shape[1] >= cap and mat.shape[0] > cap):
+        u_l, sv_r = lax.cond(has_tr, _with_left, _without_left, None)
+    else:
+        u_l, sv_r = _with_left(None)
     next_t_l = u_l.T @ t_row
     return u_l.reshape(al, p1, u_l.shape[1]), sv_r.reshape(sv_r.shape[0], p2, ar), next_t_l
 

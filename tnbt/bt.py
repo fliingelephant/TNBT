@@ -390,7 +390,9 @@ def cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False):
 
     Guarantees `Q Q^H == I` and `Q t == tau e_0` (`tau >= 0` real) without forcing `t in row(Q)`.
     Minimizes `||(M - L Q) W^H||_F` (or `||M - L Q||_F` when `weight is None`).
-    When `M t == 0` (or `t == 0`), uses all `cap` directions with `tau == 0`.
+    In the full-column fast path (`columns <= min(cap, rows)`), `Q` is a square isometry so
+    `L Q == M` exactly and `tau == ||t||`. Otherwise, when `M t == 0` within dot-product
+    backward error (or `t == 0`), uses all `cap` directions with `tau == 0`.
     """
     rows, columns = matrix.shape
     dtype = jnp.result_type(matrix, covector)
@@ -401,11 +403,14 @@ def cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False):
     if weight is not None:
         weight = jnp.asarray(weight, dtype=dtype)
 
-    tmax = jnp.max(jnp.abs(covector))
-    has_t = tmax > 0.0
-    t_sc = jnp.where(has_t, covector / jnp.where(has_t, tmax, 1.0), 0.0)
-    t_sc_n = jnp.linalg.norm(t_sc)
-    t_norm = jnp.where(has_t, tmax * t_sc_n, 0.0)
+    def _scaled_vec(arr):
+        amax = jnp.max(jnp.abs(arr))
+        nz = amax > 0.0
+        sc = jnp.where(nz, arr / jnp.where(nz, amax, 1.0), 0.0)
+        sc_n = jnp.linalg.norm(sc)
+        return jnp.where(nz, amax * sc_n, 0.0), sc, sc_n, nz
+
+    t_norm, t_sc, t_sc_n, has_t = _scaled_vec(covector)
     e0 = jnp.zeros((columns,), dtype=dtype).at[0].set(1.0)
     that = jnp.where(has_t, t_sc / jnp.where(has_t, t_sc_n, 1.0), e0)
     v0_t = that[0]
@@ -443,12 +448,13 @@ def cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False):
     w_rot = None if weight is None else _reflect_cols(weight)
     w_sub = None if w_rot is None else w_rot[:, 1:]
     m0 = m_rot[:, 0]
-    m0_n = jnp.linalg.norm(m0)
-    has_m0 = has_t & (m0_n > 0.0)
+    m0_n, m0_sc, m0_sc_n, m0_nz = _scaled_vec(m0)
+    bound_n, _, _, _ = _scaled_vec(jnp.abs(matrix) @ jnp.abs(that))
+    gamma_n = max(columns, 1) * 16.0 * float(jnp.finfo(dtype).eps)
+    has_m0 = has_t & m0_nz & (m0_n > gamma_n * bound_n)
 
     def _with_m0(_):
-        safe_m0 = jnp.where(m0_n > 0.0, m0_n, 1.0)
-        u0 = jnp.where(m0_n > 0.0, m0 / safe_m0, 0.0)
+        u0 = jnp.where(m0_nz, m0_sc / jnp.where(m0_nz, m0_sc_n, 1.0), 0.0)
         v0 = m_rot.conj().T @ u0
         m_perp = m_rot - jnp.outer(u0, v0.conj())
         k_sub = k_out - 1
@@ -461,8 +467,8 @@ def cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False):
         r0_tail = v0_tail - v_sub.conj().T @ (v_sub @ v0_tail)
         r0_tail = r0_tail - v_sub.conj().T @ (v_sub @ r0_tail)
         r0 = jnp.concatenate((m0_n[None].astype(dtype), r0_tail))
-        r0_n = jnp.linalg.norm(r0)
-        q0 = jnp.where(r0_n > 0.0, r0 / jnp.where(r0_n > 0.0, r0_n, 1.0), e0)
+        r0_n, r0_sc, r0_sc_n, r0_nz = _scaled_vec(r0)
+        q0 = jnp.where(r0_nz, r0_sc / jnp.where(r0_nz, r0_sc_n, 1.0), e0)
         tau_val = (q0[0].real * t_norm).astype(jnp.float64)
         q_rot = jnp.vstack((q0.conj()[None, :], jnp.pad(v_sub, ((0, 0), (1, 0)))))
         l_mat = jnp.concatenate(((r0_n * u0)[:, None], jnp.outer(u0, (v_sub @ v0_tail).conj()) + l_sub), axis=1)

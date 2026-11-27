@@ -206,8 +206,18 @@ def right_hop_factor(rmat):
 def orthogonal_expand(q_l, cand, k_add, key, *, cand_r=None):
     """Select `k_add` orthonormal vectors in `Q_L^perp` spanning `cand` (or factored `cand @ cand_r`)."""
     rows, _ = q_l.shape
+    cand_max = jnp.max(jnp.abs(cand)) if cand.size > 0 else jnp.asarray(0.0, dtype=jnp.float64)
     p_l = cand - q_l @ (q_l.conj().T @ cand)
     p_l = p_l - q_l @ (q_l.conj().T @ p_l)
+    p_l_max = jnp.max(jnp.abs(p_l)) if p_l.size > 0 else jnp.asarray(0.0, dtype=jnp.float64)
+    has_pl = (cand_max > 0.0) & (p_l_max > 1e-13 * cand_max)
+    p_l_u = jnp.where(has_pl, p_l / jnp.where(has_pl, p_l_max, 1.0), 0.0)
+    if cand_r is not None:
+        cr_max = jnp.max(jnp.abs(cand_r)) if cand_r.size > 0 else jnp.asarray(0.0, dtype=jnp.float64)
+        has_cr = cr_max > 0.0
+        cand_r_u = jnp.where(has_cr, cand_r / jnp.where(has_cr, cr_max, 1.0), 0.0)
+    else:
+        cand_r_u = None
 
     k1, k2 = jax.random.split(key)
     if jnp.iscomplexobj(q_l):
@@ -230,19 +240,29 @@ def orthogonal_expand(q_l, cand, k_add, key, *, cand_r=None):
             omega = lax.complex(rw[0], rw[1])
         else:
             omega = jax.random.normal(k1, (n_cand, sketch_dim), dtype=jnp.float64)
-        y = (p_l @ omega) if cand_r is None else (p_l @ (cand_r @ omega))
+        y = (p_l_u @ omega) if cand_r_u is None else (p_l_u @ (cand_r_u @ omega))
         y = y - q_l @ (q_l.conj().T @ y)
-        scale = 1e-13 * jnp.maximum(jnp.linalg.norm(y), 1.0)
-        frame = bt.svd_left_basis(jnp.concatenate((y, scale * backup), axis=1))
+        y_max = jnp.max(jnp.abs(y))
+        has_y = y_max > 0.0
+        y_u = jnp.where(has_y, y / jnp.where(has_y, y_max, 1.0), 0.0)
+        scale_y = jnp.where(has_y, 1e-13 * jnp.linalg.norm(y_u), 1.0)
+        frame = bt.svd_left_basis(jnp.concatenate((y_u, scale_y * backup), axis=1))
         frame = frame - q_l @ (q_l.conj().T @ frame)
         frame, _ = bt.qr(frame)
-        proj_p = (frame.conj().T @ p_l) if cand_r is None else ((frame.conj().T @ p_l) @ cand_r)
-        proj = jnp.concatenate((proj_p, scale * (frame.conj().T @ backup)), axis=1)
+        proj_p = (frame.conj().T @ p_l_u) if cand_r_u is None else ((frame.conj().T @ p_l_u) @ cand_r_u)
+        pp_max = jnp.max(jnp.abs(proj_p))
+        has_pp = pp_max > 0.0
+        pp_u = jnp.where(has_pp, proj_p / jnp.where(has_pp, pp_max, 1.0), 0.0)
+        scale_pp = jnp.where(has_pp, 1e-13 * jnp.linalg.norm(pp_u), 1.0)
+        proj = jnp.concatenate((pp_u, scale_pp * (frame.conj().T @ backup)), axis=1)
         u_exp = frame @ bt.svd_left_basis(proj, cap=k_add)
     else:
-        p = p_l if cand_r is None else (p_l @ cand_r)
-        scale = 1e-13 * jnp.maximum(jnp.linalg.norm(p), 1.0)
-        u_exp = bt.svd_left_basis(jnp.concatenate((p, scale * backup), axis=1), cap=k_add)
+        p = p_l_u if cand_r_u is None else (p_l_u @ cand_r_u)
+        p_max = jnp.max(jnp.abs(p))
+        has_p = p_max > 0.0
+        p_u = jnp.where(has_p, p / jnp.where(has_p, p_max, 1.0), 0.0)
+        scale_p = jnp.where(has_p, 1e-13 * jnp.linalg.norm(p_u), 1.0)
+        u_exp = bt.svd_left_basis(jnp.concatenate((p_u, scale_p * backup), axis=1), cap=k_add)
 
     u_exp = u_exp - q_l @ (q_l.conj().T @ u_exp)
     u_exp = u_exp - q_l @ (q_l.conj().T @ u_exp)

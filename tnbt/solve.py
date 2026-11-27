@@ -106,6 +106,10 @@ def solve(
 ):
     """Evolve a single-exciton open quantum system on `comb_1ex`."""
     back_exact = _observability_exact(observability)
+    if future_metric is not None and observability != 'full':
+        raise ValueError(
+            f"future_metric requires observability='full'; got observability={observability!r}."
+        )
     if observability == 'full' and future_metric is None:
         if observables is None or isinstance(observables, (int, np.integer)) or len(observables) == 0:
             raise ValueError(
@@ -859,8 +863,10 @@ def spectrum_2des(t1, t3, responses, w_ref=0.0, *, pad_factor=4, gamma_fs=0.0):
     if gamma_fs > 0.0:
         w1_win *= np.exp(-t1 / gamma_fs)
         w3_win *= np.exp(-t3 / gamma_fs)
-    r_reph = sum(responses[k] for k in ('R1', 'R2', 'R3') if k in responses)
-    r_nr = sum(responses[k] for k in ('R4', 'R5', 'R6') if k in responses)
+    ref_arr = next(iter(responses.values()))
+    zero = np.zeros_like(ref_arr)
+    r_reph = sum((responses[k] for k in ('R1', 'R2', 'R3') if k in responses), zero.copy())
+    r_nr = sum((responses[k] for k in ('R4', 'R5', 'R6') if k in responses), zero.copy())
     win = w1_win[:, None, None] * w3_win[None, None, :]
     s_reph = np.fft.fftshift(np.fft.ifft(np.fft.fft(r_reph * win, n=m1, axis=0), n=m3, axis=2) * (m3 * dt1 * dt3), axes=(0, 2))
     s_nr = np.fft.fftshift(np.fft.ifft(np.fft.ifft(r_nr * win, n=m1, axis=0), n=m3, axis=2) * (m1 * m3 * dt1 * dt3), axes=(0, 2))
@@ -883,7 +889,7 @@ def spectrum_2des(t1, t3, responses, w_ref=0.0, *, pad_factor=4, gamma_fs=0.0):
 )
 def _manybody_step_jit(
     r_cur, a_cur, at_cur, mpo_fwd, half_step, full_step,
-    gates, bundles, back_tensors, back_heads, arm_exact_vecs, trace_vecs, leg_metrics,
+    gates, bundles, back_tensors, back_heads, back_arm_bases, arm_exact_vecs, trace_vecs, leg_metrics,
     *, has_bath, back_rank, arm_rank, k_exp, krylov_dim, sub_half, n_substeps,
     back_exact, arm_exact_modes, uniform_arms, alpha_sys,
 ):
@@ -900,7 +906,7 @@ def _manybody_step_jit(
         r_cur, a_cur, at_cur, log_taus = comb_pauli._arm_sweep_trace(
             r_cur, a_cur, at_cur, mpo_fwd, gates, bundles, arm_rank, back_rank, k_exp,
             arm_exacts, back_exact, uniform_arms, alpha=alpha_sys,
-            leg_metrics=leg_metrics,
+            leg_metrics=leg_metrics, back_arm_bases=back_arm_bases,
         )
         r_cur = comb_pauli._tdvp_core(
             r_cur, mpo_fwd, half_step, n_sites - 1, back_rank, k_exp, krylov_dim, sub_half, True,
@@ -988,6 +994,10 @@ def solve_manybody(
         has_bath = False
 
     t_bt_s = time.perf_counter()
+    if future_metric is not None and observability != 'full':
+        raise ValueError(
+            f"future_metric requires observability='full'; got observability={observability!r}."
+        )
     if is_coupled:
         if future_metric is not None:
             fut = future_metric
@@ -1030,6 +1040,11 @@ def solve_manybody(
 
     wall_bt = time.perf_counter() - t_bt_s
     bundles, back_bundle = fut['bundles'], fut['back_bundle']
+    back_arm_bases = (
+        fut.get('back_arm_bases')
+        if fut.get('back_arm_bases') is not None
+        else (None if bundles is None else [None if b is None else b[0] for b in bundles])
+    )
     n_steps = int(round(t_max / step))
     sub_half, sub_full = comb_pauli.strang_substeps(n_substeps, has_bath=has_bath)
     times, traces, obs_hist, max_bonds = [], [], [], []
@@ -1046,19 +1061,17 @@ def solve_manybody(
             emit(t_val, obs_np, tr_f, b_max)
 
     if is_coupled:
-        roots = comb_pauli.canonicalize(init_roots, exact=back_exact)
-        arms = [tuple(v[None, :, None] for v in built['v_vac']) for _ in range(n_sites)]
+        roots = comb_pauli.canonicalize(init_roots, cap=back_rank, exact=back_exact)
+        roots, arms, log_taus = comb_pauli.init_coupled_arms(roots, built['v_vac'])
         arm_transfers = (
             [arm_ops.bundle_overlap(
-                bundles[s][0] if (bundles is not None and bundles[s] is not None) else None,
+                back_arm_bases[s] if (back_arm_bases is not None and back_arm_bases[s] is not None) else None,
                 arms[s], a_dim=roots[s].shape[2],
             ) for s in range(n_sites)]
             if back_bundle is not None else None
         )
         a_tcap = arm_rank if arm_tdvp_rank is None else arm_tdvp_rank
         arm_t_vecs = built['t_vecs'] if back_exact is not None else None
-
-        log_taus = [jnp.asarray(0.0, dtype=jnp.float64) for _ in range(n_sites)]
 
         def _coupled_frame(r_cur, a_cur):
             if back_exact is not None:
@@ -1090,7 +1103,7 @@ def solve_manybody(
                     roots[s - 1], roots[s] = comb_pauli.shift_right(roots[s - 1], roots[s], exact=back_exact)
                     if left_tr is not None:
                         left_tr = left_tr @ roots[s - 1][:, 0, 0, :]
-                b_t, b_h = bundles[s] if bundles is not None else (None, None)
+                b_t, b_h = bundles[s] if (bundles is not None and bundles[s] is not None) else (None, None)
                 roots[s], arms[s], tr, log_taus[s] = comb_pauli.update_coupled_arm(
                     roots[s], arms[s], built['mpos'], arm_t_vecs, step,
                     cap=arm_rank, tdvp_cap=a_tcap, krylov_dim=arm_krylov_dim,
@@ -1098,10 +1111,11 @@ def solve_manybody(
                     left_tr=left_tr, right_tr=right_trs[s], alpha=alpha_sys,
                 )
                 if arm_transfers is not None:
-                    arm_transfers[s] = (
-                        tr if (bundles is not None and bundles[s] is not None)
-                        else arm_ops.bundle_overlap(None, arms[s], a_dim=roots[s].shape[2])
-                    )
+                    if b_t is not None:
+                        arm_transfers[s] = tr
+                    else:
+                        bab_s = back_arm_bases[s] if (back_arm_bases is not None and back_arm_bases[s] is not None) else None
+                        arm_transfers[s] = arm_ops.bundle_overlap(bab_s, arms[s], a_dim=roots[s].shape[2])
             roots = comb_pauli.apply_tdvp(
                 roots, mpo_fwd, 0.5 * step, n_sites - 1, back_rank,
                 k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=sub_half,
@@ -1129,7 +1143,7 @@ def solve_manybody(
         arm_transfers = (
             tuple(
                 arm_ops.bundle_overlap(
-                    bundles[s][0] if (bundles is not None and bundles[s] is not None) else None,
+                    back_arm_bases[s] if (back_arm_bases is not None and back_arm_bases[s] is not None) else None,
                     arms[s] if arms is not None else None, a_dim=roots[s].shape[2],
                 )
                 for s in range(n_sites)
@@ -1149,7 +1163,10 @@ def solve_manybody(
             and (arm_exact_modes[0] != 'vec' or all(v.shape == arm_exact_vecs[0].shape for v in arm_exact_vecs))
             and all(len(a) == len(arms[0]) and all(x.shape == y.shape for x, y in zip(a, arms[0])) for a in arms)
             and (all(lm.is_ortho for lm in leg_metrics_t)
-                 or all(not lm.is_ortho and lm.to_ortho.shape == leg_metrics_t[0].to_ortho.shape for lm in leg_metrics_t))
+                 or all(not lm.is_ortho and lm.to_ortho.shape == leg_metrics_t[0].to_ortho.shape
+                        and (lm.init_vec is None) == (leg_metrics_t[0].init_vec is None)
+                        and (lm.init_vec is None or lm.init_vec.shape == leg_metrics_t[0].init_vec.shape)
+                        for lm in leg_metrics_t))
         )
 
         roots_t = tuple(roots)
@@ -1165,7 +1182,7 @@ def solve_manybody(
         for step_idx in range(1, n_steps + 1):
             roots_t, arms_t, arm_transfers, fk, tr_k = _manybody_step_jit(
                 roots_t, arms_t, arm_transfers, mpo_fwd, half_step, full_step,
-                gates, bundles, back_tensors, back_heads, arm_exact_vecs, trace_vecs, leg_metrics_t,
+                gates, bundles, back_tensors, back_heads, back_arm_bases, arm_exact_vecs, trace_vecs, leg_metrics_t,
                 has_bath=has_bath, back_rank=back_rank, arm_rank=arm_rank,
                 k_exp=k_exp, krylov_dim=krylov_dim, sub_half=sub_half, n_substeps=sub_full,
                 back_exact=back_exact, arm_exact_modes=arm_exact_modes,

@@ -1255,16 +1255,13 @@ def reorthogonalize_arms(roots, arms, *, leg_metrics=None, primal=False):
             continue
         lm = None if leg_metrics is None else leg_metrics[s]
         need_metric = primal and lm is not None and not lm.is_ortho
-        arm_work = bt.pullback_leg(arm, lm, axis=2, adjoint_guide=True) if need_metric else arm
-        r0, q_work = _reortho_arm_ortho(arm_work)
         if need_metric:
-            s_inv = lm.from_ortho
-            if s_inv.ndim == 2:
-                q_arm = jnp.einsum('qp,mlpr->mlqr', s_inv, q_work)
-            else:
-                q_arm = jnp.einsum('mqp,mlpr->mlqr', s_inv, q_work)
+            s_arr, si_arr = arm_ops._prep_arm_metric(lm, arm.shape[0])
+            arm_work = jnp.einsum('mqp,mlpr->mlqr', s_arr, arm)
+            r0, q_work = _reortho_arm_ortho(arm_work)
+            q_arm = jnp.einsum('mqp,mlpr->mlqr', si_arr, q_work)
         else:
-            q_arm = q_work
+            r0, q_arm = _reortho_arm_ortho(arm)
         new_arms.append(q_arm)
         b_arm = next(iter(new_roots[s].values())).shape[1]
         r0_use = r0[:b_arm, :]

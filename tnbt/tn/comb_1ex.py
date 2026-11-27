@@ -939,15 +939,11 @@ def apply_tdvp(
 
     def _split_or_expand(s, r_l, r_r, el, er_next):
         if expander is not None and k_exp > 0:
-            if expander is expand_bond_cbe:
-                return expander(r_l, r_r, mpo[s], mpo[s + 1], el, er_next, cap, k_exp, idx_arr[s + 1], exact=exact)
-            return expander(r_l, r_r, mpo[s], mpo[s + 1], el, er_next, cap, k_exp, idx_arr[s + 1])
+            return expander(r_l, r_r, mpo[s], mpo[s + 1], el, er_next, cap, k_exp, idx_arr[s + 1], exact=exact)
         return split_right(r_l, exact=exact, prefix_sites=idx_arr[s + 1])
 
     def _pre_expand_step(s, r_l, r_r, el, er_next):
-        if expander is expand_bond_cbe:
-            return expander(r_l, r_r, mpo[s], mpo[s + 1], el, er_next, cap, 0, idx_arr[s + 1], exact=exact)
-        return _split_or_expand(s, r_l, r_r, el, er_next)
+        return expander(r_l, r_r, mpo[s], mpo[s + 1], el, er_next, cap, 0, idx_arr[s + 1], exact=exact)
 
     return tdvp.sweep_1site(
         roots, duration_fs, center,
@@ -1175,22 +1171,37 @@ def make_tebd_propagator(hamiltonian, *, n_substeps=1, slack=2):
     h = raw_h.astype(np.complex128 if np.iscomplexobj(raw_h) else np.float64)
     n = h.shape[0]
     h_shift = h - (np.trace(h).real / n) * np.eye(n, dtype=h.dtype)
-    return tebd.make_swap_propagator(
-        n,
-        diag_rad=h_shift.diagonal().real * bath.CM_TO_RAD_FS,
-        off_rad=h_shift * bath.CM_TO_RAD_FS,
-        apply_onsite=_apply_onsite_phase,
-        apply_pair=_pair_gate_swap,
-        shift_right=shift_right,
-        shift_left=shift_left,
-        split_left=split_left,
-        absorb_right=absorb_right,
-        backbone_prep=backbone_step_prep,
-        backbone_carry=backbone_carry,
-        init_back_carry_fn=lambda: {3: jnp.ones((1, 1), dtype=jnp.float64)},
-        n_substeps=n_substeps,
-        slack=slack,
-    )
+    diag_rad = h_shift.diagonal().real * bath.CM_TO_RAD_FS
+    off_rad = h_shift * bath.CM_TO_RAD_FS
+    fwd_layers, bwd_layers, uses_swap = tebd.coupling_layers(n, off_rad)
+    idx_arr = [jnp.asarray(i, dtype=jnp.int64) for i in range(n + 1)]
+
+    def propagate(roots, duration_fs, center, cap, *, exact='e0', back_bundle=None, arm_transfers=None):
+        use_bt = back_bundle is not None and arm_transfers is not None
+        back_tensors, back_heads = back_bundle if use_bt else (None, None)
+        return tebd.sweep_swap(
+            roots, duration_fs, center, cap,
+            diag_rad=diag_rad,
+            off_rad=off_rad,
+            fwd_layers=fwd_layers,
+            bwd_layers=bwd_layers,
+            uses_swap=uses_swap,
+            apply_onsite_fn=_apply_onsite_phase,
+            apply_pair_fn=lambda s, rl, rr, phi, swap_cap, lr, sw: _pair_gate_swap(
+                rl, rr, phi, swap_cap, exact, lr, idx_arr[s + 1], idx_arr[n - (s + 1)], sw,
+            ),
+            shift_right_fn=lambda s, rl, rr: shift_right(rl, rr, exact=exact, prefix_sites=idx_arr[s + 1]),
+            shift_left_fn=lambda c, rl, rr: shift_left(rl, rr, exact=exact, suffix_sites=idx_arr[n - c]),
+            split_left_fn=lambda s, r, c_cap, w: split_left(r, cap=c_cap, exact=exact, suffix_sites=idx_arr[n - s], weights=w),
+            absorb_right_fn=absorb_right,
+            init_back_carry_fn=(lambda: {3: jnp.ones((1, 1), dtype=jnp.float64)}) if use_bt else None,
+            prep_weight_fn=(lambda s, tb: backbone_step_prep(back_tensors[s], back_heads[s], arm_transfers[s], tb)) if use_bt else None,
+            carry_back_fn=backbone_carry if use_bt else None,
+            n_substeps=n_substeps,
+            slack=slack,
+        )
+
+    return propagate
 
 
 # ---------------------------------------------------------------------------
@@ -1349,40 +1360,11 @@ def compress_backbone(proj_roots, cap, seed=0):
 def strip_global_identity(roots, arms=None, id_vecs=None):
     """Quotient out physical global identity `I_S \\otimes I_B^{\\otimes N}` when representable in the arm span."""
     n = len(roots)
-    v_ids, alphas = [], []
-    cos_prod = 1.0
-    for s, root in enumerate(roots):
-        b_arm = next(iter(root.values())).shape[1]
-        a = None if arms is None else arms[s]
-        if a is None or len(a) == 0:
-            e0 = jnp.zeros((b_arm,), dtype=jnp.float64).at[0].set(1.0)
-            v_ids.append(e0)
-            alphas.append(e0)
-        else:
-            iv = None if id_vecs is None else id_vecs[s]
-            if iv is None:
-                rows = None
-            elif isinstance(iv, (tuple, list)):
-                rows = tuple(
-                    jnp.where((nm := jnp.linalg.norm(r.conj())) > 0.0, r.conj() / jnp.where(nm > 0.0, nm, 1.0), r.conj())
-                    for r in iv
-                )
-            else:
-                rc = iv.conj()
-                nm = jnp.linalg.norm(rc, axis=-1, keepdims=True) if rc.ndim == 2 else jnp.linalg.norm(rc)
-                rows = jnp.where(nm > 0.0, rc / jnp.where(nm > 0.0, nm, 1.0), rc)
-            v = arm_ops.contract_arm(a, rows)
-            nrm = float(jnp.linalg.norm(v))
-            cos_prod *= nrm
-            if cos_prod < 1.0 - 1e-6:
-                return list(roots)
-            alpha = v.conj()
-            if v.shape[0] < b_arm:
-                pad_k = b_arm - v.shape[0]
-                v = jnp.pad(v, (0, pad_k))
-                alpha = jnp.pad(alpha, (0, pad_k))
-            v_ids.append(v)
-            alphas.append(alpha)
+    b_arms = [next(iter(r.values())).shape[1] for r in roots]
+    coords = arm_ops.arm_identity_coords(arms, b_arms, id_vecs, dtype=jnp.float64)
+    if coords is None:
+        return list(roots)
+    v_ids, alphas = coords
 
     frame = [{k: bt.contract('aib,i->ab', val, v) for k, val in r.items()} for r, v in zip(roots, v_ids)]
     mat = contract_matrix(frame)

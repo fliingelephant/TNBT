@@ -561,6 +561,28 @@ def canonicalize(roots, cap=math.inf, *, exact='e0', arm_dims=None, trim_tol=1e-
     return roots
 
 
+def init_coupled_arms(roots, init_vecs):
+    """Build unit right-orthonormal initial coupled arms, absorbing thermal norms into `roots[0]`."""
+    n = len(roots)
+    unit_cores = []
+    site_log_norm = 0.0
+    for v in init_vecs:
+        v_arr = jnp.asarray(v, dtype=jnp.float64)
+        nrm = float(jnp.linalg.norm(v_arr))
+        if nrm > 0.0:
+            unit_cores.append((v_arr / nrm)[None, :, None])
+            site_log_norm += math.log(nrm)
+        else:
+            unit_cores.append(v_arr[None, :, None])
+    site_arm = tuple(unit_cores)
+    arms = [site_arm for _ in range(n)]
+    out_roots = list(roots)
+    if site_log_norm != 0.0:
+        out_roots[0] = out_roots[0] * math.exp(n * site_log_norm)
+    log_taus = [jnp.asarray(-site_log_norm, dtype=jnp.float64) for _ in range(n)]
+    return out_roots, arms, log_taus
+
+
 @jax.jit
 def enter_arm(root, alpha=1.0):
     b_l, _, a_s, b_r = root.shape
@@ -732,20 +754,26 @@ def _uniform_interior(roots, mpo, cap, k_exp, back_tensors=None, back_heads=None
     return (0, 0) if i1 - i0 < 2 else (i0, i1)
 
 
+def _sd(tree):
+    return jax.tree_util.tree_map(
+        lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype) if hasattr(a, 'shape') else a,
+        tree,
+    )
+
+
 def _tdvp_substep_trace(roots, mpo, right_envs, half_dt, cap, k_exp, krylov_dim, use_cbe,
                         back_tensors, back_heads, arm_transfers, exact):
     n = len(roots)
     use_bt = back_tensors is not None and arm_transfers is not None
     i0, i1 = _uniform_interior(roots, mpo, cap, k_exp, back_tensors, back_heads, arm_transfers)
-    has_scan = (i1 - i0) >= 2
     scan_end = i1 - 1
 
     left_envs = [None] * (n + 1)
     left_envs[0] = jnp.ones((1, 1, 1), dtype=jnp.float64)
     q_roots = list(roots)
 
-    def _lr_step(s, cur, next_r, w_l, w_r, env_l, env_r_next, env_r_next2):
-        cur = evolve_site(cur, env_l, w_l, env_r_next, half_dt, krylov_dim)
+    def _lr_step(s, cur, next_r, w_l, w_r, env_l, env_r_next, env_r_next2, hdt):
+        cur = evolve_site(cur, env_l, w_l, env_r_next, hdt, krylov_dim)
         if use_cbe and k_exp > 0:
             q_s, bond = expand_bond_cbe(
                 cur, next_r, w_l, w_r, env_l, env_r_next2, cap, k_exp, s, exact=exact,
@@ -753,48 +781,78 @@ def _tdvp_substep_trace(roots, mpo, right_envs, half_dt, cap, k_exp, krylov_dim,
         else:
             q_s, bond = split_right(cur, exact=exact)
         env_l_next = update_left_env(env_l, q_s, w_l)
-        bond = evolve_bond(bond, env_l_next, env_r_next, -half_dt, krylov_dim)
+        bond = evolve_bond(bond, env_l_next, env_r_next, -hdt, krylov_dim)
         return q_s, bond, env_l_next
 
-    if not has_scan or scan_end <= i0:
-        for s in range(n - 1):
-            q_roots[s], bond, left_envs[s + 1] = _lr_step(
-                jnp.asarray(s, dtype=jnp.int64), q_roots[s], q_roots[s + 1],
-                mpo[s], mpo[s + 1], left_envs[s], right_envs[s + 1], right_envs[s + 2],
-            )
-            q_roots[s + 1] = absorb_left(bond, q_roots[s + 1])
-        q_roots[n - 1] = evolve_site(q_roots[n - 1], left_envs[n - 1], mpo[n - 1], right_envs[n], half_dt, krylov_dim)
-    else:
+    used_lr_scan = False
+    if scan_end - i0 >= 2:
         for s in range(i0):
             q_roots[s], bond, left_envs[s + 1] = _lr_step(
                 jnp.asarray(s, dtype=jnp.int64), q_roots[s], q_roots[s + 1],
-                mpo[s], mpo[s + 1], left_envs[s], right_envs[s + 1], right_envs[s + 2],
+                mpo[s], mpo[s + 1], left_envs[s], right_envs[s + 1], right_envs[s + 2], half_dt,
             )
             if s < i0 - 1:
                 q_roots[s + 1] = absorb_left(bond, q_roots[s + 1])
 
-        r_mid = jnp.stack(q_roots[i0:scan_end])
-        r_nxt = jnp.stack(q_roots[i0 + 1:scan_end + 1])
-        w_mid = jnp.stack(mpo[i0:scan_end])
-        w_nxt = jnp.stack(mpo[i0 + 1:scan_end + 1])
-        re_1 = jnp.stack(right_envs[i0 + 1:scan_end + 1])
-        re_2 = jnp.stack(right_envs[i0 + 2:scan_end + 2])
-        s_ids = jnp.arange(i0, scan_end, dtype=jnp.int64)
+        while scan_end - i0 >= 2:
+            nxt_b, nxt_el = jax.eval_shape(
+                lambda b_in, el_in, r_c, r_n, wl, wr, er1, er2, hdt: _lr_step(
+                    jnp.asarray(i0, dtype=jnp.int64),
+                    absorb_left(b_in, r_c), r_n, wl, wr, el_in, er1, er2, hdt,
+                )[1:],
+                *_sd((bond, left_envs[i0], q_roots[i0], q_roots[i0 + 1],
+                      mpo[i0], mpo[i0 + 1], right_envs[i0 + 1], right_envs[i0 + 2], half_dt)),
+            )
+            if nxt_b.shape == bond.shape and nxt_el.shape == left_envs[i0].shape:
+                break
+            q_roots[i0], bond, left_envs[i0 + 1] = _lr_step(
+                jnp.asarray(i0, dtype=jnp.int64),
+                absorb_left(bond, q_roots[i0]), q_roots[i0 + 1],
+                mpo[i0], mpo[i0 + 1], left_envs[i0], right_envs[i0 + 1], right_envs[i0 + 2], half_dt,
+            )
+            i0 += 1
 
-        def lr_scan_fn(carry, data):
-            b_in, el_in = carry
-            r_cur, r_next, wl, wr, er1, er2, sid = data
-            q_s, b_out, el_out = _lr_step(sid, absorb_left(b_in, r_cur), r_next, wl, wr, el_in, er1, er2)
-            return (b_out, el_out), (q_s, el_out)
+        if scan_end - i0 >= 2:
+            used_lr_scan = True
+            r_mid = jnp.stack(q_roots[i0:scan_end])
+            r_nxt = jnp.stack(q_roots[i0 + 1:scan_end + 1])
+            w_mid = jnp.stack(mpo[i0:scan_end])
+            w_nxt = jnp.stack(mpo[i0 + 1:scan_end + 1])
+            re_1 = jnp.stack(right_envs[i0 + 1:scan_end + 1])
+            re_2 = jnp.stack(right_envs[i0 + 2:scan_end + 2])
+            s_ids = jnp.arange(i0, scan_end, dtype=jnp.int64)
 
-        (bond, left_envs[scan_end]), (q_scan, el_scan) = lax.scan(
-            lr_scan_fn, (bond, left_envs[i0]), (r_mid, r_nxt, w_mid, w_nxt, re_1, re_2, s_ids),
-        )
-        q_roots[scan_end] = absorb_left(bond, q_roots[scan_end])
-        for s in range(scan_end, n - 1):
+            def lr_scan_fn(carry, data):
+                b_in, el_in = carry
+                r_cur, r_next, wl, wr, er1, er2, sid = data
+                q_s, b_out, el_out = _lr_step(sid, absorb_left(b_in, r_cur), r_next, wl, wr, el_in, er1, er2, half_dt)
+                return (b_out, el_out), (q_s, el_out)
+
+            (bond, left_envs[scan_end]), (q_scan, el_scan) = lax.scan(
+                lr_scan_fn, (bond, left_envs[i0]), (r_mid, r_nxt, w_mid, w_nxt, re_1, re_2, s_ids),
+            )
+            q_roots[scan_end] = absorb_left(bond, q_roots[scan_end])
+            for s in range(scan_end, n - 1):
+                q_roots[s], bond, left_envs[s + 1] = _lr_step(
+                    jnp.asarray(s, dtype=jnp.int64), q_roots[s], q_roots[s + 1],
+                    mpo[s], mpo[s + 1], left_envs[s], right_envs[s + 1], right_envs[s + 2], half_dt,
+                )
+                q_roots[s + 1] = absorb_left(bond, q_roots[s + 1])
+            q_roots[n - 1] = evolve_site(q_roots[n - 1], left_envs[n - 1], mpo[n - 1], right_envs[n], half_dt, krylov_dim)
+        else:
+            q_roots[i0] = absorb_left(bond, q_roots[i0])
+            for s in range(i0, n - 1):
+                q_roots[s], bond, left_envs[s + 1] = _lr_step(
+                    jnp.asarray(s, dtype=jnp.int64), q_roots[s], q_roots[s + 1],
+                    mpo[s], mpo[s + 1], left_envs[s], right_envs[s + 1], right_envs[s + 2], half_dt,
+                )
+                q_roots[s + 1] = absorb_left(bond, q_roots[s + 1])
+            q_roots[n - 1] = evolve_site(q_roots[n - 1], left_envs[n - 1], mpo[n - 1], right_envs[n], half_dt, krylov_dim)
+    else:
+        for s in range(n - 1):
             q_roots[s], bond, left_envs[s + 1] = _lr_step(
                 jnp.asarray(s, dtype=jnp.int64), q_roots[s], q_roots[s + 1],
-                mpo[s], mpo[s + 1], left_envs[s], right_envs[s + 1], right_envs[s + 2],
+                mpo[s], mpo[s + 1], left_envs[s], right_envs[s + 1], right_envs[s + 2], half_dt,
             )
             q_roots[s + 1] = absorb_left(bond, q_roots[s + 1])
         q_roots[n - 1] = evolve_site(q_roots[n - 1], left_envs[n - 1], mpo[n - 1], right_envs[n], half_dt, krylov_dim)
@@ -803,16 +861,16 @@ def _tdvp_substep_trace(roots, mpo, right_envs, half_dt, cap, k_exp, krylov_dim,
     new_renvs = list(right_envs)
     transfer_back = jnp.ones((1, 1), dtype=jnp.float64) if use_bt else None
 
-    def _rl_step(cur, el, w_s, er_next, bt_s, bh_s, at_s, tb_in):
-        cur = evolve_site(cur, el, w_s, er_next, half_dt, krylov_dim)
+    def _rl_step(cur, el, w_s, er_next, bt_s, bh_s, at_s, tb_in, hdt):
+        cur = evolve_site(cur, el, w_s, er_next, hdt, krylov_dim)
         reading, weight = _backbone_step_prep(bt_s, bh_s, at_s, tb_in) if use_bt else (None, None)
         bond, r_out = split_left(cur, cap=cap, exact=exact, weight=weight)
         tb_out = _backbone_carry(reading, r_out) if use_bt else tb_in
         er_out = update_right_env(er_next, r_out, w_s)
-        bond = evolve_bond(bond, el, er_out, -half_dt, krylov_dim)
+        bond = evolve_bond(bond, el, er_out, -hdt, krylov_dim)
         return bond, r_out, er_out, tb_out
 
-    if not has_scan or scan_end <= i0:
+    if not used_lr_scan:
         cur = q_roots[n - 1]
         for s in range(n - 1, 0, -1):
             bond, out_roots[s], new_renvs[s], transfer_back = _rl_step(
@@ -820,7 +878,7 @@ def _tdvp_substep_trace(roots, mpo, right_envs, half_dt, cap, k_exp, krylov_dim,
                 back_tensors[s] if use_bt else None,
                 back_heads[s] if use_bt else None,
                 arm_transfers[s] if use_bt else None,
-                transfer_back,
+                transfer_back, half_dt,
             )
             cur = absorb_right(q_roots[s - 1], bond)
         out_roots[0] = evolve_site(cur, left_envs[0], mpo[0], new_renvs[1], half_dt, krylov_dim)
@@ -832,32 +890,76 @@ def _tdvp_substep_trace(roots, mpo, right_envs, half_dt, cap, k_exp, krylov_dim,
                 back_tensors[s] if use_bt else None,
                 back_heads[s] if use_bt else None,
                 arm_transfers[s] if use_bt else None,
-                transfer_back,
+                transfer_back, half_dt,
             )
             if s > scan_end:
                 cur = absorb_right(q_roots[s - 1], bond)
 
         el_mid = jnp.concatenate((left_envs[i0][None], el_scan[:-1]), axis=0)
-        if use_bt:
-            bt_mid, bh_mid, at_mid = jnp.stack(back_tensors[i0:scan_end]), jnp.stack(back_heads[i0:scan_end]), jnp.stack(arm_transfers[i0:scan_end])
+        rl_end = scan_end
+        while rl_end - i0 >= 2:
+            idx_last = rl_end - 1 - i0
+            s_last = rl_end - 1
+            nxt_b, _, nxt_er, nxt_tb = jax.eval_shape(
+                lambda b_in, q_s, el_s, w_s, er_in, bt_s, bh_s, at_s, tb_in, hdt: _rl_step(
+                    absorb_right(q_s, b_in), el_s, w_s, er_in, bt_s, bh_s, at_s, tb_in, hdt,
+                ),
+                *_sd((
+                    bond, q_scan[idx_last], el_mid[idx_last], mpo[s_last], new_renvs[rl_end],
+                    back_tensors[s_last] if use_bt else None,
+                    back_heads[s_last] if use_bt else None,
+                    arm_transfers[s_last] if use_bt else None,
+                    transfer_back, half_dt,
+                )),
+            )
+            tb_ok = (not use_bt) or (nxt_tb.shape == transfer_back.shape)
+            if nxt_b.shape == bond.shape and nxt_er.shape == new_renvs[rl_end].shape and tb_ok:
+                break
+            rl_end -= 1
+            bond, out_roots[rl_end], new_renvs[rl_end], transfer_back = _rl_step(
+                absorb_right(q_scan[idx_last], bond), el_mid[idx_last], mpo[rl_end], new_renvs[rl_end + 1],
+                back_tensors[rl_end] if use_bt else None,
+                back_heads[rl_end] if use_bt else None,
+                arm_transfers[rl_end] if use_bt else None,
+                transfer_back, half_dt,
+            )
+
+        if rl_end - i0 >= 2:
+            cnt = rl_end - i0
+            if use_bt:
+                bt_mid = jnp.stack(back_tensors[i0:rl_end])
+                bh_mid = jnp.stack(back_heads[i0:rl_end])
+                at_mid = jnp.stack(arm_transfers[i0:rl_end])
+            else:
+                bt_mid = bh_mid = at_mid = jnp.zeros((cnt,), dtype=jnp.float64)
+
+            def rl_scan_fn(carry, data):
+                b_in, er_in, tb_in = carry
+                q_s, el_s, w_s, bt_s, bh_s, at_s = data
+                b_out, r_out, er_out, tb_out = _rl_step(
+                    absorb_right(q_s, b_in), el_s, w_s, er_in, bt_s, bh_s, at_s, tb_in, half_dt,
+                )
+                return (b_out, er_out, tb_out), (r_out, er_out)
+
+            tb_init = jnp.zeros((1,), dtype=jnp.float64) if not use_bt else transfer_back
+            (bond, new_renvs[i0], tb_end), (r_scan, er_scan) = lax.scan(
+                rl_scan_fn, (bond, new_renvs[rl_end], tb_init),
+                (q_scan[:cnt], el_mid[:cnt], w_mid[:cnt], bt_mid, bh_mid, at_mid), reverse=True,
+            )
+            if use_bt:
+                transfer_back = tb_end
+            for k in range(cnt):
+                out_roots[i0 + k], new_renvs[i0 + k] = r_scan[k], er_scan[k]
         else:
-            bt_mid = bh_mid = at_mid = jnp.zeros((scan_end - i0,), dtype=jnp.float64)
-
-        def rl_scan_fn(carry, data):
-            b_in, er_in, tb_in = carry
-            q_s, el_s, w_s, bt_s, bh_s, at_s = data
-            b_out, r_out, er_out, tb_out = _rl_step(absorb_right(q_s, b_in), el_s, w_s, er_in, bt_s, bh_s, at_s, tb_in)
-            return (b_out, er_out, tb_out), (r_out, er_out)
-
-        tb_init = jnp.zeros((1,), dtype=jnp.float64) if not use_bt else transfer_back
-        (bond, new_renvs[i0], tb_end), (r_scan, er_scan) = lax.scan(
-            rl_scan_fn, (bond, new_renvs[scan_end], tb_init),
-            (q_scan, el_mid, w_mid, bt_mid, bh_mid, at_mid), reverse=True,
-        )
-        if use_bt:
-            transfer_back = tb_end
-        for k in range(scan_end - i0):
-            out_roots[i0 + k], new_renvs[i0 + k] = r_scan[k], er_scan[k]
+            for s in range(rl_end - 1, i0 - 1, -1):
+                idx = s - i0
+                bond, out_roots[s], new_renvs[s], transfer_back = _rl_step(
+                    absorb_right(q_scan[idx], bond), el_mid[idx], mpo[s], new_renvs[s + 1],
+                    back_tensors[s] if use_bt else None,
+                    back_heads[s] if use_bt else None,
+                    arm_transfers[s] if use_bt else None,
+                    transfer_back, half_dt,
+                )
 
         cur = absorb_right(q_roots[i0 - 1], bond)
         for s in range(i0 - 1, 0, -1):
@@ -866,7 +968,7 @@ def _tdvp_substep_trace(roots, mpo, right_envs, half_dt, cap, k_exp, krylov_dim,
                 back_tensors[s] if use_bt else None,
                 back_heads[s] if use_bt else None,
                 arm_transfers[s] if use_bt else None,
-                transfer_back,
+                transfer_back, half_dt,
             )
             cur = absorb_right(q_roots[s - 1], bond)
         out_roots[0] = evolve_site(cur, left_envs[0], mpo[0], new_renvs[1], half_dt, krylov_dim)
@@ -888,17 +990,21 @@ def _tdvp_core(roots, mpo, duration, center, cap, k_exp, krylov_dim, n_substeps,
         if center == n - 1:
             i0_sh, i1_sh = _uniform_interior(roots, mpo, cap, 0)
             if i1_sh - i0_sh >= 2:
-                b_mid = roots[i0_sh].shape[0]
-                target_cols = (b_mid + 1) if exact is not None else b_mid
                 for s in range(n - 1, i1_sh - 1, -1):
                     c_b, roots[s] = split_left(roots[s], cap=math.inf, exact=exact)
                     if s > i1_sh:
                         roots[s - 1] = absorb_right(roots[s - 1], c_b)
-                while i1_sh - i0_sh >= 2 and c_b.shape != (b_mid, target_cols):
+                while i1_sh - i0_sh >= 2:
+                    nxt_c, _ = jax.eval_shape(
+                        lambda c_in, r_s: split_left(absorb_right(r_s, c_in), cap=math.inf, exact=exact),
+                        *_sd((c_b, roots[i1_sh - 1])),
+                    )
+                    if nxt_c.shape == c_b.shape:
+                        break
                     i1_sh -= 1
                     roots[i1_sh] = absorb_right(roots[i1_sh], c_b)
                     c_b, roots[i1_sh] = split_left(roots[i1_sh], cap=math.inf, exact=exact)
-                if i1_sh - i0_sh >= 2 and c_b.shape == (b_mid, target_cols):
+                if i1_sh - i0_sh >= 2:
                     def _shl_scan(c_in, r_s):
                         return split_left(absorb_right(r_s, c_in), cap=math.inf, exact=exact)
                     c_b, r_sh_out = lax.scan(_shl_scan, c_b, jnp.stack(roots[i0_sh:i1_sh]), reverse=True)
@@ -1011,7 +1117,7 @@ def apply_tdvp(roots, mpo, duration, center, cap=16, *, k_exp=4, krylov_dim=10,
 
 def _arm_sweep_trace(r_cur, a_cur, at_cur, mpo, gates, bundles, arm_rank, back_rank, k_exp,
                      arm_exacts, back_exact, uniform_arms, alpha=1.0,
-                     leg_metrics=None):
+                     leg_metrics=None, back_arm_bases=None):
     n_sites = len(r_cur)
     r_list, a_list = list(r_cur), list(a_cur)
     at_list = list(at_cur) if at_cur is not None else None
@@ -1025,68 +1131,132 @@ def _arm_sweep_trace(r_cur, a_cur, at_cur, mpo, gates, bundles, arm_rank, back_r
     def _site_lm(s):
         return None if leg_metrics is None else leg_metrics[s]
 
-    def _site_arm(r_s, a_s, g_s, b_s, h_s, ex_s, lm_s):
+    def _site_bab(s):
+        return None if back_arm_bases is None else back_arm_bases[s]
+
+    def _site_arm(r_s, a_s, g_s, b_s, h_s, ex_s, lm_s, bab_s=None):
         if len(a_s) == 0:
             return r_s, a_s, None, jnp.asarray(0.0, dtype=jnp.float64)
-        return update_arm(
+        r_new, a_new, tr, lt = update_arm(
             r_s, a_s, g_s, arm_rank, bundle=b_s, heads=h_s,
             exact=ex_s, alpha=alpha, metric=lm_s,
         )
+        if tr is None and bab_s is not None:
+            tr = arm_ops.bundle_overlap(bab_s, a_new, a_dim=r_new.shape[2])
+        return r_new, a_new, tr, lt
 
-    if i1_a - i0_a >= 2:
+    can_scan = i1_a - i0_a >= 2
+    if can_scan and bundles is not None:
+        ref_b = tuple(x.shape for x in bundles[i0_a][0])
+        ref_h = tuple(x.shape for x in bundles[i0_a][1])
+        can_scan = all(
+            bundles[s] is not None
+            and tuple(x.shape for x in bundles[s][0]) == ref_b
+            and tuple(x.shape for x in bundles[s][1]) == ref_h
+            for s in range(i0_a, i1_a)
+        )
+    if can_scan and bundles is None and back_arm_bases is not None:
+        if back_arm_bases[i0_a] is None:
+            can_scan = False
+        else:
+            ref_bab = tuple(x.shape for x in back_arm_bases[i0_a])
+            can_scan = all(
+                back_arm_bases[s] is not None
+                and tuple(x.shape for x in back_arm_bases[s]) == ref_bab
+                for s in range(i0_a, i1_a)
+            )
+
+    if can_scan:
         for s in range(i0_a):
             if s:
                 r_list[s - 1], r_list[s] = shift_right(r_list[s - 1], r_list[s], exact=back_exact)
             b_s, h_s = bundles[s] if (bundles is not None and bundles[s] is not None) else (None, None)
             r_list[s], a_list[s], tr, lt_list[s] = _site_arm(
-                r_list[s], a_list[s], gates[s], b_s, h_s, _site_ex(s), _site_lm(s),
+                r_list[s], a_list[s], gates[s], b_s, h_s, _site_ex(s), _site_lm(s), _site_bab(s),
             )
             if at_list is not None and tr is not None:
                 at_list[s] = tr
         r_list[i0_a - 1], c_b = split_right(r_list[i0_a - 1], exact=back_exact)
-        r_mid = jnp.stack(r_list[i0_a:i1_a])
-        a_mid = tuple(jnp.stack([a_list[s][m] for s in range(i0_a, i1_a)]) for m in range(len(a_list[0])))
-        g_mid = tuple(jnp.stack([gates[s][m] for s in range(i0_a, i1_a)]) for m in range(len(gates[0])))
-        ex0 = _site_ex(i0_a)
-        ex_is_arr = not (ex0 is None or isinstance(ex0, str))
-        ex_mid = jnp.stack([_site_ex(s) for s in range(i0_a, i1_a)]) if ex_is_arr else None
-        lm0 = _site_lm(i0_a)
-        has_lm = lm0 is not None and not lm0.is_ortho
-        s_mid = jnp.stack([_site_lm(s).to_ortho for s in range(i0_a, i1_a)]) if has_lm else None
-        si_mid = jnp.stack([_site_lm(s).from_ortho for s in range(i0_a, i1_a)]) if has_lm else None
-        if bundles is not None:
-            b_mid = tuple(jnp.stack([bundles[s][0][m] for s in range(i0_a, i1_a)]) for m in range(len(bundles[0][0])))
-            h_mid = tuple(jnp.stack([bundles[s][1][m] for s in range(i0_a, i1_a)]) for m in range(len(bundles[0][1])))
-        else:
-            b_mid = h_mid = None
-
-        def _arm_scan(c_in, data):
-            r_s, a_s, g_s, b_s, h_s, ex_s, s_s, si_s = data
-            lm_s = bt.LocalMetric(to_ortho=s_s, from_ortho=si_s) if has_lm else None
-            cur, a_new, tr, lt = _site_arm(
-                absorb_left(c_in, r_s), a_s, g_s, b_s, h_s,
-                ex_s if ex_is_arr else ex0, lm_s,
+        while i1_a - i0_a >= 2:
+            b_s, h_s = bundles[i0_a] if (bundles is not None and bundles[i0_a] is not None) else (None, None)
+            ex_cur = _site_ex(i0_a)
+            ex_dyn = ex_cur if not (ex_cur is None or isinstance(ex_cur, str)) else None
+            _, nxt_c = jax.eval_shape(
+                lambda c_in, r_s, a_s, g_s, b_i, h_i, ex_i, lm_i, bab_i: split_right(
+                    _site_arm(
+                        absorb_left(c_in, r_s), a_s, g_s, b_i, h_i,
+                        ex_i if ex_dyn is not None else ex_cur, lm_i, bab_i,
+                    )[0],
+                    exact=back_exact,
+                ),
+                *_sd((c_b, r_list[i0_a], a_list[i0_a], gates[i0_a], b_s, h_s,
+                      ex_dyn, _site_lm(i0_a), _site_bab(i0_a))),
             )
-            q_s, c_out = split_right(cur, exact=back_exact)
-            return c_out, (q_s, a_new, tr, lt)
+            if nxt_c.shape == c_b.shape:
+                break
+            r_cur_s, a_list[i0_a], tr, lt_list[i0_a] = _site_arm(
+                absorb_left(c_b, r_list[i0_a]), a_list[i0_a], gates[i0_a],
+                b_s, h_s, _site_ex(i0_a), _site_lm(i0_a), _site_bab(i0_a),
+            )
+            if at_list is not None and tr is not None:
+                at_list[i0_a] = tr
+            r_list[i0_a], c_b = split_right(r_cur_s, exact=back_exact)
+            i0_a += 1
 
-        c_b, (q_mid, a_mid_new, tr_mid, lt_mid) = lax.scan(
-            _arm_scan, c_b, (r_mid, a_mid, g_mid, b_mid, h_mid, ex_mid, s_mid, si_mid),
-        )
-        for k in range(i1_a - i0_a):
-            s = i0_a + k
-            r_list[s] = q_mid[k]
-            a_list[s] = tuple(a_mid_new[m][k] for m in range(len(a_mid_new)))
-            lt_list[s] = lt_mid[k]
-            if at_list is not None and bundles is not None:
-                at_list[s] = tr_mid[k]
-        r_list[i1_a] = absorb_left(c_b, r_list[i1_a])
-        for s in range(i1_a, n_sites):
-            if s > i1_a:
+        if i1_a - i0_a >= 2:
+            r_mid = jnp.stack(r_list[i0_a:i1_a])
+            a_mid = tuple(jnp.stack([a_list[s][m] for s in range(i0_a, i1_a)]) for m in range(len(a_list[0])))
+            g_mid = tuple(jnp.stack([gates[s][m] for s in range(i0_a, i1_a)]) for m in range(len(gates[0])))
+            ex0 = _site_ex(i0_a)
+            ex_is_arr = not (ex0 is None or isinstance(ex0, str))
+            ex_mid = jnp.stack([_site_ex(s) for s in range(i0_a, i1_a)]) if ex_is_arr else None
+            lm0 = _site_lm(i0_a)
+            has_lm = lm0 is not None and not lm0.is_ortho
+            s_mid = jnp.stack([_site_lm(s).to_ortho for s in range(i0_a, i1_a)]) if has_lm else None
+            si_mid = jnp.stack([_site_lm(s).from_ortho for s in range(i0_a, i1_a)]) if has_lm else None
+            has_iv = has_lm and lm0.init_vec is not None
+            iv_mid = jnp.stack([_site_lm(s).init_vec for s in range(i0_a, i1_a)]) if has_iv else None
+            if bundles is not None:
+                b_mid = tuple(jnp.stack([bundles[s][0][m] for s in range(i0_a, i1_a)]) for m in range(len(bundles[i0_a][0])))
+                h_mid = tuple(jnp.stack([bundles[s][1][m] for s in range(i0_a, i1_a)]) for m in range(len(bundles[i0_a][1])))
+                bab_mid = None
+            elif back_arm_bases is not None and at_list is not None:
+                b_mid = h_mid = None
+                bab_mid = tuple(jnp.stack([back_arm_bases[s][m] for s in range(i0_a, i1_a)]) for m in range(len(back_arm_bases[i0_a])))
+            else:
+                b_mid = h_mid = bab_mid = None
+
+            def _arm_scan(c_in, data):
+                r_s, a_s, g_s, b_s, h_s, bab_s, ex_s, s_s, si_s, iv_s = data
+                lm_s = bt.LocalMetric(to_ortho=s_s, from_ortho=si_s, init_vec=(iv_s if has_iv else None)) if has_lm else None
+                cur, a_new, tr, lt = _site_arm(
+                    absorb_left(c_in, r_s), a_s, g_s, b_s, h_s,
+                    ex_s if ex_is_arr else ex0, lm_s, bab_s,
+                )
+                q_s, c_out = split_right(cur, exact=back_exact)
+                return c_out, (q_s, a_new, tr, lt)
+
+            c_b, (q_mid, a_mid_new, tr_mid, lt_mid) = lax.scan(
+                _arm_scan, c_b, (r_mid, a_mid, g_mid, b_mid, h_mid, bab_mid, ex_mid, s_mid, si_mid, iv_mid),
+            )
+            for k in range(i1_a - i0_a):
+                s = i0_a + k
+                r_list[s] = q_mid[k]
+                a_list[s] = tuple(a_mid_new[m][k] for m in range(len(a_mid_new)))
+                lt_list[s] = lt_mid[k]
+                if at_list is not None and (bundles is not None or bab_mid is not None):
+                    at_list[s] = tr_mid[k]
+            r_list[i1_a] = absorb_left(c_b, r_list[i1_a])
+            start_tail = i1_a
+        else:
+            r_list[i0_a] = absorb_left(c_b, r_list[i0_a])
+            start_tail = i0_a
+        for s in range(start_tail, n_sites):
+            if s > start_tail:
                 r_list[s - 1], r_list[s] = shift_right(r_list[s - 1], r_list[s], exact=back_exact)
             b_s, h_s = bundles[s] if (bundles is not None and bundles[s] is not None) else (None, None)
             r_list[s], a_list[s], tr, lt_list[s] = _site_arm(
-                r_list[s], a_list[s], gates[s], b_s, h_s, _site_ex(s), _site_lm(s),
+                r_list[s], a_list[s], gates[s], b_s, h_s, _site_ex(s), _site_lm(s), _site_bab(s),
             )
             if at_list is not None and tr is not None:
                 at_list[s] = tr
@@ -1096,7 +1266,7 @@ def _arm_sweep_trace(r_cur, a_cur, at_cur, mpo, gates, bundles, arm_rank, back_r
                 r_list[s - 1], r_list[s] = shift_right(r_list[s - 1], r_list[s], exact=back_exact)
             b_s, h_s = bundles[s] if (bundles is not None and bundles[s] is not None) else (None, None)
             r_list[s], a_list[s], tr, lt_list[s] = _site_arm(
-                r_list[s], a_list[s], gates[s], b_s, h_s, _site_ex(s), _site_lm(s),
+                r_list[s], a_list[s], gates[s], b_s, h_s, _site_ex(s), _site_lm(s), _site_bab(s),
             )
             if at_list is not None and tr is not None:
                 at_list[s] = tr
@@ -1108,20 +1278,25 @@ def _arm_sweep_trace(r_cur, a_cur, at_cur, mpo, gates, bundles, arm_rank, back_r
 # ---------------------------------------------------------------------------
 
 @partial(jax.jit, static_argnames=('pad_bond',))
-def root_grams(roots, pad_bond):
+def root_grams(roots, pad_bond, phys_scale=None):
     n = len(roots)
+    if phys_scale is not None:
+        sc = jnp.asarray(phys_scale, dtype=roots[0].dtype)[None, :, None, None]
+        cores = tuple(r * sc for r in roots)
+    else:
+        cores = roots
     left_env = [jnp.ones((1, 1), dtype=jnp.float64)]
     for s in range(n - 1):
-        core = roots[s]
+        core = cores[s]
         left_env.append(jnp.einsum('apib,apid->bd', core, jnp.einsum('ac,cpid->apid', left_env[-1], core)))
     right_env = [None] * n
     right_env[-1] = jnp.ones((1, 1), dtype=jnp.float64)
     for s in range(n - 1, 0, -1):
-        core = roots[s]
+        core = cores[s]
         right_env[s - 1] = jnp.einsum('apid,cpid->ac', jnp.einsum('apib,bd->apid', core, right_env[s]), core)
     grams, vacs = [], []
     for s in range(n):
-        core = roots[s]
+        core = cores[s]
         b_arm = core.shape[2]
         tmp = jnp.einsum('apjb,bd->apjd', jnp.einsum('ac,cpjb->apjb', left_env[s], core), right_env[s])
         g = jnp.einsum('apid,apjd->ij', core, tmp)
@@ -1160,54 +1335,15 @@ def strang_substeps(n_substeps, has_bath=True):
     return sub_half, 2 * sub_half
 
 
-def _unit_id_rows(iv):
-    if iv is None:
-        return None
-    if isinstance(iv, (tuple, list)):
-        out = []
-        for r in iv:
-            rc = r.conj()
-            nrm = jnp.linalg.norm(rc)
-            out.append(jnp.where(nrm > 0.0, rc / jnp.where(nrm > 0.0, nrm, 1.0), rc))
-        return tuple(out)
-    rc = iv.conj()
-    if rc.ndim == 2:
-        nrm = jnp.linalg.norm(rc, axis=-1, keepdims=True)
-        return jnp.where(nrm > 0.0, rc / jnp.where(nrm > 0.0, nrm, 1.0), rc)
-    nrm = jnp.linalg.norm(rc)
-    return jnp.where(nrm > 0.0, rc / jnp.where(nrm > 0.0, nrm, 1.0), rc)
-
-
 def strip_global_identity(roots, arms=None, id_vecs=None):
     """Quotient out physical global identity `I_S^{\\otimes N} \\otimes I_B^{\\otimes N}` when representable in the arm span."""
     n = len(roots)
-    if arms is None:
-        v_ids = [jnp.zeros((r.shape[2],), dtype=r.dtype).at[0].set(1.0) for r in roots]
-        alphas = v_ids
-    else:
-        v_ids, alphas = [], []
-        cos_prod = 1.0
-        for s, (r, a) in enumerate(zip(roots, arms)):
-            b_arm = r.shape[2]
-            if a is None or len(a) == 0:
-                e0 = jnp.zeros((b_arm,), dtype=r.dtype).at[0].set(1.0)
-                v_ids.append(e0)
-                alphas.append(e0)
-            else:
-                rows = None if id_vecs is None else _unit_id_rows(id_vecs[s])
-                v = arm_ops.contract_arm(a, rows)
-                nrm = float(jnp.linalg.norm(v))
-                cos_prod *= nrm
-                if cos_prod < 1.0 - 1e-6:
-                    # Finite-rank bath arm does not contain physical I_B; avoid corrupting traceless operators.
-                    return list(roots)
-                alpha = v.conj()
-                if v.shape[0] < b_arm:
-                    pad_k = b_arm - v.shape[0]
-                    v = jnp.pad(v, (0, pad_k))
-                    alpha = jnp.pad(alpha, (0, pad_k))
-                v_ids.append(v)
-                alphas.append(alpha)
+    coords = arm_ops.arm_identity_coords(
+        arms, [r.shape[2] for r in roots], id_vecs, dtype=roots[0].dtype,
+    )
+    if coords is None:
+        return list(roots)
+    v_ids, alphas = coords
     c_val = trace_frame(tuple(jnp.einsum('lpib,i->lpb', r, v) for r, v in zip(roots, v_ids)))
     if float(jnp.abs(c_val)) == 0.0:
         return list(roots)
@@ -1321,8 +1457,13 @@ def build_future(
 
     with_bundles = has_bath and arm_bt
     with_backbone = backbone_bt and n_sites > 1
-    terms = [([], []) if m > 0 else None for m in mode_counts] if with_bundles else None
+    need_arm_bases = has_bath and (arm_bt or with_backbone)
+    terms = [([], []) if m > 0 else None for m in mode_counts] if need_arm_bases else None
     root_terms = [[] for _ in range(n_sites)] if with_backbone else None
+    gram_phys_scale = (
+        None if adjoint_bath
+        else jnp.asarray([1.0, 1.0 / alpha_pass, 1.0 / alpha_pass, 1.0 / alpha_pass], dtype=jnp.float64) / math.sqrt(2.0)
+    )
 
     ex_splits = [arm_ops._split_exact_arg(ex) for ex in arm_exacts]
     uniform_dual_arms = (
@@ -1330,13 +1471,21 @@ def build_future(
         and len({m for m, _ in ex_splits}) == 1
         and (ex_splits[0][0] != 'vec' or all(v.shape == ex_splits[0][1].shape for _, v in ex_splits))
         and (pass_metrics is None or all(lm.is_ortho for lm in pass_metrics)
-             or all(not lm.is_ortho and lm.to_ortho.shape == pass_metrics[0].to_ortho.shape for lm in pass_metrics))
+             or all(not lm.is_ortho and lm.to_ortho.shape == pass_metrics[0].to_ortho.shape
+                    and (lm.init_vec is None) == (pass_metrics[0].init_vec is None)
+                    and (lm.init_vec is None or lm.init_vec.shape == pass_metrics[0].init_vec.shape)
+                    for lm in pass_metrics))
     )
     sub_half, sub_full = strang_substeps(n_substeps, has_bath=has_bath)
     half_arr = jnp.asarray(0.5 * step_fs, dtype=jnp.float64)
     step_arr = jnp.asarray(step_fs, dtype=jnp.float64)
     g_bundles = guide['bundles'] if guide is not None else None
     g_back = guide['back_bundle'] if guide is not None else None
+    g_back_arm_bases = (
+        guide.get('back_arm_bases')
+        if (guide is not None and guide.get('back_arm_bases') is not None)
+        else (None if g_bundles is None else [None if b is None else b[0] for b in g_bundles])
+    )
     g_back_tensors, g_back_heads = g_back if g_back is not None else (None, None)
 
     @jax.jit
@@ -1353,7 +1502,7 @@ def build_future(
                 r_cur, a_cur, at_cur, mpo_adj, step_gates, g_bundles,
                 dual_arm_rank, dual_back_rank, k_exp,
                 arm_exacts, 'e0', uniform_dual_arms, alpha=alpha_pass,
-                leg_metrics=pass_metrics,
+                leg_metrics=pass_metrics, back_arm_bases=g_back_arm_bases,
             )
             center = n_sites - 1
         else:
@@ -1362,7 +1511,7 @@ def build_future(
             r_cur, mpo_adj, step_arr, center, dual_back_rank,
             k_exp, krylov_dim, sub_full, True, g_back_tensors, g_back_heads, at_cur, 'e0',
         )
-        grams, vacs = root_grams(r_cur, dual_arm_rank if has_bath else 1)
+        grams, vacs = root_grams(r_cur, dual_arm_rank if has_bath else 1, phys_scale=gram_phys_scale)
         if has_bath:
             lag_w = jnp.asarray(0.0, dtype=jnp.float64)
             for s in range(n_sites):
@@ -1405,7 +1554,7 @@ def build_future(
         at_t = (
             tuple(
                 arm_ops.bundle_overlap(
-                    g_bundles[s][0] if (g_bundles is not None and g_bundles[s] is not None) else None,
+                    g_back_arm_bases[s] if (g_back_arm_bases is not None and g_back_arm_bases[s] is not None) else None,
                     arms_t[s] if arms_t is not None else None, a_dim=roots_t[s].shape[2],
                 )
                 for s in range(n_sites)
@@ -1430,7 +1579,7 @@ def build_future(
                     if (with_backbone and adjoint_bath) else roots_t
                 )
                 for s in range(n_sites):
-                    if with_bundles and mode_counts[s] > 0:
+                    if need_arm_bases and mode_counts[s] > 0:
                         terms[s][0].append(bt.pad_chain(arms_t[s], dual_arm_rank))
                         terms[s][1].append(grams[s])
                     if with_backbone:
@@ -1447,13 +1596,16 @@ def build_future(
 
     has_samples = any(u > 0 for u in lags_used)
     bundles = None
+    back_arm_bases = None
     arm_overlaps = [None] * n_sites
-    if with_bundles and has_samples:
-        bundles = []
+    if need_arm_bases and has_samples:
+        built_bundles = []
+        built_bases = []
         for s in range(n_sites):
             m = mode_counts[s]
             if m == 0:
-                bundles.append(None)
+                built_bundles.append(None)
+                built_bases.append(None)
                 continue
             padded_list, gram_list = terms[s]
             tensors, factors, arm_ov = bt.compress_chain(
@@ -1461,11 +1613,14 @@ def build_future(
                 seed=seed + s, metric=leg_metrics[s], adjoint_guide=not adjoint_bath,
             )
             terms[s] = None
-            bundles.append((
-                tuple(tensors[k] for k in range(m - 1)) + (tensors[-1][:, :, :1],),
-                tuple(factors[k] for k in range(m)),
-            ))
+            t_tuple = tuple(tensors[k] for k in range(m - 1)) + (tensors[-1][:, :, :1],)
+            built_bases.append(t_tuple)
+            built_bundles.append((t_tuple, tuple(factors[k] for k in range(m))))
             arm_overlaps[s] = arm_ov
+        if with_bundles:
+            bundles = built_bundles
+        if with_backbone:
+            back_arm_bases = built_bases
 
     back_bundle = (
         _project_and_compress_backbone(
@@ -1483,7 +1638,7 @@ def build_future(
         backbone_bt=with_backbone,
         backbone_bundle_rank=backbone_bundle_rank if with_backbone else None,
     )
-    return dict(bundles=bundles, back_bundle=back_bundle, info=info)
+    return dict(bundles=bundles, back_bundle=back_bundle, back_arm_bases=back_arm_bases, info=info)
 
 
 def build_coupled_future(
@@ -1505,10 +1660,20 @@ def build_coupled_future(
 
     sub_half, sub_full = strang_substeps(n_substeps, has_bath=True)
     with_back_bt = backbone_bt and n_sites > 1
-    arm_terms = [([], []) for _ in range(n_sites)] if arm_bt else None
+    need_arm_bases = arm_bt or with_back_bt
+    arm_terms = [([], []) for _ in range(n_sites)] if need_arm_bases else None
     root_terms = [[] for _ in range(n_sites)] if with_back_bt else None
+    gram_phys_scale = (
+        None if adjoint
+        else jnp.asarray([1.0, 1.0 / alpha_pass, 1.0 / alpha_pass, 1.0 / alpha_pass], dtype=jnp.float64) / math.sqrt(2.0)
+    )
     g_bundles = guide['bundles'] if guide is not None else None
     g_back = guide['back_bundle'] if guide is not None else None
+    g_back_arm_bases = (
+        guide.get('back_arm_bases')
+        if (guide is not None and guide.get('back_arm_bases') is not None)
+        else (None if g_bundles is None else [None if b is None else b[0] for b in g_bundles])
+    )
 
     prepped = []
     for obs0 in observables:
@@ -1523,11 +1688,14 @@ def build_coupled_future(
     for idx, (obs_eff, nrm0) in enumerate(prepped):
         if common_scale == 0.0 or nrm0 <= 1e-14 * common_scale:
             continue
-        r_b = canonicalize([obs_eff[0] / common_scale] + list(obs_eff[1:]), exact='e0')
-        a_b = [tuple(e[None, :, None] for e in init_vecs) for _ in range(n_sites)]
+        r_b = canonicalize(
+            [obs_eff[0] / common_scale] + list(obs_eff[1:]),
+            cap=dual_back_rank, exact='e0',
+        )
+        r_b, a_b, _ = init_coupled_arms(r_b, init_vecs)
         at_b = (
             [arm_ops.bundle_overlap(
-                g_bundles[s][0] if (g_bundles is not None and g_bundles[s] is not None) else None,
+                g_back_arm_bases[s] if (g_back_arm_bases is not None and g_back_arm_bases[s] is not None) else None,
                 a_b[s], a_dim=r_b[s].shape[2],
             ) for s in range(n_sites)]
             if g_back is not None else None
@@ -1557,18 +1725,21 @@ def build_coupled_future(
                         bundle=b_t, heads=b_h, alpha=alpha_pass,
                     )
                     if at_b is not None:
-                        at_b[s] = (tr if b_t is not None
-                                   else arm_ops.bundle_overlap(None, a_b[s], a_dim=r_b[s].shape[2]))
+                        if b_t is not None:
+                            at_b[s] = tr
+                        else:
+                            bab_s = g_back_arm_bases[s] if (g_back_arm_bases is not None and g_back_arm_bases[s] is not None) else None
+                            at_b[s] = arm_ops.bundle_overlap(bab_s, a_b[s], a_dim=r_b[s].shape[2])
                 r_b = apply_tdvp(
                     r_b, mpo, dt, n_sites - 1, dual_back_rank,
                     k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=sub_full,
                     back_bundle=g_back, arm_transfers=at_b, exact='e0',
                 )
                 st[0] = r_b
-                if arm_bt or stop_tol > 0.0:
-                    grams, _ = root_grams(tuple(r_b), dual_arm_rank)
+                if need_arm_bases or stop_tol > 0.0:
+                    grams, _ = root_grams(tuple(r_b), dual_arm_rank, phys_scale=gram_phys_scale)
                     for s in range(n_sites):
-                        if arm_bt:
+                        if need_arm_bases:
                             arm_terms[s][0].append(a_b[s])
                             arm_terms[s][1].append(grams[s])
                         if stop_tol > 0.0:
@@ -1591,9 +1762,11 @@ def build_coupled_future(
 
     has_samples = any(u > 0 for u in lags_used)
     arm_bundles = None
+    back_arm_bases = None
     arm_overlaps = [None] * n_sites
-    if arm_bt and has_samples:
-        arm_bundles = []
+    if need_arm_bases and has_samples:
+        built_bundles = []
+        built_bases = []
         for s in range(n_sites):
             chains_s, grams_s = arm_terms[s]
             m = len(chains_s[0])
@@ -1617,9 +1790,14 @@ def build_coupled_future(
             tensors, heads, ov = bt.compress_chain(
                 padded, g_arr, bundle_rank, seed=seed + s, exact=True,
             )
-            arm_bundles.append((tensors, heads))
+            built_bundles.append((tensors, heads))
+            built_bases.append(tensors)
             arm_overlaps[s] = ov
             arm_terms[s] = None
+        if arm_bt:
+            arm_bundles = built_bundles
+        if with_back_bt:
+            back_arm_bases = built_bases
 
     back_bundle = (
         _project_and_compress_backbone(
@@ -1636,4 +1814,4 @@ def build_coupled_future(
         arm_bt=arm_bt, backbone_bt=with_back_bt,
         backbone_bundle_rank=backbone_bundle_rank if with_back_bt else None,
     )
-    return dict(bundles=arm_bundles, back_bundle=back_bundle, info=info)
+    return dict(bundles=arm_bundles, back_bundle=back_bundle, back_arm_bases=back_arm_bases, info=info)

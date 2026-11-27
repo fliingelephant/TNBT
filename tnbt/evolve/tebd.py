@@ -47,101 +47,95 @@ def coupling_layers(n, off_rad):
     return fwd, bwd, True
 
 
-def make_swap_propagator(
-    n_sites,
+def sweep_swap(
+    roots,
+    duration_fs,
+    center,
+    cap,
     *,
     diag_rad,
     off_rad,
-    apply_onsite,
-    apply_pair,
-    shift_right,
-    shift_left,
-    split_left,
-    absorb_right,
-    backbone_prep,
-    backbone_carry,
+    fwd_layers,
+    bwd_layers,
+    uses_swap,
+    apply_onsite_fn,
+    apply_pair_fn,
+    shift_right_fn,
+    shift_left_fn,
+    split_left_fn,
+    absorb_right_fn,
     init_back_carry_fn=None,
+    prep_weight_fn=None,
+    carry_back_fn=None,
     n_substeps=1,
     slack=2,
 ):
-    """Build a 2nd-order TEBD propagator using minimal coupling-graph layers (diagonal / NN / swap)."""
-    fwd_layers, bwd_layers, uses_swap = coupling_layers(n_sites, off_rad)
-    idx_arr = [jnp.asarray(i, dtype=jnp.int64) for i in range(n_sites + 1)]
+    """Topology-independent 2nd-order TEBD sweep using minimal coupling-graph layers.
 
-    def _move_center(roots, cur, target, exact):
+    Always leaves the orthogonality center at site 0.
+    """
+    n_sites = len(roots)
+    roots = list(roots)
+    if n_sites == 1:
+        phase = jnp.exp(-1j * jnp.asarray(diag_rad[0] * float(duration_fs), dtype=jnp.float64))
+        roots[0] = apply_onsite_fn(roots[0], phase)
+        return roots
+
+    def _move_center(cur, target):
         while cur < target:
-            roots[cur], roots[cur + 1] = shift_right(
-                roots[cur], roots[cur + 1], exact=exact, prefix_sites=idx_arr[cur + 1],
-            )
+            roots[cur], roots[cur + 1] = shift_right_fn(cur, roots[cur], roots[cur + 1])
             cur += 1
         while cur > target:
-            roots[cur - 1], roots[cur] = shift_left(
-                roots[cur - 1], roots[cur], exact=exact, suffix_sites=idx_arr[n_sites - cur],
-            )
+            roots[cur - 1], roots[cur] = shift_left_fn(cur, roots[cur - 1], roots[cur])
             cur -= 1
         return cur
 
-    def propagate(roots, duration_fs, center, cap, *, exact='e0', back_bundle=None, arm_transfers=None):
-        roots = list(roots)
-        if n_sites == 1:
-            return roots
-        use_bt = back_bundle is not None and arm_transfers is not None
-        back_tensors, back_heads = back_bundle if use_bt else (None, None)
-        swap_cap = cap + slack
+    use_bt = prep_weight_fn is not None and carry_back_fn is not None and init_back_carry_fn is not None
+    swap_cap = cap + slack
+    sub_dt = float(duration_fs) / float(n_substeps)
+    half_dt = 0.5 * sub_dt
+    half_phases = [
+        jnp.exp(-1j * jnp.asarray(diag_rad[s] * half_dt, dtype=jnp.float64))
+        for s in range(n_sites)
+    ]
 
-        sub_dt = float(duration_fs) / float(n_substeps)
-        half_dt = 0.5 * sub_dt
-        half_phases = [
-            jnp.exp(-1j * jnp.asarray(diag_rad[s] * half_dt, dtype=jnp.float64))
-            for s in range(n_sites)
-        ]
+    cur = center
+    for _ in range(n_substeps):
+        for s in range(n_sites):
+            roots[s] = apply_onsite_fn(roots[s], half_phases[s])
+        for layer in fwd_layers:
+            for s, i, j in layer:
+                cur = _move_center(cur, s)
+                phi = jnp.asarray(off_rad[i, j] * half_dt)
+                roots[s], roots[s + 1] = apply_pair_fn(
+                    s, roots[s], roots[s + 1], phi, swap_cap, True, uses_swap,
+                )
+                cur = s + 1
+        for layer in bwd_layers:
+            for s, i, j in layer:
+                cur = _move_center(cur, s + 1)
+                phi = jnp.asarray(off_rad[i, j] * half_dt)
+                roots[s], roots[s + 1] = apply_pair_fn(
+                    s, roots[s], roots[s + 1], phi, swap_cap, False, uses_swap,
+                )
+                cur = s
+        for s in range(n_sites):
+            roots[s] = apply_onsite_fn(roots[s], half_phases[s])
 
-        cur = center
-        for _ in range(n_substeps):
-            for s in range(n_sites):
-                roots[s] = apply_onsite(roots[s], half_phases[s])
-            for layer in fwd_layers:
-                for s, i, j in layer:
-                    cur = _move_center(roots, cur, s, exact)
-                    phi = jnp.asarray(off_rad[i, j] * half_dt)
-                    roots[s], roots[s + 1] = apply_pair(
-                        roots[s], roots[s + 1], phi, swap_cap, exact, True,
-                        idx_arr[s + 1], idx_arr[n_sites - (s + 1)], uses_swap,
-                    )
-                    cur = s + 1
-            for layer in bwd_layers:
-                for s, i, j in layer:
-                    cur = _move_center(roots, cur, s + 1, exact)
-                    phi = jnp.asarray(off_rad[i, j] * half_dt)
-                    roots[s], roots[s + 1] = apply_pair(
-                        roots[s], roots[s + 1], phi, swap_cap, exact, False,
-                        idx_arr[s + 1], idx_arr[n_sites - (s + 1)], uses_swap,
-                    )
-                    cur = s
-            for s in range(n_sites):
-                roots[s] = apply_onsite(roots[s], half_phases[s])
+        if fwd_layers and (use_bt or slack > 0):
+            cur = _move_center(cur, n_sites - 1)
+            transfer_back = init_back_carry_fn() if use_bt else None
+            for s in range(n_sites - 1, 0, -1):
+                if use_bt:
+                    reading, weights = prep_weight_fn(s, transfer_back)
+                else:
+                    weights = None
+                bond, roots[s] = split_left_fn(s, roots[s], cap, weights)
+                if use_bt:
+                    transfer_back = carry_back_fn(reading, roots[s])
+                roots[s - 1] = absorb_right_fn(roots[s - 1], bond)
+            cur = 0
+        else:
+            cur = _move_center(cur, 0)
 
-            if fwd_layers and (use_bt or slack > 0):
-                cur = _move_center(roots, cur, n_sites - 1, exact)
-                transfer_back = init_back_carry_fn() if use_bt else None
-                for s in range(n_sites - 1, 0, -1):
-                    if use_bt:
-                        reading, weights = backbone_prep(
-                            back_tensors[s], back_heads[s], arm_transfers[s], transfer_back,
-                        )
-                    else:
-                        weights = None
-                    bond, roots[s] = split_left(
-                        roots[s], cap=cap, exact=exact,
-                        suffix_sites=idx_arr[n_sites - s], weights=weights,
-                    )
-                    if use_bt:
-                        transfer_back = backbone_carry(reading, roots[s])
-                    roots[s - 1] = absorb_right(roots[s - 1], bond)
-                cur = 0
-            elif fwd_layers:
-                cur = _move_center(roots, cur, 0, exact)
-
-        return roots
-
-    return propagate
+    return roots

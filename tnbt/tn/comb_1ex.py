@@ -1,16 +1,17 @@
 """Single-exciton Hermitian sparse comb TN, MPO, 1-site TDVP+CBE, BT compression, and readout."""
 from functools import partial
 import math
+from inspect import Parameter, signature
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from tnbt import bath, bt
+from tnbt.basis import evaluation_rows
 from tnbt.evolve import tdvp, tebd
-from tnbt.tn import arm as arm_ops
-
-jax.config.update('jax_enable_x64', True)
+from tnbt.tn import arm as arm_ops, comb
+from tnbt import training
 
 SWAP = (0, 2, 1, 3)
 PAIRS = tuple((a, b) for a in range(4) for b in range(4) if a & b == a)
@@ -62,14 +63,15 @@ def _givens(matrix, index, c, s, axis):
     return matrix.at[:, 0].set(c * a + s * b).at[:, index].set(-s * a + c * b)
 
 
-def matrix_network(matrix, tol=1e-14):
+def matrix_network(matrix, tol=None):
     """Encode a Hermitian `(N, N)` matrix into minimal-rank Hermitian-gauge comb roots."""
     h = 0.5 * (jnp.asarray(matrix, dtype=jnp.complex128)
                + jnp.asarray(matrix, dtype=jnp.complex128).conj().T)
     n = h.shape[0]
     evals, evecs = jnp.linalg.eigh(h)
     max_ev = float(jnp.max(jnp.abs(evals)))
-    keep = jnp.abs(evals) > tol * max(max_ev, 1e-30)
+    rtol = n * jnp.finfo(evals.dtype).eps if tol is None else tol
+    keep = jnp.abs(evals) > rtol * max_ev
     lam, vecs = evals[keep], evecs[:, keep]
     r = int(lam.shape[0])
     if r == 0:
@@ -142,36 +144,59 @@ def shadow_observables(sites, count=2, seed=0):
     return [shadow_observable_network(jax.random.key(seed + idx), sites) for idx in range(count)]
 
 
-def _split_right_impl(a, cap=math.inf, *, exact='e0', prefix_sites=1, trim_tol=0.0):
-    aa, c = {}, {}
+def _physical_mask(root, layout, space, axis):
+    """Pack the supported parent and bath coordinates in Hermitian block order."""
+    if space is None:
+        return None
+    pieces = []
+    for (l, r), _, paired in layout:
+        leg = l if axis == 0 else r
+        a = root[l, r]
+        parent = jnp.arange(a.shape[0 if axis == 0 else -1]) < space.parents[leg >> 1, leg & 1]
+        arm = jnp.ones(a.shape[1], dtype=bool) if space.arm is None else space.arm
+        mask = (parent[:, None] & arm) if axis == 0 else (arm[:, None] & parent)
+        pieces.extend([mask.ravel()] * (2 if paired else 1))
+    return jnp.concatenate(pieces)
+
+
+def _split_right_impl(a, cap=math.inf, *, exact='e0', prefix_sites=1, trim_tol=0.0,
+                      full=None, budget=0, proposed=None):
+    aa, c = ({}, {}) if proposed is None else (dict(proposed[0]), dict(proposed[1]))
     for charge in sorted({key[1] for key in a} - {2}):
+        space = full.get(charge) if full is not None else None
+        if proposed is not None and space is None:
+            continue
         blocks = {key: value.reshape(-1, value.shape[-1])
                   for key, value in a.items() if key[1] == charge}
-        matrix, layout, inverse = _pack(blocks, 0, real=charge in (0, 3))
-        if exact is not None and charge in (0, 3):
-            rotate_trace = charge == 3 and (3, 3) in blocks
+        real = charge in (0, 3)
+        matrix, layout, inverse = _pack(blocks, 0, real=real)
+        mask = _physical_mask(a, layout, space, 0)
+        rotate_trace = exact is not None and charge == 3 and (3, 3) in blocks
+        if rotate_trace:
+            offset = 0
+            for key, size, paired in layout:
+                if key == (3, 3):
+                    prefix_row = offset
+                offset += size * (2 if paired else 1)
+            sites = jnp.asarray(prefix_sites, dtype=matrix.real.dtype)
+            sine, cosine = jnp.sqrt(1 / sites), jnp.sqrt((sites - 1) / sites)
+            matrix = _givens(matrix, prefix_row, sine, cosine, 0)
+
+        def factor():
+            if proposed is None:
+                return bt.cut(matrix.conj().T, cap, exact=exact if real else None,
+                              trim_tol=trim_tol, active=True)
+            basis, bond = proposed
+            cols = {k: basis[k].reshape(-1, basis[k].shape[-1]) for k in blocks}
+            q, _, _ = _pack(cols, 0, real=real)
             if rotate_trace:
-                offset = 0
-                for key, size, paired in layout:
-                    if key == (3, 3):
-                        prefix_row = offset
-                    offset += size * (2 if paired else 1)
-                sites = jnp.asarray(prefix_sites, dtype=jnp.float64)
-                sine = jnp.sqrt(1.0 / sites)
-                cosine = jnp.sqrt((sites - 1.0) / sites)
-                matrix = _givens(matrix, prefix_row, sine, cosine, 0)
-            left_t, right_t = bt.cut(matrix.T, cap, exact=exact, trim_tol=trim_tol)
-            q, r = right_t.T, left_t.T
-            if rotate_trace:
-                q = _givens(q, prefix_row, sine, -cosine, 0)
-        elif trim_tol > 0.0:
-            left_t, right_t = bt.cut(matrix.T.conj(), cap, exact=None, trim_tol=trim_tol)
-            q, r = right_t.T.conj(), left_t.T.conj()
-        elif cap == math.inf:
-            q, r = bt.qr(matrix)
-        else:
-            left_t, right_t = bt.svd_right(matrix.T.conj(), cap)
-            q, r = right_t.T.conj(), left_t.T.conj()
+                q = _givens(q, prefix_row, sine, cosine, 0)
+            return bond[charge].conj().T, q.conj().T
+
+        left, right = comb.physical_frame(matrix.conj().T, mask, space, budget, factor)
+        q, r = right.conj().T, left.conj().T
+        if rotate_trace:
+            q = _givens(q, prefix_row, sine, -cosine, 0)
         for key, value in _unpack(q, layout, 0, inverse).items():
             value = value.reshape(a[key].shape[0], a[key].shape[1], q.shape[1])
             aa[key] = value
@@ -184,10 +209,11 @@ def _split_right_impl(a, cap=math.inf, *, exact='e0', prefix_sites=1, trim_tol=0
     return aa, c
 
 
-@partial(jax.jit, static_argnames=('cap', 'exact'))
-def split_right(a, cap=math.inf, *, exact='e0', prefix_sites=1):
+@partial(jax.jit, static_argnames=('cap', 'exact', 'budget'))
+def split_right(a, cap=math.inf, *, exact='e0', prefix_sites=1, full=None, budget=0, proposed=None):
     """Left-orthogonalize site `a` into `(q_root, bond_c)`."""
-    return _split_right_impl(a, cap=cap, exact=exact, prefix_sites=prefix_sites)
+    return _split_right_impl(a, cap=cap, exact=exact, prefix_sites=prefix_sites, full=full,
+                             budget=budget, proposed=proposed)
 
 
 @jax.jit
@@ -209,7 +235,7 @@ def shift_right(a, b, cap=math.inf, *, exact='e0', prefix_sites=1):
     return aa, absorb_left(c, b)
 
 
-def _split_left_impl(b, cap=math.inf, *, exact='e0', suffix_sites=1, weights=None, trim_tol=0.0):
+def _split_left_impl(b, cap=math.inf, *, exact='e0', suffix_sites=1, weights=None, trim_tol=0.0, full=None, budget=0):
     c, bb = {}, {}
     for charge in sorted({key[0] for key in b} - {2}):
         blocks = {key: value.reshape(value.shape[0], -1)
@@ -230,7 +256,10 @@ def _split_left_impl(b, cap=math.inf, *, exact='e0', suffix_sites=1, weights=Non
             if weight is not None:
                 weight = _givens(weight, pop_col, cosine, sine, 1)
         blk_exact = exact if (exact is not None and charge in (0, 3)) else None
-        left, right = bt.cut(matrix, cap, exact=blk_exact, weight=weight, trim_tol=trim_tol)
+        space = full.get(charge) if full is not None else None
+        mask = _physical_mask(b, layout, space, 1)
+        left, right = comb.physical_frame(matrix, mask, space, budget, lambda:
+            bt.cut(matrix, cap, exact=blk_exact, weight=weight, trim_tol=trim_tol, active=True))
         if rotate_trace:
             right = _givens(right, pop_col, cosine, -sine, 1)
         for key, value in _unpack(right, layout, 1, inverse).items():
@@ -245,10 +274,10 @@ def _split_left_impl(b, cap=math.inf, *, exact='e0', suffix_sites=1, weights=Non
     return c, bb
 
 
-@partial(jax.jit, static_argnames=('cap', 'exact'))
-def split_left(b, cap=math.inf, *, exact='e0', suffix_sites=1, weights=None):
+@partial(jax.jit, static_argnames=('cap', 'exact', 'budget'))
+def split_left(b, cap=math.inf, *, exact='e0', suffix_sites=1, weights=None, full=None, budget=0):
     """Right-orthogonalize site `b` into `(bond_c, q_root)` with optional BT `weights`."""
-    return _split_left_impl(b, cap=cap, exact=exact, suffix_sites=suffix_sites, weights=weights)
+    return _split_left_impl(b, cap=cap, exact=exact, suffix_sites=suffix_sites, weights=weights, full=full, budget=budget)
 
 
 @jax.jit
@@ -270,23 +299,17 @@ def shift_left(a, b, cap=math.inf, *, exact='e0', suffix_sites=1, weights=None):
     return absorb_right(a, c), bb
 
 
-def canonicalize(roots, cap=math.inf, *, exact='e0', arm_dims=None, trim_tol=1e-13):
+def canonicalize(roots, cap=math.inf, *, exact='e0', arm_dims=None, trim_tol=None):
     """Minimal-support L->R then R->L canonicalization onto `span(S, exact)` with center at site 0."""
-    roots = list(roots)
     n = len(roots)
-    idx_arr = [jnp.asarray(i, dtype=jnp.int64) for i in range(n + 1)]
-    for site in range(n - 1):
-        q, c = _split_right_impl(roots[site], exact=exact, prefix_sites=idx_arr[site + 1], trim_tol=trim_tol)
-        roots[site], roots[site + 1] = q, absorb_left(c, roots[site + 1])
-    for site in range(n - 1, 0, -1):
-        c, q = _split_left_impl(roots[site], cap=cap, exact=exact, suffix_sites=idx_arr[n - site], trim_tol=trim_tol)
-        roots[site - 1], roots[site] = absorb_right(roots[site - 1], c), q
-    if arm_dims is not None:
-        roots = [
-            {k: jnp.pad(v, ((0, 0), (0, max(int(a_s) - v.shape[1], 0)), (0, 0))) for k, v in r.items()}
-            for r, a_s in zip(roots, arm_dims)
-        ]
-    return roots
+    if trim_tol is None:
+        trim_tol = max(max(t.shape) * jnp.finfo(t.dtype).eps for t in jax.tree.leaves(roots))
+    return comb.canonicalize(
+        roots,
+        lambda i, a: _split_right_impl(a, exact=exact, prefix_sites=i+1, trim_tol=trim_tol),
+        lambda i, a: _split_left_impl(a, cap, exact=exact, suffix_sites=n-i, trim_tol=trim_tol),
+        absorb_left, absorb_right, arm_dims=arm_dims,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -363,13 +386,13 @@ def output_frame(roots, arms=None, trace_vec=None, log_taus=None):
     frame = []
     for s, (root, arm) in enumerate(zip(roots, arms)):
         tv = trace_vec[s] if per_site_tv else trace_vec
-        t_arm = arm_ops.contract_arm(arm, tv)
+        t_arm = arm_ops.contract_arm(arm, evaluation_rows(tv))
         frame.append({key: bt.contract('aib,i->ab', value, t_arm) for key, value in root.items()})
     return frame
 
 
-@jax.jit
-def contract_matrix(frame):
+@partial(jax.jit, static_argnames=('diagonal_only',))
+def contract_matrix(frame, *, diagonal_only=False):
     """Contract a site-backbone frame into the dense `(N, N)` density matrix in `O(N^2 chi^2)`."""
     n = len(frame)
     p0 = [jnp.ones((1,), dtype=jnp.float64)]
@@ -382,11 +405,15 @@ def contract_matrix(frame):
         s3[s - 1] = (bt.contract('ab,b->a', frame[s][3, 3], s3[s])
                      if (3, 3) in frame[s] else jnp.zeros((1,), dtype=jnp.float64))
 
-    rho = jnp.zeros((n, n), dtype=jnp.complex128)
+    diagonal = jnp.stack([
+        p0[s] @ root[0, 3] @ s3[s] if (0, 3) in root else 0.
+        for s, root in enumerate(frame)
+    ])
+    if diagonal_only:
+        return diagonal
+    rho = jnp.diag(diagonal).astype(jnp.complex128)
     open1 = open2 = None
     for s, root in enumerate(frame):
-        if (0, 3) in root:
-            rho = rho.at[s, s].set(bt.contract('a,a->', p0[s], bt.contract('ab,b->a', root[0, 3], s3[s])))
         if open1 is not None and (1, 3) in root:
             rho = rho.at[s, :s].set(bt.contract('ja,a->j', open1, bt.contract('ab,b->a', root[1, 3], s3[s])))
         if open2 is not None and (2, 3) in root:
@@ -459,14 +486,14 @@ def observe_interior(roots, arms, frame, coherence_rows, pre, post):
 # 3. Single-exciton MPO & 1-site TDVP + square-root CBE + backbone BT
 # ---------------------------------------------------------------------------
 
-def build_mpo(hamiltonian, tol=1e-13):
+def build_mpo(hamiltonian, tol=None):
     """Exact SVD-compressed single-particle MPO for Hermitian `H_e` (cm^-1)."""
     h = np.asarray(hamiltonian)
     h = (h.astype(np.complex128) if np.iscomplexobj(h) else h.astype(np.float64)) * bath.CM_TO_RAD_FS
     n = h.shape[0]
     h = h - (np.trace(h).real / n) * np.eye(n, dtype=h.dtype)
     one = jnp.ones((1, 1), dtype=jnp.float64)
-    factors = tdvp.hopping_mpo_factors(h, tol=tol)
+    factors = comb.hopping_mpo_factors(h, tol=tol)
 
     sites = []
     for s, (r_prev, r_next, start, passed, finish) in enumerate(factors):
@@ -805,35 +832,28 @@ def _ket_left_candidates(root_l, w_l, env_l, root_r, w_r, env_r_next, q_out, row
 
 
 @partial(jax.jit, static_argnames=('cap', 'k_exp', 'exact'))
-def expand_bond_cbe(root_l, root_r, w_l, w_r, env_l, env_r_next, cap, k_exp, prefix_sites=1, exact='e0'):
+def expand_bond_cbe(root_l, root_r, w_l, w_r, env_l, env_r_next, cap, k_exp, prefix_sites=1, exact='e0', full=None, selected=None):
     """Square-root Controlled Bond Expansion (CBE) on bond `(s | s+1)`."""
-    q_root, c_base = split_right(root_l, cap=math.inf, exact=exact, prefix_sites=prefix_sites)
-    aa, c = {}, {}
+    q_root, c_base = (selected if selected is not None else
+                      split_right(root_l, exact=exact, prefix_sites=prefix_sites, full=full, budget=cap))
+    aa, c = dict(q_root), dict(c_base)
     for charge in sorted({key[1] for key in root_l} - {2}):
+        if full is not None and charge in full and full[charge].certain:
+            continue
         blocks = {key: value.reshape(-1, value.shape[-1])
                   for key, value in q_root.items() if key[1] == charge}
         real_bond = charge in (0, 3)
         q_l, layout, inverse = _pack(blocks, 0, real=real_bond)
         r = c_base[charge]
 
-        rows_q, b_cur = q_l.shape
-        max_add = max(0, min(rows_q, cap + k_exp) - b_cur)
-        if max_add > 0:
+        rows_q = q_l.shape[0]
+        def generator():
+            local = root_l if selected is None else absorb_right(q_root, c_base)
             row_keys = tuple(sorted({key[0] for key in blocks}))
             cand_cols = []
             if real_bond:
-                if charge == 3 and exact is not None:
-                    offset = 0
-                    for key_b, size_b, paired_b in layout:
-                        if key_b == (0, 3):
-                            cand_cols.append(jnp.zeros((rows_q, 1), dtype=q_l.dtype).at[offset, 0].set(1.0))
-                        elif key_b == (3, 3) and size_b > 1:
-                            b_arm_33 = root_l[3, 3].shape[1]
-                            if offset + b_arm_33 < offset + size_b:
-                                cand_cols.append(jnp.zeros((rows_q, 1), dtype=q_l.dtype).at[offset + b_arm_33, 0].set(1.0))
-                        offset += size_b * (2 if paired_b else 1)
                 ket_groups = _ket_left_candidates(
-                    root_l, w_l, env_l, root_r, w_r, env_r_next, charge, row_keys,
+                    local, w_l, env_l, root_r, w_r, env_r_next, charge, row_keys,
                 )
                 for m_mid, per_l in ket_groups:
                     h_im, h_re = {}, {}
@@ -850,23 +870,22 @@ def expand_bond_cbe(root_l, root_r, w_l, w_r, env_l, env_r_next, cap, k_exp, pre
                         cand_cols.append(packed_re)
             else:
                 ket_groups = _ket_left_candidates(
-                    root_l, w_l, env_l, root_r, w_r, env_r_next, 1, row_keys,
+                    local, w_l, env_l, root_r, w_r, env_r_next, 1, row_keys,
                 )
                 for _, per_l in ket_groups:
                     cand_cols.append(jnp.concatenate([per_l[l] for l in row_keys], axis=0))
                 swap_keys = tuple(SWAP[l] for l in row_keys)
                 bra_groups = _ket_left_candidates(
-                    root_l, w_l, env_l, root_r, w_r, env_r_next, 2, swap_keys,
+                    local, w_l, env_l, root_r, w_r, env_r_next, 2, swap_keys,
                 )
                 for _, per_l in bra_groups:
                     cand_cols.append(jnp.concatenate([per_l[SWAP[l]].conj() for l in row_keys], axis=0))
             cand = (jnp.concatenate(cand_cols, axis=1) if cand_cols
                     else jnp.zeros((rows_q, 0), dtype=q_l.dtype))
-            k_add = min(max_add, cand.shape[1])
-            if k_add > 0:
-                u_exp = tdvp.orthogonal_expand(q_l, cand, k_add, jax.random.key(charge + 17 * prefix_sites))
-                q_l = jnp.concatenate((q_l, u_exp), axis=1)
-                r = jnp.pad(r, ((0, k_add), (0, 0)))
+            return cand, None
+        q_l, r = tdvp.expand_frame(
+            q_l, r, generator, cap + k_exp, jax.random.key(charge + 17 * prefix_sites),
+        )
 
         for key, value in _unpack(q_l, layout, 0, inverse).items():
             value = value.reshape(root_l[key].shape[0], root_l[key].shape[1], q_l.shape[1])
@@ -910,25 +929,40 @@ def backbone_carry(reading, root_site):
     return nxt
 
 
-def _needs_pre_expand(roots, cap):
-    for s in range(len(roots) - 1):
-        for q in (0, 1, 3):
-            cur_b = next((v.shape[2] for (_, r), v in roots[s].items() if r == q), 0)
-            if cur_b == 0 or cur_b >= cap:
-                continue
-            rows_l = sum(v.shape[0] * v.shape[1] for (_, r), v in roots[s].items() if r == q)
-            cols_r = sum(v.shape[1] * v.shape[2] for (l, _), v in roots[s + 1].items() if l == q)
-            if cur_b < min(cap, rows_l, cols_r):
-                return True
-    return False
+def _bind_expander(hook):
+    """Bind the optional cut geometry and selected return factors at the API boundary."""
+    if hook is None:
+        return None, False
+    params = signature(hook).parameters
+    keywords = {p.name for p in params.values()
+                if p.kind in (Parameter.KEYWORD_ONLY, Parameter.POSITIONAL_OR_KEYWORD)}
+    arbitrary = any(p.kind == Parameter.VAR_KEYWORD for p in params.values())
+    accepts_full = arbitrary or 'full' in keywords
+    accepts_selected = arbitrary or 'selected' in keywords
+    if accepts_full and accepts_selected:
+        return hook, True
+
+    def expand(left, right, w_l, w_r, el, er, cap, extra, prefix, *, exact, full, selected=None):
+        options = {'full': full} if accepts_full else {}
+        if selected is not None:
+            options['selected'] = selected
+        proposal = hook(left, right, w_l, w_r, el, er, cap, extra, prefix, exact=exact, **options)
+        if full and not accepts_full:
+            # The hook supplies a trial on truncated sectors. The adapter binds
+            # every complete sector in its physical frame, including trace rotation.
+            return split_right(left, exact=exact, prefix_sites=prefix, full=full,
+                               budget=cap, proposed=proposal)
+        return proposal
+
+    return expand, accepts_selected
 
 
-def apply_tdvp(
-    roots, mpo, duration_fs, center, cap=16, *,
-    k_exp=2, krylov_dim=6, n_substeps=1,
-    expander=expand_bond_cbe, back_bundle=None, arm_transfers=None, exact='e0',
+def _advance_tdvp(
+    roots, duration_fs, center, cap=16, *, mpo, expansion, k_exp, krylov_dim, n_substeps,
+    back_bundle=None, arm_transfers=None, exact='e0', arm_support=None,
 ):
-    """Symmetric 2nd-order 1-site TDVP + pre-sweep/inline CBE + optional Backbone BT on `comb_1ex`."""
+    """Symmetric TDVP with a prepared expansion operation and cut geometry."""
+    expander, accepts_selected = expansion
     n = len(roots)
     if n == 1:
         return list(roots)
@@ -937,49 +971,88 @@ def apply_tdvp(
     use_bt = back_bundle is not None and arm_transfers is not None
     back_tensors, back_heads = back_bundle if use_bt else (None, None)
 
+    cbe = expander is not None and k_exp > 0
+    widths = tuple(next(iter(r.values())).shape[1] for r in roots)
+    sides = comb.physical_sides(widths, arm_support, (1,1), cap) if cbe else (({}, {}),) * n
+    left_sides = [{2*k+b: space for (k,b), space in left.items()} for left, _ in sides]
+    right_sides = [{2*k+b: space for (k,b), space in right.items()} for _, right in sides]
+
+    def move_left(s, left, right):
+        b, q = split_left(right, exact=exact, suffix_sites=idx_arr[n-s], full=right_sides[s], budget=cap)
+        return absorb_right(left,b), q
+
+    def move_right(s, left, right):
+        q, b = split_right(left, exact=exact, prefix_sites=idx_arr[s+1], full=left_sides[s], budget=cap)
+        return q, absorb_left(b,right)
+
     def _split_or_expand(s, r_l, r_r, el, er_next):
         if expander is not None and k_exp > 0:
-            return expander(r_l, r_r, mpo[s], mpo[s + 1], el, er_next, cap, k_exp, idx_arr[s + 1], exact=exact)
+            return expander(r_l, r_r, mpo[s], mpo[s + 1], el, er_next, cap, k_exp, idx_arr[s + 1], exact=exact, full=left_sides[s])
         return split_right(r_l, exact=exact, prefix_sites=idx_arr[s + 1])
 
-    def _pre_expand_step(s, r_l, r_r, el, er_next):
-        return expander(r_l, r_r, mpo[s], mpo[s + 1], el, er_next, cap, 0, idx_arr[s + 1], exact=exact)
+    def reflect(site):
+        # Prefix charges on the reversed chain are complement suffix charges.
+        return {(3 - r, 3 - l): v.swapaxes(0, -1) for (l, r), v in site.items()}
+
+    def expand_left(s, left, right, el, er, selected=None):
+        left_env = {(3 - a, 3 - b): v for (a, b), v in er.items()}
+        right_env = {(3 - a, 3 - b): v for (a, b), v in el.items()}
+        reflected = {3-q: comb.PhysicalSide(v.count, {(1-k,1-b): p for (k,b),p in v.parents.items()},
+                                             v.arm, v.certain, v.static_size) for q,v in right_sides[s].items()}
+        iso, bond = expander(
+            reflect(right), reflect(left), reflect(mpo[s]), reflect(mpo[s - 1]),
+            left_env, right_env, cap, 0, idx_arr[n - s], exact=exact, full=reflected, selected=selected,
+        )
+        return {3 - q: c.T for q, c in bond.items()}, reflect(iso)
+
+    def enrich_left(s, left, right, bond, iso, el, er):
+        selected = reflect(iso), {3 - q: c.T for q, c in bond.items()}
+        return expand_left(s, left, right, el, er, selected)
 
     return tdvp.sweep_1site(
         roots, duration_fs, center,
         n_substeps=n_substeps,
         empty_env=dict,
-        shift_left_fn=lambda c, rl, rr: shift_left(rl, rr, exact=exact, suffix_sites=idx_arr[n - c]),
+        shift_left_fn=move_left,
         update_left_env_fn=lambda s, el, r: update_left_env(el, r, mpo[s]),
         update_right_env_fn=lambda s, er, r: update_right_env(er, r, mpo[s]),
         evolve_site_fn=lambda s, r, el, er, dt: evolve_site(r, el, mpo[s], er, dt, idx_arr[s], n_arr, krylov_dim, exact=exact),
         split_or_expand_right_fn=_split_or_expand,
         evolve_bond_fn=lambda b, c, el, er, dt: evolve_bond(c, el, er, dt, idx_arr[b], n_arr, krylov_dim, exact=exact),
         absorb_left_fn=absorb_left,
-        split_left_fn=lambda s, r, w: split_left(r, cap=cap, exact=exact, suffix_sites=idx_arr[n - s], weights=w),
+        split_left_fn=lambda s, r, w: split_left(r, cap=cap, exact=exact, suffix_sites=idx_arr[n - s], weights=w, full=right_sides[s], budget=cap),
         absorb_right_fn=absorb_right,
         init_back_carry_fn=(lambda: {3: jnp.ones((1, 1), dtype=jnp.float64)}) if use_bt else None,
         prep_weight_fn=(lambda s, tb: backbone_step_prep(back_tensors[s], back_heads[s], arm_transfers[s], tb)) if use_bt else None,
         carry_back_fn=backbone_carry if use_bt else None,
-        pre_expand_fn=(lambda rs: _needs_pre_expand(rs, cap)) if (expander is not None and k_exp > 0) else None,
-        pre_expand_right_fn=_pre_expand_step if (expander is not None and k_exp > 0) else None,
+        shift_right_fn=move_right,
+        pre_expand_left_fn=expand_left if cbe else None,
+        enrich_left_fn=enrich_left if cbe and accepts_selected else None,
+    )
+
+
+def apply_tdvp(roots, mpo, duration_fs, center, cap=16, *, k_exp=2, krylov_dim=6, n_substeps=1,
+               expander=expand_bond_cbe, back_bundle=None, arm_transfers=None, exact='e0', arm_support=None):
+    """Advance a single-exciton comb under a supplied electronic MPO."""
+    return _advance_tdvp(
+        roots, duration_fs, center, cap, mpo=mpo, expansion=_bind_expander(expander),
+        k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=n_substeps, back_bundle=back_bundle,
+        arm_transfers=arm_transfers, exact=exact, arm_support=arm_support,
     )
 
 
 def make_tdvp_propagator(hamiltonian, *, k_exp=2, krylov_dim=6, n_substeps=1,
-                         expander=expand_bond_cbe, tol=1e-13):
-    """Build a pluggable 1-site TDVP propagator for `comb_1ex`."""
-    mpo = build_mpo(hamiltonian, tol=tol)
+                         expander=expand_bond_cbe, tol=None):
+    """Prepare the electronic MPO and bind its expansion hook.
 
-    def propagate(roots, duration_fs, center, cap, *, exact='e0', back_bundle=None, arm_transfers=None):
-        return apply_tdvp(
-            roots, mpo, duration_fs, center, cap,
-            k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=n_substeps,
-            expander=expander, back_bundle=back_bundle, arm_transfers=arm_transfers,
-            exact=exact,
-        )
-
-    return propagate
+    The hook returns (left isometry, bond) from the two sites, their MPO tensors,
+    the exterior environments, the rank budget, the expansion width, the prefix
+    length, and the keyword exact. It may accept full to use complete physical
+    sectors directly. A hook that accepts selected can enrich the existing
+    weighted return factors within the remaining rank budget.
+    """
+    return partial(_advance_tdvp, mpo=build_mpo(hamiltonian, tol=tol), expansion=_bind_expander(expander),
+                   k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=n_substeps)
 
 
 @jax.jit
@@ -1176,7 +1249,7 @@ def make_tebd_propagator(hamiltonian, *, n_substeps=1, slack=2):
     fwd_layers, bwd_layers, uses_swap = tebd.coupling_layers(n, off_rad)
     idx_arr = [jnp.asarray(i, dtype=jnp.int64) for i in range(n + 1)]
 
-    def propagate(roots, duration_fs, center, cap, *, exact='e0', back_bundle=None, arm_transfers=None):
+    def propagate(roots, duration_fs, center, cap, *, exact='e0', back_bundle=None, arm_transfers=None, arm_support=None):
         use_bt = back_bundle is not None and arm_transfers is not None
         back_tensors, back_heads = back_bundle if use_bt else (None, None)
         return tebd.sweep_swap(
@@ -1208,72 +1281,8 @@ def make_tebd_propagator(hamiltonian, *, n_substeps=1, slack=2):
 # 4. Observability Gramians and future-comb pass for `comb_1ex`
 # ---------------------------------------------------------------------------
 
-@jax.jit
-def _gram_left_step(env, root_site):
-    nxt = {}
-    for (l, r), core in root_site.items():
-        if l not in env:
-            continue
-        tmp = bt.contract('ac,cid->aid', env[l], core)
-        val = bt.contract('aib,aid->bd', core.conj(), tmp)
-        nxt[r] = nxt[r] + val if r in nxt else val
-    return nxt
-
-
-@jax.jit
-def _gram_right_step(env, root_site):
-    nxt = {}
-    for (l, r), core in root_site.items():
-        if r not in env:
-            continue
-        tmp = bt.contract('aib,bd->aid', core, env[r])
-        val = bt.contract('aid,cid->ac', tmp, core.conj())
-        nxt[l] = nxt[l] + val if l in nxt else val
-    return nxt
-
-
-@partial(jax.jit, static_argnames=('pad_bond',))
-def _gram_site(root_site, el_site, er_site, pad_bond):
-    b = next(iter(root_site.values())).shape[1]
-    g = jnp.zeros((b, b), dtype=jnp.float64)
-    vac_act = jnp.asarray(0.0, dtype=jnp.float64)
-    for (l, r), core in root_site.items():
-        tmp = bt.contract('ac,cjb->ajb', el_site[l], core)
-        tmp = bt.contract('ajb,bd->ajd', tmp, er_site[r])
-        contrib = bt.contract('aid,ajd->ij', core.conj(), tmp).real
-        g = g + contrib
-        if l != r:
-            vac_act = vac_act + contrib[0, 0]
-    extra = pad_bond - b
-    return jnp.pad(g, ((0, extra), (0, extra))), vac_act
-
-
-def root_grams(roots, pad_bond, return_active=False):
-    n = len(roots)
-    left_env = [{0: jnp.ones((1, 1), dtype=jnp.float64)}]
-    for s in range(n - 1):
-        left_env.append(_gram_left_step(left_env[-1], roots[s]))
-    right_env = [None] * n
-    right_env[-1] = {3: jnp.ones((1, 1), dtype=jnp.float64)}
-    for s in range(n - 1, 0, -1):
-        right_env[s - 1] = _gram_right_step(right_env[s], roots[s])
-    grams, active_vacs = [], []
-    for s in range(n):
-        g, va = _gram_site(roots[s], left_env[s], right_env[s], pad_bond)
-        grams.append(g)
-        active_vacs.append(va)
-    return (tuple(grams), tuple(active_vacs)) if return_active else tuple(grams)
-
-
-def _pad_and_project_root(root, arm_overlap, left_dims, right_dims):
-    out = {}
-    for (l, r), val in root.items():
-        proj = (val[:, :1, :] if arm_overlap is None
-                else bt.contract('aib,ik->akb', val, arm_overlap[:val.shape[1], :]))
-        out[l, r] = jnp.pad(
-            proj, ((0, left_dims[l] - proj.shape[0]), (0, 0), (0, right_dims[r] - proj.shape[2])),
-        )
-    return out
+def root_grams(roots, pad_bond):
+    return comb.sector_marginals(roots, pad_bond, real=True)
 
 
 _SQRT2 = math.sqrt(2.0)
@@ -1342,19 +1351,12 @@ def _compress_backbone_site(site_blocks, left_factors, right_overlap, site, cap,
 
 
 def compress_backbone(proj_roots, cap, seed=0):
-    n = len(proj_roots)
     terms = next(iter(proj_roots[0].values())).shape[0]
-    left_factors = [{0: jnp.ones((terms, 1, 1), dtype=jnp.float64)}]
-    for s in range(n - 1):
-        left_factors.append(_backbone_left_factor_step(left_factors[-1], proj_roots[s]))
-    back_tensors, back_heads = [None] * n, [None] * n
-    overlap = {3: jnp.ones((terms, 1, 1), dtype=jnp.float64)}
-    seed_arr = jnp.asarray(seed, dtype=jnp.int64)
-    for s in range(n - 1, 0, -1):
-        back_tensors[s], back_heads[s], overlap = _compress_backbone_site(
-            proj_roots[s], left_factors[s], overlap, jnp.asarray(s, dtype=jnp.int64), cap, seed_arr,
-        )
-    return tuple(back_tensors), tuple(back_heads)
+    boundary = jnp.ones((terms, 1, 1), dtype=jnp.float64)
+    return comb.compress_backbone(
+        proj_roots, {0: boundary}, {3: boundary}, _backbone_left_factor_step,
+        lambda core, factor, overlap, site: _compress_backbone_site(core, factor, overlap, site, cap, seed),
+    )
 
 
 def strip_global_identity(roots, arms=None, id_vecs=None):
@@ -1367,11 +1369,11 @@ def strip_global_identity(roots, arms=None, id_vecs=None):
     v_ids, alphas = coords
 
     frame = [{k: bt.contract('aib,i->ab', val, v) for k, val in r.items()} for r, v in zip(roots, v_ids)]
-    mat = contract_matrix(frame)
-    c_val = jnp.trace(mat).real / float(n)
-    c_abs = float(jnp.abs(c_val))
-    mat_nrm = float(jnp.linalg.norm(mat))
-    if c_abs == 0.0 or c_abs <= 1e-14 * mat_nrm:
+    diagonal = contract_matrix(frame, diagonal_only=True).real
+    c_val = jnp.mean(diagonal)
+    # Backward error of summing the N diagonal populations.
+    trace_error = jnp.finfo(diagonal.dtype).eps * jnp.sum(jnp.abs(diagonal))
+    if float(jnp.abs(c_val)) <= float(trace_error):
         return list(roots)
 
     if n == 1:
@@ -1418,59 +1420,62 @@ def strip_global_identity(roots, arms=None, id_vecs=None):
     return out
 
 
+def bind_backbone(propagator):
+    """Bind the optional physical arm frame at the public propagator boundary.
+
+    Integrators can request arm_support to construct a backbone trial space.
+    A gate-only operation can use its local tensors and cut weights directly.
+    """
+    params = signature(propagator).parameters
+    needs_frame = 'arm_support' in params or any(p.kind == Parameter.VAR_KEYWORD for p in params.values())
+
+    def step(roots, arms, duration, center, rank, **cut):
+        if needs_frame:
+            cut['arm_support'] = comb.arm_support(arms)
+        return propagator(roots, duration, center, rank, **cut)
+
+    return step
+
+
+def sweep_arms(roots, arms, gates, transfers, bundles, rank, exact, arm_exacts, metrics):
+    """Enter at the first root, evolve each arm at its center, exit at the last root."""
+    scales = []
+    for site, chain in enumerate(arms):
+        if site:
+            roots[site - 1], roots[site] = shift_right(
+                roots[site - 1], roots[site], exact=exact, prefix_sites=jnp.asarray(site))
+        scale = 0.
+        if len(chain):
+            bundle, head = bundles[site] if bundles is not None else (None, None)
+            roots[site], arms[site], transfer, scale = update_arm(
+                roots[site], chain, gates[site], rank, bundle=bundle, heads=head,
+                exact=arm_exacts[site], pad_arm=True, metric=metrics[site] if metrics else None)
+            if transfers is not None:
+                transfers[site] = transfer
+        scales.append(scale)
+    return scales
+
+
 def build_future(
-    hamiltonian, site_params, shared_bath, step_fs, *,
-    degree=6, observables=None, max_lags=75, stop_tol=1e-2,
-    dual_arm_rank=6, dual_back_rank=6, bundle_rank=16,
-    backbone_bt=True, backbone_bundle_rank=16,
-    propagator=None, k_exp=2, krylov_dim=6, expander=expand_bond_cbe,
-    seed=0, adjoint=True, guide=None,
-    basis='bargmann', custom_gates=None, custom_metric=None,
+    raw_gates, leg_metrics, step, step_fs, *, observables, max_lags=75, stop_tol=1e-2,
+    dual_arm_rank=6, dual_back_rank=6, bundle_rank=16, backbone_bt=True,
+    backbone_bundle_rank=16, seed=0, adjoint=True, guide=None, basis='bargmann',
 ):
-    """Run one primal or dual observability pass on `comb_1ex`."""
-    if observables is None or isinstance(observables, (int, np.integer)) or len(observables) == 0:
-        raise ValueError(
-            "observability='full' requires an explicit non-empty sequence of `observables` "
-            "(comb TNs or (N, N) matrices, e.g. `comb_1ex.shadow_observables(n, 2, seed=0)`)."
-        )
-    n_sites = hamiltonian.shape[0]
-    leg_metrics = bath.metric(
-        basis, site_params, shared_bath, degree,
-        n_sites=n_sites, custom_metric=custom_metric,
-    )
+    """Sample a prepared backbone step and physical arm maps at the staggered cuts."""
+    n_sites = len(raw_gates)
     init_vecs = [lm.dual_init_vec if adjoint else lm.init_vec for lm in leg_metrics]
     trace_vecs = [lm.dual_trace_vec if adjoint else lm.trace_vec for lm in leg_metrics]
     arm_exacts = ['e0' if tv is None else tv for tv in trace_vecs]
 
-    raw_gates = bath.step_gates(
-        basis, site_params, shared_bath, step_fs, degree,
-        n_sites=n_sites, adjoint=adjoint, metrics=leg_metrics, custom_gates=custom_gates,
-    )
     step_gates = [tuple(g[k] for k in range(g.shape[0])) for g in raw_gates]
     mode_counts = [int(g.shape[0]) for g in raw_gates]
-    vac_rows = []
-    for s in range(n_sites):
-        m_s, lm, iv = mode_counts[s], leg_metrics[s], init_vecs[s]
-        if m_s == 0 or adjoint or lm.is_ortho:
-            vac_rows.append(None if iv is None else iv.conj())
-        else:
-            s_arr, _ = arm_ops._prep_arm_metric(lm, m_s)
-            g0 = (s_arr[:, :, 0] if iv is None
-                  else jnp.einsum('mqp,mp->mq', s_arr, jnp.broadcast_to(jnp.asarray(iv, dtype=s_arr.dtype), (m_s, s_arr.shape[-1]))))
-            vac_rows.append(jnp.einsum('mqp,mq->mp', s_arr, g0.conj()))
-
-    if propagator is None:
-        propagator = make_tdvp_propagator(
-            hamiltonian, k_exp=k_exp, krylov_dim=krylov_dim, expander=expander,
-        )
-    site_dims = tuple(tuple(int(g.shape[-1]) for _ in range(int(g.shape[0]))) for g in raw_gates)
+    vac_frames = comb.vacuum_frames(leg_metrics, mode_counts, adjoint)
+    site_dims = tuple((g.shape[-1],) * g.shape[0] for g in raw_gates)
     g_bundles = guide['bundles'] if guide is not None else None
     g_back = guide['back_bundle'] if guide is not None else None
     dt_signed = -step_fs if adjoint else step_fs
 
     with_backbone = backbone_bt and n_sites > 1
-    terms = [([], []) if m > 0 else None for m in mode_counts]
-    root_terms = [[] for _ in range(n_sites)] if with_backbone else None
     def _prep_obs_net(obs):
         if isinstance(obs, (jnp.ndarray, np.ndarray)):
             mat = jnp.asarray(obs, dtype=jnp.complex128)
@@ -1483,132 +1488,45 @@ def build_future(
 
     init_nets = [_prep_obs_net(obs) for obs in observables]
 
-    site_idx = [jnp.asarray(s, dtype=jnp.int64) for s in range(n_sites)]
     has_bath = any(m > 0 for m in mode_counts)
     states = []
     for net0 in init_nets:
         arms = [
-            arm_ops.initial_arms((site_dims[s],), 1, init_vec=init_vecs[s], bond=dual_arm_rank)[0]
+            arm_ops.product_arm(site_dims[s], init_vecs[s], dual_arm_rank)
             for s in range(n_sites)
         ]
         arm_dims = [a[0].shape[0] if len(a) > 0 else 1 for a in arms]
         roots = canonicalize(net0, cap=dual_back_rank, exact='e0', arm_dims=arm_dims)
         if has_bath:
             # Opening Strang half-step aligns backward/pilot lags with the forward staggered cut boundary.
-            roots = propagator(roots, 0.5 * dt_signed, 0, dual_back_rank, exact='e0')
-        arm_transfers = (
-            [arm_ops.bundle_overlap(
-                g_bundles[s][0] if (g_bundles is not None and g_bundles[s] is not None) else None,
-                arms[s], a_dim=next(iter(roots[s].values())).shape[1],
-            ) for s in range(n_sites)]
-            if g_back is not None else None
-        )
+            roots = step(roots, arms, 0.5 * dt_signed, 0, dual_back_rank, exact='e0')
+        arm_transfers = comb.initial_overlaps(guide, arms)
         states.append([roots, arms, arm_transfers])
 
-    used = 0
-    if states:
-        lag_mems = []
-        for lag in range(max_lags):
-            lag_mem = 0.0
-            for st in states:
-                roots, arms, arm_transfers = st
-                for site in range(n_sites):
-                    if site:
-                        roots[site - 1], roots[site] = shift_right(
-                            roots[site - 1], roots[site], exact='e0', prefix_sites=site_idx[site],
-                        )
-                    if mode_counts[site] == 0:
-                        continue
-                    b_s, h_s = g_bundles[site] if (g_bundles is not None and g_bundles[site] is not None) else (None, None)
-                    roots[site], arms[site], tr, _ = update_arm(
-                        roots[site], arms[site], step_gates[site], dual_arm_rank,
-                        bundle=b_s, heads=h_s, exact=arm_exacts[site],
-                        pad_arm=True, metric=(None if adjoint else leg_metrics[site]),
-                    )
-                    if arm_transfers is not None and b_s is not None:
-                        arm_transfers[site] = tr
-                roots = propagator(
-                    roots, dt_signed, n_sites - 1, dual_back_rank,
-                    exact='e0', back_bundle=g_back, arm_transfers=arm_transfers,
-                )
-                st[0] = roots
-                snap_roots = (
-                    strip_global_identity(roots, arms, init_vecs)
-                    if (with_backbone and adjoint) else roots
-                )
-                grams = root_grams(roots, dual_arm_rank)
-                for site in range(n_sites):
-                    if mode_counts[site] > 0:
-                        padded = bt.pad_chain(arms[site], dual_arm_rank)
-                        if stop_tol > 0.0:
-                            v_u = arm_ops.contract_arm(arms[site], vac_rows[site])
-                            g_s = grams[site]
-                            tot_n2 = float(jnp.sum(jnp.diagonal(g_s)))
-                            u_n2 = float(jnp.vdot(v_u, g_s[:v_u.shape[0], :v_u.shape[0]] @ v_u).real)
-                            lag_mem += max(tot_n2 - u_n2, 0.0)
-                        terms[site][0].append(padded)
-                        terms[site][1].append(grams[site])
-                    if with_backbone:
-                        root_terms[site].append(snap_roots[site])
-            used = lag + 1
-            if stop_tol > 0.0:
-                lag_mems.append(lag_mem)
-                if bt.should_stop_lags(lag_mems, stop_tol):
-                    break
-    lags_used = [used] * len(init_nets)
 
-    bundles = []
-    back_bundle = None
-    bond_dims = None
-    if with_backbone:
-        bond_dims = [{0: 1}] + [{} for _ in range(n_sites - 1)] + [{3: 1}]
-        for site in range(n_sites - 1):
-            for r_t in root_terms[site]:
-                for (_, r), v in r_t.items():
-                    bond_dims[site + 1][r] = max(bond_dims[site + 1].get(r, 0), v.shape[2])
-    proj_roots = [] if with_backbone else None
+    def advance(roots, arms, arm_transfers):
+        sweep_arms(roots, arms, step_gates, arm_transfers, g_bundles, dual_arm_rank,
+                   'e0', arm_exacts, None if adjoint else leg_metrics)
+        roots = step(
+            roots, arms, dt_signed, n_sites - 1, dual_back_rank,
+            exact='e0', back_bundle=g_back, arm_transfers=arm_transfers,
+        )
+        grams = root_grams(roots, dual_arm_rank)
+        signal = comb.memory_weight(arms, grams, vac_frames) if stop_tol > 0 else 0.
+        return (roots, arms, arm_transfers), grams, signal
 
-    for site in range(n_sites):
-        m = mode_counts[site]
-        if m == 0:
-            bundles.append(None)
-            arm_overlap = None
-        else:
-            padded_list, gram_list = terms[site]
-            tensors, factors, arm_overlap = bt.compress_chain(
-                jnp.stack(padded_list, axis=1),
-                jnp.stack(gram_list),
-                bundle_rank,
-                seed=seed + site,
-                metric=leg_metrics[site],
-                adjoint_guide=not adjoint,
-            )
-            terms[site] = None
-            bundles.append((
-                tuple(tensors[k] for k in range(m - 1)) + (tensors[-1][:, :, :1],),
-                tuple(factors[k] for k in range(m)),
-            ))
-        if with_backbone:
-            projected = [
-                _pad_and_project_root(r_t, (None if arm_overlap is None else arm_overlap[t]), bond_dims[site], bond_dims[site + 1])
-                for t, r_t in enumerate(root_terms[site])
-            ]
-            root_terms[site] = None
-            proj_roots.append({
-                k: jnp.stack([item[k] for item in projected], axis=0)
-                for k in projected[0]
-            })
-    if with_backbone:
-        back_bundle = compress_backbone(proj_roots, backbone_bundle_rank, seed=seed)
-
-    eff_rank = max((b[0][0].shape[0] for b in bundles if b is not None), default=None)
-    info = dict(
-        basis=basis,
-        observables=len(init_nets),
-        lags_used=lags_used,
-        bundle_rank=eff_rank,
-        backbone_bt=with_backbone,
-        backbone_bundle_rank=backbone_bundle_rank if with_backbone else None,
-        bundle_terms_per_site=sum(lags_used),
+    samples = training.trajectories(states, advance, max_lags=max_lags, stop_tol=stop_tol)
+    guide = comb.fit_samples(
+        samples, n_sites, bundle_rank, lambda roots, overlaps: compress_backbone(
+            comb.project_sectors(roots, overlaps), backbone_bundle_rank, seed),
+        arm_bt=has_bath, backbone_bt=with_backbone, metrics=leg_metrics, primal=not adjoint, seed=seed,
+        strip=partial(strip_global_identity, id_vecs=init_vecs) if adjoint else None,
     )
-    return dict(bundles=(bundles if any(b is not None for b in bundles) else None), back_bundle=back_bundle, info=info)
+    guide['frame'] = ('single-exciton', basis, site_dims, tuple(leg_metrics))
+    used = guide['sample_count'] // len(init_nets)
+    lags_used = [used] * len(init_nets)
+    guide['info'] = dict(basis=basis, observables=len(init_nets), lags_used=lags_used,
+                         arm_bt=has_bath, bundle_rank=guide['bundle_rank'], backbone_bt=with_backbone,
+                         backbone_bundle_rank=backbone_bundle_rank if with_backbone else None,
+                         bundle_terms_per_site=sum(lags_used))
+    return guide

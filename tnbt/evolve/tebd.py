@@ -6,8 +6,6 @@ local phase/pair-swap and canonicalization hooks into `make_swap_propagator`.
 import jax
 import jax.numpy as jnp
 
-jax.config.update('jax_enable_x64', True)
-
 
 def odd_even_swap_schedule(n):
     """Return `n` odd-even adjacent-pair layers reversing `(0..n-1)` so every pair meets once."""

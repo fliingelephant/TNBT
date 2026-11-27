@@ -1,0 +1,217 @@
+"""Physical cut and input contracts from the TNBT release review."""
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from tnbt import bath, bt, solve, solve_manybody
+from tnbt.tn import comb_1ex, comb_pauli
+
+
+def test_pauli_primal_arm_marginal_uses_hilbert_schmidt_metric():
+    a = comb_pauli.pauli_alpha(2)
+    left = jnp.zeros((1, 4, 2, 2)).at[0, 0, 0, 0].set(1).at[0, 3, 1, 1].set(a)
+    right = jnp.zeros((2, 4, 1, 1)).at[0, 0, 0, 0].set(1).at[1, 3, 0, 0].set(a)
+    grams, _ = comb_pauli.root_grams((left, right), 2, primal=True)
+    np.testing.assert_allclose(grams[0], np.eye(2) / 4, atol=1e-15)
+
+
+def test_cached_guide_matches_target_geometry_and_controls():
+    h = np.diag([0., 10.])
+    b = dict(freq=[230.], rate=[20.], hr=[0.22], temp=[0.])
+    case = dict(hamiltonian=h, rho0=np.eye(2)/2, bath=b, dt_out=4., t_max=4.)
+    params = [bath.bath_parameters(bath.normalize_bath(b, 2)[0][0])]
+    observables = [np.diag([1., -1.])]
+    kw = dict(step_fs=4., degree=2, arm_rank=2, back_rank=2, k_exp=0)
+    weights = dict(max_lags=1, dual_arm_rank=2, dual_back_rank=2, bundle_rank=2, backbone_bundle_rank=2)
+    metrics = bath.metric('bargmann', params, True, 2, n_sites=2)
+    gates = bath.step_gates('bargmann', params, True, 4., 2, n_sites=2, adjoint=True, metrics=metrics)
+    step = comb_1ex.bind_backbone(comb_1ex.make_tdvp_propagator(h, k_exp=0))
+    guide = comb_1ex.build_future(gates, metrics, step, 4., observables=observables, **weights)
+    reference = solve(case, observables=observables, **kw, **weights)[1]
+    np.testing.assert_allclose(solve(case, future_metric=guide, **kw)[1], reference, atol=1e-14)
+    with pytest.raises(ValueError, match='future_metric'):
+        solve(case, future_metric=guide, observability='none', **kw)
+    with pytest.raises(ValueError, match='dimensions'):
+        solve(case, future_metric=guide, **(kw | {'degree': 3}))
+    mpo = comb_pauli.build_ising_mpo(2, 0., 0.)
+    with pytest.raises(ValueError, match='future_metric'):
+        solve_manybody(mpo, mpo, comb_pauli.all_excited_roots(2), 0., 1., future_metric=guide, observability='trace_only')
+
+
+def test_custom_gates_preserve_rephased_hermitian_coordinates():
+    b = dict(freq=[230.], rate=[20.], hr=[.22], temp=[0.])
+    params = [bath.bath_parameters(bath.normalize_bath(b, 2)[0][0])]
+    g = bath.step_gates('bargmann', params, True, 8., 1, n_sites=2)[0]
+    s = jnp.diag(jnp.array([1., 1j, 1.]))
+    inv = s.conj().T
+    case = dict(hamiltonian=np.array([[0.,60.],[60.,95.]]), rho0=np.full((2,2),.5),
+                bath=b, dt_out=8., t_max=16.)
+    kw = dict(observability='none', step_fs=8., degree=1, back_rank=8, arm_rank=8, k_exp=0)
+    native = solve(case, **kw)[1]
+    changed = solve(case, custom_gates=(inv @ g @ s, None), custom_metric=(s, inv), **kw)[1]
+    np.testing.assert_allclose(changed, native, atol=1e-13, rtol=0)
+    with pytest.raises(ValueError, match='Fock'):
+        solve(case | {'bath': None}, basis='fock', custom_gates=(g, None), **kw)
+
+
+def test_compiled_infeasible_constraints_fail_at_public_cut():
+    def truncate(m, exact):
+        return bt.cut(m, cap=1, exact=exact)
+    with pytest.raises((ValueError, jax.errors.JaxRuntimeError), match='independent exact constraints'):
+        jax.block_until_ready(jax.jit(truncate)(jnp.eye(3), jnp.eye(3)[:2]))
+
+
+def test_weighted_cut_at_a_three_branch_center():
+    """A three-leaf tree supplies its physical cut directly to BT."""
+    rng = np.random.default_rng(19)
+    leaves = [np.linalg.qr(rng.normal(size=(d + 2, d)))[0] for d in (5, 3, 2)]
+    center = rng.normal(size=(5, 3, 2))
+    channels = rng.normal(size=(3, 7))
+    trace = rng.normal(size=7)
+    matrix = center.reshape(5, 6).T
+    a, b, c = leaves
+    weight = channels @ a
+    exact = a.T @ trace
+    left, right = bt.cut(matrix, cap=2, exact=exact, weight=weight)
+    reduced = np.asarray(left @ right).T.reshape(center.shape)
+    error = np.einsum('pa,qb,rc,abc->pqr', a, b, c, center - reduced)
+    np.testing.assert_allclose(np.einsum('p,pqr->qr', trace, error), 0., atol=1e-13)
+
+    # The protected row consumes one direction. The remaining optimum is
+    # the rank-one approximation of the weighted perpendicular block.
+    unit = exact / np.linalg.norm(exact)
+    residual = matrix - np.outer(matrix @ unit, unit)
+    sigma = np.linalg.svd(residual @ weight.T, compute_uv=False)
+    observed = np.einsum('kp,pqr->kqr', channels, error)
+    np.testing.assert_allclose(np.linalg.norm(observed), np.linalg.norm(sigma[1:]), rtol=1e-13)
+
+
+def test_backbone_only_guide_transports_the_actual_bath_overlap():
+    from tnbt.tn import comb
+    r0 = jnp.zeros((1, 4, 1, 1)).at[0, 0, 0, 0].set(1.)
+    r1 = jnp.zeros((1, 4, 2, 1)).at[0, 1, 0, 0].set(1.)
+    # The same physical bath vector in two virtual gauges.
+    traces = []
+    for perm in ([0, 1], [1, 0]):
+        indices = jnp.asarray(perm)
+        roots = (r0, r1[:, :, indices, :])
+        arms = ((), (jnp.eye(2)[indices, :, None],))
+        grams, _ = comb_pauli.root_grams(roots, 2)
+        guide = comb.fit_samples(
+            [((roots, arms), grams)], 2, 2,
+            lambda samples, overlaps: comb_pauli._project_and_compress_backbone(
+                samples, overlaps, 2, 2, 0, False),
+            arm_bt=False, backbone_bt=True,
+        )
+        assert guide['bundles'] is None
+        transfer = comb.initial_overlaps(guide, arms)[1]
+        tensors, heads = guide['back_bundle']
+        _, weight = comb_pauli._backbone_step_prep(tensors[1], heads[1], transfer, jnp.ones((1, 1)))
+        traces.append(np.linalg.norm(weight @ roots[1].reshape(-1)))
+    assert traces[0] > 0.
+    np.testing.assert_allclose(traces[1], traces[0], atol=1e-14)
+
+
+def test_complex_trace_covector_is_evaluated_in_its_physical_frame():
+    """A rank-one arm split and both unweighted readouts preserve tᴴ c."""
+    from tnbt.tn import arm
+
+    s = jnp.diag(jnp.array([1., 1j]))
+    inv = s.conj().T
+    physical_trace = jnp.ones(2) / jnp.sqrt(2.)
+    trace = s.conj().T @ physical_trace
+    center = jnp.diag(jnp.array([2., 1.], dtype=s.dtype))
+    core = inv.T[:, :, None]
+    packed = jnp.pad(core[None], ((0, 0), (0, 0), (0, 0), (0, 1)))
+    gates = jnp.broadcast_to(jnp.eye(2, dtype=s.dtype), (1, 4, 2, 2))
+    centers, reduced, _, log_tau = arm.advance_gaussian_arm(
+        (center,), packed, gates, (0,), cap=1, exact=trace,
+        metric=bt.LocalMetric(s, inv, trace_vec=trace), hermitian=False,
+    )
+    expected = center @ physical_trace
+    actual = centers[0] @ reduced[0, :, :, 0] @ trace.conj()
+    np.testing.assert_allclose(actual, expected, rtol=0., atol=1e-14)
+    np.testing.assert_allclose(centers[0][:, 0] * jnp.exp(log_tau), expected, rtol=0., atol=1e-14)
+
+    roots = [{(0, 3): jnp.diag(center).reshape(1, 2, 1)}]
+    frame = comb_1ex.output_frame(roots, [(core,)], [trace])
+    pauli = jnp.zeros((1, 4, 2, 1), dtype=s.dtype).at[0, 0, :, 0].set(jnp.diag(center))
+    reduced_pauli = comb_pauli.reduced_frame([pauli], [(core,)], [(trace,)])
+    np.testing.assert_allclose(frame[0][0, 3][0, 0], expected.sum(), rtol=0., atol=1e-14)
+    np.testing.assert_allclose(reduced_pauli[0][0, 0, 0], expected.sum(), rtol=0., atol=1e-14)
+
+
+def test_fixed_signature_expander_preserves_physical_and_weighted_cuts():
+    """Extension hooks can delegate complete sectors and budgeted returns to the adapter."""
+    from functools import partial, wraps
+
+    h = np.array([[0., 65., 10.], [65., 115., -30.], [10., -30., 40.]])
+    v = np.array([1., 2j, -1.]) / np.sqrt(6.)
+    case = dict(hamiltonian=h, rho0=np.outer(v, v.conj()), dt_out=4., t_max=8.,
+                bath=dict(freq=[170.], rate=[19.], hr=[.12], temp=[80.]))
+    options = dict(step_fs=4., degree=3, arm_rank=2, back_rank=2, observability='full',
+                   observables=[np.diag([1., 0., -1.])], max_lags=2, stop_tol=0.,
+                   dual_arm_rank=2, dual_back_rank=2, bundle_rank=2, backbone_bundle_rank=2)
+    calls, returns = [], []
+
+    def fixed(left, right, w_l, w_r, el, er, cap, extra, prefix, *, exact):
+        calls.append(extra)
+        return comb_1ex.split_right(left, exact=exact, prefix_sites=prefix)
+
+    @wraps(fixed)
+    def delegated(*args, **kwargs):
+        return fixed(*args, **kwargs)
+
+    def explicit(left, right, w_l, w_r, el, er, cap, extra, prefix, *, exact, full, selected=None):
+        if selected is not None:
+            returns.append(1)
+            return selected
+        return comb_1ex.split_right(left, exact=exact, prefix_sites=prefix, full=full, budget=cap)
+
+    _, actual, _ = solve(case, expander=partial(delegated), **options)
+    _, expected, info = solve(case, expander=explicit, **options)
+    assert calls and returns and info['backbone_bt']
+    np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=0)
+
+
+def test_tdvp_startup_is_invariant_under_backbone_padding():
+    mpo = comb_pauli.build_ising_mpo(3, .8, 1., h_z=.2)
+    compact = comb_pauli.canonicalize(comb_pauli.all_polarized_roots(3), exact=None)
+    padded = [
+        jnp.pad(a, ((0, 2 if i else 0), (0, 0), (0, 0), (0, 2 if i < 2 else 0)))
+        for i, a in enumerate(compact)
+    ]
+
+    def state(roots):
+        evolved = comb_pauli.apply_tdvp(roots, mpo, .25, 0, cap=3, k_exp=2, krylov_dim=8, exact=None)
+        a, b, c = comb_pauli.vacuum_frame(evolved)
+        return jnp.einsum('pa,aqb,br->pqr', a[0], b, c[..., 0])
+
+    np.testing.assert_allclose(state(compact), state(padded), atol=1e-12, rtol=0)
+
+
+def test_fractional_readout_uses_the_same_trace_as_a_full_step():
+    b = dict(freq=[200.], rate=[15.], hr=[0.], temp=[0.])
+    rho = np.full((2, 2), .5)
+    case = dict(hamiltonian=np.zeros((2, 2)), rho0=rho, bath=b, dt_out=1., t_max=2.)
+    eye = jnp.eye(3)
+    metric = bt.LocalMetric(eye / 2, eye * 2, eye[0] / 2, eye[0] * 2)
+    _, trajectory, _ = solve(case, degree=1, step_fs=2., observability='none', custom_metric=metric)
+    np.testing.assert_allclose(trajectory, np.broadcast_to(rho, trajectory.shape), rtol=0., atol=1e-14)
+
+
+def test_closed_optical_evolution_has_no_arm_support_buffer():
+    from tnbt import linear_absorption, solve_2des
+    h = np.array([[0., 50.], [50., 120.]])
+    mu = np.array([1., .1])
+    empty = dict(freq=[], rate=[], hr=[], temp=[])
+    options = dict(frame_freq=0., observability='trace_only')
+    t, corr, _ = linear_absorption(h, None, mu, 2, 4., **options)
+    energies, orbitals = np.linalg.eigh(h * bath.CM_TO_RAD_FS)
+    expected = np.exp(-1j * t[:, None] * energies) @ abs(orbitals.T @ mu)**2
+    np.testing.assert_allclose(corr, expected, atol=1e-12, rtol=0.)
+    a = solve_2des(h, empty, mu, 1, 1, 1, 4., **options)[3]
+    b = solve_2des(h, None, mu, 1, 1, 1, 4., **options)[3]
+    for path in a:
+        np.testing.assert_allclose(a[path], b[path], atol=1e-14, rtol=0.)

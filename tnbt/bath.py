@@ -1,6 +1,6 @@
 """Bath physical models, local mode bases, Gaussian gates, and coupled-bath MPOs.
 
-Every bath representation produces local mode operators plus a `bt.LocalMetric`
+Every bath representation produces local mode operators plus a `LocalMetric`
 so BT handles Bargmann, orthonormal IdTr Fock, Wigner-Hermite, paired Brownian,
 and coupled bosonic MPOs identically.
 """
@@ -12,9 +12,7 @@ import numpy as np
 from jax import lax
 from jax.scipy.linalg import expm
 
-from tnbt import bt
-
-jax.config.update('jax_enable_x64', True)
+from tnbt.basis import LocalMetric, evaluation_rows, dual_map, normalized_maps, physical_operator
 
 CM_TO_RAD_FS = 1.8836515661233488e-4
 KB_CM_PER_K = 0.6950348
@@ -22,7 +20,9 @@ _BATH_KEYS = ('freq', 'rate', 'hr', 'temp')
 
 
 def normalize_bath(bath, n_sites):
-    """Normalize shared or per-site bath specs into `(raw_list, shared)`."""
+    """Normalize a bath declaration. An absent bath has zero modes at every site."""
+    if bath is None:
+        return [jnp.empty((len(_BATH_KEYS), 0), dtype=jnp.float64)], True
     if isinstance(bath, dict):
         arrays = [np.asarray(bath[key], dtype=np.float64) for key in _BATH_KEYS]
         if arrays[0].ndim == 1:
@@ -44,9 +44,8 @@ def bath_parameters(raw):
     freq, rate, hr, temp = raw[0], raw[1], raw[2], raw[3]
     positive = temp > 0.0
     beta_w = freq / (KB_CM_PER_K * jnp.where(positive, temp, 1.0))
-    active = positive & (beta_w < 700.0)
-    safe_x = jnp.where(active, beta_w, 1.0)
-    occupation = jnp.where(active, jnp.reciprocal(jnp.expm1(safe_x)), 0.0)
+    x = jnp.where(positive, beta_w, 1.0)
+    occupation = jnp.where(positive, -jnp.exp(-x) / jnp.expm1(-x), 0.0)
     coupling = freq * jnp.sqrt(hr)
     width = jnp.sqrt(2.0 * occupation + 1.0)
     return jnp.stack((freq, rate, coupling, width), axis=-1)
@@ -60,7 +59,8 @@ def _exp_phi12(lam, dt):
     """Singularity-free `(exp(lam*dt), dt*phi1(lam*dt), dt^2*phi2(lam*dt))` for real or complex `lam`."""
     z = lam * dt
     ez = jnp.exp(z)
-    small = jnp.abs(z) < 1e-4
+    # Balance cancellation in expm1(z) − z with the fourth-order series remainder.
+    small = jnp.abs(z) < (720 * jnp.finfo(z.dtype).eps) ** (1 / 6)
     safe_z = jnp.where(small, 1.0, z)
     expm1_z = jnp.expm1(z)
     p1 = jnp.where(small, 1.0 + z * (0.5 + z * (1.0 / 6.0 + z * (1.0 / 24.0 + z / 120.0))), expm1_z / safe_z)
@@ -381,36 +381,116 @@ def gate_fn_for(basis):
     raise ValueError(f"basis must be 'bargmann', 'wh', or 'fock', got {basis!r}.")
 
 
+@partial(jax.jit, static_argnames=('basis', 'degree'))
+def readout_rows(basis, parameters, offsets, degree, metric=None):
+    """Evaluate the declared bath trace after each fractional coherence step."""
+    gate, native_rows = gate_fn_for(basis)
+    if metric is None:
+        return native_rows(parameters, offsets, degree)
+    row = evaluation_rows(metric.trace_vec)
+
+    def propagate(offset):
+        coherence = gate(parameters, offset, degree)[:, 1]
+        return coherence[:, 0, :] if row is None else (row[..., None, :] @ coherence)[..., 0, :]
+
+    return lax.map(propagate, offsets)
+
+
 def local_dim(basis, degree):
     """Single-mode local dimension for `basis` and `degree`."""
     return degree * degree if basis == 'fock' else (degree + 1) * (degree + 2) // 2
 
 
 def metric(basis, site_params, shared_bath, degree, *, n_sites=None, custom_metric=None):
-    """Return per-site `bt.LocalMetric` list for any Gaussian bath basis or custom transform."""
+    """Return per-site `LocalMetric` list for any Gaussian bath basis or custom transform."""
     if n_sites is None:
         n_sites = len(site_params)
     if custom_metric is not None:
-        if isinstance(custom_metric, bt.LocalMetric):
-            return [custom_metric] * n_sites
-        if isinstance(custom_metric, tuple) and len(custom_metric) == 2 and isinstance(custom_metric[0], (jnp.ndarray, np.ndarray)):
-            s_arg, si_arg = jnp.asarray(custom_metric[0]), jnp.asarray(custom_metric[1])
-            return [bt.LocalMetric(to_ortho=s_arg, from_ortho=si_arg)] * n_sites
-        return list(custom_metric)
+        if isinstance(custom_metric, LocalMetric):
+            metrics = [custom_metric] * n_sites
+        elif isinstance(custom_metric, tuple) and len(custom_metric) == 2 and isinstance(custom_metric[0], (jnp.ndarray, np.ndarray)):
+            metrics = [LocalMetric(jnp.asarray(custom_metric[0]), jnp.asarray(custom_metric[1]))] * n_sites
+        else:
+            metrics = list(custom_metric)
+        if len(metrics) != n_sites:
+            raise ValueError(f'Expected one local metric for each of {n_sites} sites.')
+        if basis == 'fock' and site_params is None and any(m.init_vec is None or m.trace_vec is None for m in metrics):
+            raise ValueError('Custom Fock gates without matching bath modes require explicit initial and trace vectors.')
+        return metrics
     if basis == 'wh':
         if degree % 2 != 0:
             raise ValueError(f"basis='wh' requires an even degree for exact trace preservation, got {degree}.")
-        return [bt.LocalMetric(trace_vec=wh_trace_vector(degree))] * n_sites
+        return [LocalMetric(trace_vec=wh_trace_vector(degree))] * n_sites
     if basis == 'fock':
         if site_params is None:
-            return [bt.LocalMetric()] * n_sites
+            raise ValueError("Custom Fock gates require initial and trace vectors in custom_metric "
+                             "when their mode counts differ from the declared bath.")
         if shared_bath:
             v0, t0 = _fock_thermal_vecs(site_params[0], degree)
-            return [bt.LocalMetric(trace_vec=t0, init_vec=v0)] * n_sites
-        return [bt.LocalMetric(trace_vec=t, init_vec=v) for v, t in (_fock_thermal_vecs(p, degree) for p in site_params)]
+            return [LocalMetric(trace_vec=t0, init_vec=v0)] * n_sites
+        return [LocalMetric(trace_vec=t, init_vec=v) for v, t in (_fock_thermal_vecs(p, degree) for p in site_params)]
     if basis == 'bargmann':
-        return [bt.LocalMetric()] * n_sites
+        return [LocalMetric()] * n_sites
     raise ValueError(f"basis must be 'bargmann', 'wh', or 'fock', got {basis!r}.")
+
+
+def prepare_hermitian_gates(custom_gates, leg_metrics, n_sites):
+    """Express custom gates and both boundaries in the physical Hermitian frame.
+
+    Population branches are real there. Coherence branches form a conjugate
+    pair. Verify these identities before a Hermitian comb packs either branch.
+    """
+    if custom_gates is None:
+        return None, leg_metrics
+    forward = custom_gates[0]
+    backward = custom_gates[1] if len(custom_gates) > 1 else None
+    if isinstance(forward, (np.ndarray, jax.Array)):
+        forward = [forward] * n_sites
+    if backward is None or isinstance(backward, (np.ndarray, jax.Array)):
+        backward = [backward] * n_sites
+    prepared = {}
+    sites = []
+    for gate, adjoint, metric in zip(forward, backward, leg_metrics, strict=True):
+        key = (id(gate), id(adjoint), id(metric))
+        if key not in prepared:
+            op = physical_operator(jnp.asarray(gate), metric)
+            dual = (op.conj().swapaxes(-1, -2) if adjoint is None or not metric.is_ortho
+                    else jnp.asarray(adjoint))
+            for branches in (op, dual):
+                if branches.ndim != 4 or branches.shape[1] != 4 or branches.shape[2] != branches.shape[3]:
+                    raise ValueError('Custom gates need shape (modes, 4, dimension, dimension).')
+                norms = jnp.linalg.norm(branches, axis=(-2, -1))
+                defects = jnp.stack((jnp.linalg.norm(branches[:, 0].imag, axis=(-2, -1)),
+                                     jnp.linalg.norm(branches[:, 3].imag, axis=(-2, -1)),
+                                     jnp.linalg.norm(branches[:, 1] - branches[:, 2].conj(), axis=(-2, -1))), axis=-1)
+                scale = jnp.stack((norms[:, 0], norms[:, 3], norms[:, 1] + norms[:, 2]), axis=-1)
+                if bool(jnp.any(defects > branches.shape[-1] * jnp.finfo(branches.dtype).eps * scale)):
+                    raise ValueError('Custom gates must preserve Hermiticity in the physical frame specified by custom_metric.')
+            s, inv = normalized_maps(metric, op.shape[0])
+            seed, trace = metric.init_vec, metric.trace_vec
+            if s is not None:
+                seed = s[..., :, 0] if seed is None else (s @ seed[..., None])[..., 0]
+                inv_h = inv.conj().swapaxes(-1, -2)
+                trace = inv_h[..., :, 0] if trace is None else (inv_h @ trace[..., None])[..., 0]
+            elif seed is not None:
+                # The coordinates have scalar freedom even when S is the identity.
+                norm = jnp.linalg.norm(seed, axis=-1, keepdims=True)
+                seed = seed / norm
+                if trace is None:
+                    trace = jnp.zeros(seed.shape[-1], dtype=seed.dtype).at[0].set(1)
+                trace = trace * norm
+            for v in (seed, trace):
+                if v is not None and bool(jnp.any(
+                    jnp.linalg.norm(v.imag, axis=-1) >
+                    v.shape[-1] * jnp.finfo(v.dtype).eps * jnp.linalg.norm(v, axis=-1)
+                )):
+                    raise ValueError('Custom bath boundaries must be Hermitian in the physical frame.')
+            metric_out = LocalMetric(trace_vec=None if trace is None else trace.real,
+                                     init_vec=None if seed is None else seed.real)
+            prepared[key] = op, dual, metric_out
+        sites.append(prepared[key])
+    gates, adjoints, metrics = zip(*sites)
+    return (gates, adjoints), metrics
 
 
 def step_gates(
@@ -433,7 +513,7 @@ def step_gates(
                     ([jnp.asarray(cg_adj)] * n_sites
                      if isinstance(cg_adj, (jnp.ndarray, np.ndarray)) else [jnp.asarray(g) for g in cg_adj]))
         return [
-            bt.dual_map(fwd_list[s], metrics[s]) if (not metrics[s].is_ortho or adj_list is None) else adj_list[s]
+            dual_map(fwd_list[s], metrics[s]) if (not metrics[s].is_ortho or adj_list is None) else adj_list[s]
             for s in range(n_sites)
         ]
     gate_fn, _ = gate_fn_for(basis)
@@ -441,7 +521,7 @@ def step_gates(
 
     def _one(params, lm):
         if adjoint:
-            return (bt.dual_map(gate_fn(params, step_arr, degree, adjoint=False), lm)
+            return (dual_map(gate_fn(params, step_arr, degree, adjoint=False), lm)
                     if not lm.is_ortho else gate_fn(params, step_arr, degree, adjoint=True))
         return gate_fn(params, step_arr, degree, adjoint=False)
 
@@ -453,7 +533,7 @@ def step_gates(
             g0 = gate_fn(site_params[0], step_arr, degree, adjoint=True)
             return [g0] * n_sites
         g0_fwd = gate_fn(site_params[0], step_arr, degree, adjoint=False)
-        return [bt.dual_map(g0_fwd, lm) for lm in metrics]
+        return [dual_map(g0_fwd, lm) for lm in metrics]
     return [_one(site_params[s], metrics[s]) for s in range(n_sites)]
 
 
@@ -474,18 +554,19 @@ def brownian_pair_gate(freq, damp, a, b, c, d_cos, dt, degree=6,
         t_m = 0.5 * np.array([[ep + em, ep - em], [ep - em, ep + em]], dtype=np.float64)
         i1_m = 0.5 * np.array([[i1p + i1m, i1p - i1m], [i1p - i1m, i1p + i1m]], dtype=np.float64)
         i2_m = 0.5 * np.array([[i2p + i2m, i2p - i2m], [i2p - i2m, i2p + i2m]], dtype=np.float64)
-        s_a = float(np.sqrt(2.0 * max(abs(a), abs(b), abs(c), abs(d_cos), 1e-12)))
+        s_a = float(np.sqrt(2.0 * max(abs(a), abs(b), abs(c), abs(d_cos))))
     else:
         ints = np.asarray(integrals(jnp.asarray(freq_f), jnp.asarray(damp_f), jnp.asarray(dt_f)))
         t_m, i1_m, i2_m = ints[0], ints[1], ints[2]
-        s_a = float(np.sqrt(2.0 * max(abs(a), np.hypot(a, b), abs(c), abs(d_cos), 1e-12)))
+        s_a = float(np.sqrt(2.0 * max(np.hypot(a, b), abs(c), abs(d_cos))))
+    inv_scale = 1.0 / s_a if s_a else 0.0
     t_j = jnp.asarray(t_m, dtype=jnp.float64)
     sign_h = -1.0 if hyperbolic else 1.0
     gates = {}
     for q, (sk, sb) in [(0, (s0, s0)), (1, (s0, s1)), (2, (s1, s0)), (3, (s1, s1))]:
         ar = np.array([1j * s_a * (sb - sk), 0.0], dtype=np.complex128)
-        br = np.array([(-1j * a * (sk - sb) + d_cos * (sk + sb)) / s_a,
-                       sign_h * (1j * b * (sk - sb) + c * (sk + sb)) / s_a], dtype=np.complex128)
+        br = np.array([(-1j * a * (sk - sb) + d_cos * (sk + sb)) * inv_scale,
+                       sign_h * (1j * b * (sk - sb) + c * (sk + sb)) * inv_scale], dtype=np.complex128)
         if q in (0, 3):
             br, ar = br.real, ar.real
         disp = i1_m @ br
@@ -652,7 +733,7 @@ def _wh_mode_ops(degree, n_bar=0.0):
     )
 
 
-def build_coupled_mpos(omega, gamma, c, nfs, eig_vals=(0.0, 1.0), tol=1e-13,
+def build_coupled_mpos(omega, gamma, c, nfs, eig_vals=(0.0, 1.0), tol=None,
                        gamma_up=None, basis='fock', n_bars=None):
     """Build exact SVD-compressed conditional Liouville MPOs for coupled CPTP bosonic baths."""
     omega = np.asarray(omega, dtype=np.complex128)
@@ -705,7 +786,8 @@ def build_coupled_mpos(omega, gamma, c, nfs, eig_vals=(0.0, 1.0), tol=1e-13,
             term = -1j * (sk * x_l - sb * x_r)
             l_sb[q].append(term.real if q in (0, 3) else term)
 
-    cutoff = tol * max(float(np.linalg.norm(c_blocks)), 1e-30)
+    relative = 4 * m * np.finfo(c_blocks.dtype).eps if tol is None else tol
+    cutoff = relative * np.linalg.norm(c_blocks)
     tail = np.zeros((0, 4 * m), dtype=np.float64)
     transitions = []
     for j in range(m):

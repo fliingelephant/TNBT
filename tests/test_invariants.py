@@ -16,6 +16,7 @@ from tnbt import (
     solve_2des,
     solve_manybody,
 )
+from tnbt.tn import comb
 from tnbt.tn import arm as arm_ops, comb_1ex, comb_multi, comb_pauli
 
 jax.config.update('jax_enable_x64', True)
@@ -154,7 +155,7 @@ def test_1step_exact_adjoint_duality_comb_pauli_gaussian(basis, degree, n_subste
     # Forward full step: S_{sub_half}(dt/2) -> B(dt) -> S_{sub_half}(dt/2)
     rf = comb_pauli.apply_tdvp(rho0, mpo_f, 0.5 * dt, 0, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
     rf_t, af_t, _, lts_f = comb_pauli._arm_sweep_trace(
-        tuple(rf), tuple(af), None, mpo_f, gf, None, cap, cap, 8, (ex_f,) * n_sites, 'e0', False,
+        tuple(rf), tuple(af), None, gf, None, cap, (ex_f,) * n_sites, 'e0',
         alpha=alpha, leg_metrics=tuple(lms),
     )
     rf_end = comb_pauli.apply_tdvp(list(rf_t), mpo_f, 0.5 * dt, n_sites - 1, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
@@ -163,7 +164,7 @@ def test_1step_exact_adjoint_duality_comb_pauli_gaussian(basis, degree, n_subste
     # Backward full step: S^H_{sub_half}(dt/2) -> B^H(dt) -> S^H_{sub_half}(dt/2)
     rb = comb_pauli.apply_tdvp(obs0, mpo_a, 0.5 * dt, 0, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
     rb_t, ab_t, _, _ = comb_pauli._arm_sweep_trace(
-        tuple(rb), tuple(ab), None, mpo_a, gb, None, cap, cap, 8, (ex_b,) * n_sites, 'e0', False, alpha=1.0,
+        tuple(rb), tuple(ab), None, gb, None, cap, (ex_b,) * n_sites, 'e0', alpha=1.0,
     )
     rb_end = comb_pauli.apply_tdvp(list(rb_t), mpo_a, 0.5 * dt, n_sites - 1, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
 
@@ -246,9 +247,12 @@ def test_long_chain_m100_scale_invariance_di0_and_di1(basis, degree):
     h2 = jnp.asarray([[0.0, 70.0], [70.0, 120.0]], dtype=jnp.float64)
     rho0 = jnp.diag(jnp.asarray([1.0, 0.0], dtype=jnp.complex128))
 
+    step = comb_1ex.bind_backbone(comb_1ex.make_tdvp_propagator(h2))
+    metrics = bath.metric(basis, [params], True, degree, n_sites=2)
     for adjoint in (True, False):
+        gates = bath.step_gates(basis, [params], True, 4.0, degree, n_sites=2, adjoint=adjoint, metrics=metrics)
         fut = comb_1ex.build_future(
-            h2, [params], True, 4.0, degree=degree,
+            gates, metrics, step, 4.0,
             observables=(comb_1ex.shadow_observables(2, 1, seed=0) if adjoint else [comb_1ex.matrix_network(rho0)]),
             max_lags=3, stop_tol=0.0, dual_arm_rank=4, dual_back_rank=4, bundle_rank=4,
             basis=basis, adjoint=adjoint,
@@ -305,10 +309,13 @@ def test_pauli_global_identity_stripping_invariance():
     c_zz = comb_pauli.canonicalize(zz, cap=6, exact='e0')
     c_zz2 = comb_pauli.canonicalize(c_zz, cap=6, exact='e0')
     c_str = comb_pauli.canonicalize(stripped, cap=6, exact='e0')
-    for s in range(1, n_sites):
-        q1 = np.asarray(c_zz[s]).reshape(c_zz[s].shape[0], -1)
-        q2 = np.asarray(c_zz2[s]).reshape(c_zz2[s].shape[0], -1)
-        q3 = np.asarray(c_str[s]).reshape(c_str[s].shape[0], -1)
+    # Compare in the physical suffix basis. A local right bond can change gauge.
+    frames = [np.ones((1, 1)) for _ in range(3)]
+    for s in reversed(range(1, n_sites)):
+        for k, roots in enumerate((c_zz, c_zz2, c_str)):
+            core = np.asarray(roots[s])
+            frames[k] = (core @ frames[k]).reshape(core.shape[0], -1)
+        q1, q2, q3 = frames
         assert np.linalg.norm(q1.T @ q1 - q2.T @ q2) < 1e-14
         assert np.linalg.norm(q1.T @ q1 - q3.T @ q3) < 1e-14
 
@@ -317,9 +324,13 @@ def test_pauli_global_identity_stripping_invariance():
     r_step1 = comb_pauli.apply_tdvp(c_zz, mpo_a, 4.0, 0, 6, k_exp=0, exact='e0')
     r_step2 = comb_pauli.apply_tdvp(c_str, mpo_a, 4.0, 0, 6, k_exp=0, exact='e0')
     f1, f2 = comb_pauli.vacuum_frame(r_step1), comb_pauli.vacuum_frame(r_step2)
-    step_d2 = float(comb_pauli.inner_product_frames(f1, f1) + comb_pauli.inner_product_frames(f2, f2)
-                    - 2.0 * comb_pauli.inner_product_frames(f1, f2))
-    assert max(step_d2, 0.0) < 1e-26
+    def coefficients(frame):
+        state = frame[0][0]
+        for core in frame[1:]:
+            state = np.tensordot(state, core, axes=(-1, 0))
+        return state
+
+    assert np.linalg.norm(coefficients(f1) - coefficients(f2)) < 1e-13
     init = comb_pauli.all_excited_roots(n_sites)
     kw = dict(t_max=12.0, step=4.0, observe=comb_pauli.observe_superradiance,
               back_rank=4, observability='full', dual_back_rank=6, backbone_bundle_rank=6, max_lags=4)
@@ -594,7 +605,7 @@ def test_root_grams_exact_partial_trace_joint_excited_and_rotation():
     # 3. comb_multi: pure |1> x |1> arm state
     e1_c = e1.astype(jnp.complex128)
     r_multi = [{((0, 0), (1, 1)): e1_c}, {((1, 1), (1, 1)): e1_c}]
-    g_multi, _ = comb_multi._root_grams(r_multi, pad_bond=2)
+    g_multi = comb.sector_marginals(r_multi, 2, real=False)
     for s in range(2):
         assert float(jnp.max(jnp.abs(g_multi[s] - jnp.diag(jnp.asarray([0.0, 1.0]))))) < 1e-14
 
@@ -1192,7 +1203,10 @@ def test_coupling_graph_tebd_coupled_trace_fock_custom_gates_brownian_and_startu
     c_l = (0.5 * jnp.stack([e0_4, z_4], axis=1)).reshape(1, 4, 2)
     c_r = jnp.stack([e0_4, z_4]).reshape(2, 4, 1)
     zero_mpo = [jnp.zeros((1, 4, 4, 1)), eye4.reshape(1, 4, 4, 1)]
-    cores_c = arm_ops._tdvp2_branch([c_l, c_r], zero_mpo, (jnp.sqrt(2.0) * e0_4,) * 2, 0.0, cap=2, krylov_dim=3)
+    cores_c = arm_ops._tdvp2_branch(
+        [c_l, c_r], zero_mpo, (jnp.sqrt(2.0) * e0_4,) * 2, 0.0, cap=2, krylov_dim=3,
+        t_rights=(None, jnp.ones(1)), tr_rights=(None, None),
+    )
     coeffs_c = np.asarray(jnp.einsum('apb,bqc->pq', *cores_c))
     assert abs(2.0 * coeffs_c[0, 0] - 1.0) < 1e-14 and abs(2.0 * coeffs_c[3, 3] - 1.0) < 1e-14
 
@@ -1254,8 +1268,9 @@ def test_2des_gsb_arm_reortho_optical_horizon_and_magic_angle_reuse():
         terms_g = b_spy.call_args_list[0].args[0]
     for rs, arms in terms_g:
         pad_b = max(v.shape[1] for s in rs for v in s.values())
-        cur_g = np.asarray(comb_multi._root_grams(rs, pad_b)[0][0])
-        sib = np.asarray(comb_multi._arm_overlap(arms[1], arms[1]))
+        cur_g = np.asarray(comb.sector_marginals(rs, pad_b, real=False)[0])
+        sibling_width = next(iter(rs[1].values())).shape[1]
+        sib = np.asarray(comb_multi._arm_overlap(arms[1], arms[1]))[:sibling_width, :sibling_width]
         phys = np.zeros_like(cur_g)
         for (l, q), a in rs[0].items():
             for (q2, r), b in rs[1].items():
@@ -1292,6 +1307,15 @@ def test_2des_gsb_arm_reortho_optical_horizon_and_magic_angle_reuse():
         solve_2des(h_sw, b_empty, (x_v, x_v, x_v, y_v), 4, 0, 0, dt_sw, pathways=('R4',), dual_iters=1, **base_sw)
         p_calls = [c for c in c3.call_args_list if c.kwargs.get('adjoint_guide', False)]
         assert _wt(p_calls[0].args[0], (y_eg, arms_sw)) > 0.5
+
+    # In the detection interval the prepared x coherence moves entirely to y.
+    for budget in (0, 2):
+        with patch.object(comb_multi, 'build_observability_from_states', wraps=comb_multi.build_observability_from_states) as c4:
+            solve_2des(h_sw, b_empty, (x_v, x_v, x_v, y_v), 0, 0, 4, dt_sw,
+                       pathways=('R5',), dual_iters=1, t3_pilot_samples=budget, **base_sw)
+        primal = next(c.args[0] for c in c4.call_args_list if c.kwargs.get('adjoint_guide'))
+        weight = _wt(primal, (y_eg, arms_sw))
+        assert (weight > 0.5) if budget else (weight < 1e-14)
 
     # 3. Lossless magic_angle reuse: exact match to 9 independent solves (trace_only & full) with 9->3 stage counts
     h_ma = np.array([[0.0, 75.0], [75.0, 120.0]])

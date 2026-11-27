@@ -5,6 +5,7 @@ import numpy as np
 
 from tnbt import bath, bt, isotropic_2des, linear_absorption, solve_2des, spectrum_2des
 from tnbt.tn import arm as arm_ops, comb_multi
+from tnbt import spectroscopy
 
 jax.config.update('jax_enable_x64', True)
 
@@ -263,7 +264,7 @@ def test_dodecahedron_isotropic_average():
     vecs = rng.normal(size=(4, 3))
     v0, v1, v2, v3 = vecs
     exact = (np.dot(v0, v1) * np.dot(v2, v3) + np.dot(v0, v2) * np.dot(v1, v3) + np.dot(v0, v3) * np.dot(v1, v2)) / 15.0
-    for e in (comb_multi.ICOSAHEDRON_POLARIZATIONS, comb_multi.DODECAHEDRON_POLARIZATIONS):
+    for e in (spectroscopy.ICOSAHEDRON_POLARIZATIONS, spectroscopy.DODECAHEDRON_POLARIZATIONS):
         assert np.allclose(np.linalg.norm(e, axis=1), 1.0, atol=1e-15)
         num = np.mean(np.prod(vecs @ e.T, axis=0))
         assert abs(num - exact) < 1e-14

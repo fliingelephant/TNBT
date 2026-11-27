@@ -11,150 +11,75 @@ Completely independent of TN topology and BT specifics:
 import jax
 import jax.numpy as jnp
 import jax.scipy.linalg as jsp_linalg
-import numpy as np
 from jax import lax
 
 from tnbt import bt
 
-jax.config.update('jax_enable_x64', True)
-
 _CBE_OVERSAMPLE = 4
 
 
-def hopping_mpo_factors(h, tol=1e-13):
-    """Exact SVD-compressed upper-triangular hopping factors `(r_prev, r_next, start, passed, finish)`."""
-    n = h.shape[0]
-    cutoff = tol * max(float(np.linalg.norm(h)), 1e-30)
-    tail = np.zeros((0, n), dtype=h.dtype)
-    factors = []
-    for s in range(n):
-        r_prev = tail.shape[0]
-        finish = tail[:, :1] if r_prev > 0 else np.zeros((0, 1), dtype=h.dtype)
-        if s < n - 1:
-            block = np.vstack((tail[:, 1:], h[s:s + 1, s + 1:]))
-            u, sv, vh = np.linalg.svd(block, full_matrices=False)
-            keep = int(np.sum(sv > cutoff))
-            if keep > 0:
-                u, sv, vh = u[:, :keep], sv[:keep], vh[:keep, :]
-                start = u[-1:, :]
-                passed = u[:-1, :] if r_prev > 0 else np.zeros((0, keep), dtype=h.dtype)
-                tail = sv[:, None] * vh
-                r_next = keep
-            else:
-                start = np.zeros((1, 0), dtype=h.dtype)
-                passed = np.zeros((r_prev, 0), dtype=h.dtype)
-                tail = np.zeros((0, n - s - 1), dtype=h.dtype)
-                r_next = 0
-        else:
-            start = np.zeros((1, 0), dtype=h.dtype)
-            passed = np.zeros((r_prev, 0), dtype=h.dtype)
-            r_next = 0
-        factors.append((r_prev, r_next, start, passed, finish))
-    return factors
+def _lanczos_expm(matvec, x0, dt, dim, *, skew):
+    """Lanczos with full reorthogonalization in the real or complex inner product."""
+    xs, tree = jax.tree.flatten(x0)
+    norm = jnp.sqrt(sum(jnp.vdot(x, x).real for x in xs))
+    tol = dim * jnp.finfo(norm.dtype).eps
+    zero = jnp.zeros_like(norm)
+    v0 = [x / jnp.where(norm > 0, norm, 1) for x in xs]
+
+    def apply(v):
+        return jax.tree.leaves(matvec(jax.tree.unflatten(tree, v)))
+
+    def diagonal(v, w):
+        return sum(jnp.vdot(vj, wj).real for vj, wj in zip(v, w))
+
+    if dim == 1:
+        if skew:
+            return x0
+        phase = jnp.exp(-1j * dt * diagonal(v0, apply(v0)))
+        return jax.tree.unflatten(tree, [phase * x for x in xs])
+
+    basis = [jnp.zeros((dim, *x.shape), dtype=x.dtype).at[0].set(v) for x, v in zip(xs, v0)]
+
+    def advance(carry, j):
+        v, prev, beta, op_scale, basis = carry
+        w = apply(v)
+        op_scale = jnp.maximum(op_scale, jnp.sqrt(diagonal(w, w)))
+        coeff = beta if skew else -beta
+        w = [a + coeff * b for a, b in zip(w, prev)]
+        alpha = zero if skew else diagonal(v, w)
+        if not skew:
+            w = [a - alpha * b for a, b in zip(w, v)]
+        overlaps = sum(jnp.tensordot(q.conj(), a, axes=a.ndim) for q, a in zip(basis, w))
+        overlaps = (overlaps.real if skew else overlaps) * (jnp.arange(dim) <= j)
+        w = [a - jnp.tensordot(overlaps, q, axes=1) for a, q in zip(w, basis)]
+        beta = jnp.sqrt(diagonal(w, w))
+        active = beta > tol * op_scale
+        next_v = [jnp.where(active, a / jnp.where(active, beta, 1), 0) for a in w]
+        beta = jnp.where(active, beta, 0)
+        basis = [q.at[j + 1].set(a) for q, a in zip(basis, next_v)]
+        return (next_v, v, beta, op_scale, basis), (alpha, beta)
+
+    carry = (v0, [jnp.zeros_like(x) for x in xs], zero, zero, basis)
+    (v, _, _, _, basis), (alphas, betas) = lax.scan(advance, carry, jnp.arange(dim - 1))
+    band = jnp.diag(betas, -1)
+    if skew:
+        projected = 1j * (band - band.T)
+    else:
+        projected = band + band.T + jnp.diag(jnp.append(alphas, diagonal(v, apply(v))))
+    energies, vectors = jnp.linalg.eigh(projected)
+    coeffs = vectors @ (jnp.exp(-1j * dt * energies) * vectors[0].conj())
+    coeffs = coeffs.real if skew else coeffs
+    return jax.tree.unflatten(tree, [norm * jnp.tensordot(coeffs, q, axes=1) for q in basis])
 
 
 def lanczos_skew_expm(matvec, x0, dt, krylov_dim):
-    """Skew-symmetric Lanczos `exp(dt * L) x0` on a Hermitian-gauge PyTree."""
-    if krylov_dim <= 1:
-        return x0
-    leaves0, treedef = jax.tree_util.tree_flatten(x0)
-
-    def _dot(a, b):
-        return sum(jnp.sum((u.conj() * v).real) for u, v in zip(a, b))
-
-    norm0 = jnp.sqrt(jnp.maximum(_dot(leaves0, leaves0), 0.0))
-    safe_norm0 = jnp.where(norm0 > 0.0, norm0, 1.0)
-    v0 = [jnp.where(norm0 > 0.0, leaf / safe_norm0, jnp.zeros_like(leaf)) for leaf in leaves0]
-    basis = [jnp.zeros((krylov_dim,) + leaf.shape, dtype=leaf.dtype).at[0].set(v)
-             for leaf, v in zip(leaves0, v0)]
-    betas = jnp.zeros((krylov_dim - 1,), dtype=jnp.float64)
-
-    def step(carry, j):
-        v_cur, v_prev, beta_prev, op_scale, basis_buf, beta_buf = carry
-        w = jax.tree_util.tree_leaves(matvec(jax.tree_util.tree_unflatten(treedef, v_cur)))
-        w_norm = jnp.sqrt(jnp.maximum(_dot(w, w), 0.0))
-        op_scale = jnp.maximum(op_scale, w_norm)
-        w = [wi + beta_prev * pi for wi, pi in zip(w, v_prev)]
-        mask = jnp.arange(krylov_dim) <= j
-        overlaps = sum(
-            jnp.tensordot(buf.conj(), wi, axes=wi.ndim).real
-            for buf, wi in zip(basis_buf, w)
-        ) * mask
-        w = [wi - jnp.tensordot(overlaps, buf, axes=1) for wi, buf in zip(w, basis_buf)]
-        beta = jnp.sqrt(jnp.maximum(_dot(w, w), 0.0))
-        active = (op_scale > 0.0) & (beta > 1e-14 * op_scale)
-        safe_beta = jnp.where(active, beta, 1.0)
-        v_next = [jnp.where(active, wi / safe_beta, jnp.zeros_like(wi)) for wi in w]
-        beta_eff = jnp.where(active, beta, 0.0)
-        basis_buf = [buf.at[j + 1].set(vn) for buf, vn in zip(basis_buf, v_next)]
-        beta_buf = beta_buf.at[j].set(beta_eff)
-        return (v_next, v_cur, beta_eff, op_scale, basis_buf, beta_buf), None
-
-    zeros_v = [jnp.zeros_like(leaf) for leaf in leaves0]
-    (_, _, _, _, basis, betas), _ = lax.scan(
-        step, (v0, zeros_v, jnp.asarray(0.0), jnp.asarray(0.0), basis, betas), jnp.arange(krylov_dim - 1),
-    )
-    tridiag = jnp.diag(betas, -1) - jnp.diag(betas, 1)
-    evals, evecs = jnp.linalg.eigh(1j * tridiag)
-    coeffs = (evecs @ (jnp.exp(-1j * dt * evals) * evecs[0, :].conj())).real
-    out_leaves = [norm0 * jnp.tensordot(coeffs, buf, axes=1) for buf in basis]
-    return jax.tree_util.tree_unflatten(treedef, out_leaves)
+    """Apply exp(dt L) in a real Hermitian-operator frame where L is skew."""
+    return _lanczos_expm(matvec, x0, dt, krylov_dim, skew=True)
 
 
 def lanczos_hermitian_expm(h_matvec, x0, dt, krylov_dim):
-    """Complex Hermitian Lanczos `exp(-i * dt * H) x0` on an arbitrary PyTree."""
-    leaves0, treedef = jax.tree_util.tree_flatten(x0)
-
-    def _dot(a, b):
-        return sum(jnp.sum(u.conj() * v) for u, v in zip(a, b))
-
-    norm0 = jnp.sqrt(jnp.maximum(_dot(leaves0, leaves0).real, 0.0))
-    safe_n0 = jnp.where(norm0 > 0.0, norm0, 1.0)
-    v0 = [jnp.where(norm0 > 0.0, l / safe_n0, jnp.zeros_like(l)) for l in leaves0]
-    if krylov_dim <= 1:
-        w0 = jax.tree_util.tree_leaves(h_matvec(jax.tree_util.tree_unflatten(treedef, v0)))
-        phase = jnp.exp(-1j * dt * _dot(v0, w0).real)
-        return jax.tree_util.tree_unflatten(treedef, [phase * l for l in leaves0])
-    basis = [jnp.zeros((krylov_dim,) + l.shape, dtype=l.dtype).at[0].set(v) for l, v in zip(leaves0, v0)]
-    alphas = jnp.zeros((krylov_dim,), dtype=jnp.float64)
-    betas = jnp.zeros((krylov_dim - 1,), dtype=jnp.float64)
-
-    def step(carry, j):
-        v_cur, v_prev, beta_prev, op_scale, b_buf, a_buf, bt_buf = carry
-        w = jax.tree_util.tree_leaves(h_matvec(jax.tree_util.tree_unflatten(treedef, v_cur)))
-        w_norm = jnp.sqrt(jnp.maximum(_dot(w, w).real, 0.0))
-        op_scale = jnp.maximum(op_scale, w_norm)
-        w = [wi - beta_prev * pi for wi, pi in zip(w, v_prev)]
-        alpha = _dot(v_cur, w).real
-        w = [wi - alpha * ci for wi, ci in zip(w, v_cur)]
-        mask = (jnp.arange(krylov_dim) <= j).astype(jnp.float64)
-        overlaps = sum(
-            jnp.tensordot(buf.conj(), wi, axes=wi.ndim) for buf, wi in zip(b_buf, w)
-        ) * mask
-        w = [wi - jnp.tensordot(overlaps, buf, axes=1) for wi, buf in zip(w, b_buf)]
-        beta = jnp.sqrt(jnp.maximum(_dot(w, w).real, 0.0))
-        active = (op_scale > 0.0) & (beta > 1e-14 * op_scale)
-        safe_b = jnp.where(active, beta, 1.0)
-        v_next = [jnp.where(active, wi / safe_b, jnp.zeros_like(wi)) for wi in w]
-        beta_eff = jnp.where(active, beta, 0.0)
-        a_buf = a_buf.at[j].set(alpha)
-        bt_buf = bt_buf.at[j].set(beta_eff)
-        b_buf = [buf.at[j + 1].set(vn) for buf, vn in zip(b_buf, v_next)]
-        return (v_next, v_cur, beta_eff, op_scale, b_buf, a_buf, bt_buf), None
-
-    zeros_v = [jnp.zeros_like(l) for l in leaves0]
-    (v_last, v_prev, beta_last, _, basis, alphas, betas), _ = lax.scan(
-        step, (v0, zeros_v, jnp.asarray(0.0), jnp.asarray(0.0), basis, alphas, betas), jnp.arange(krylov_dim - 1),
-    )
-    w_last = jax.tree_util.tree_leaves(h_matvec(jax.tree_util.tree_unflatten(treedef, v_last)))
-    w_last = [wi - beta_last * pi for wi, pi in zip(w_last, v_prev)]
-    alphas = alphas.at[-1].set(_dot(v_last, w_last).real)
-
-    tridiag = jnp.diag(alphas) + jnp.diag(betas, 1) + jnp.diag(betas, -1)
-    evals, evecs = jnp.linalg.eigh(tridiag)
-    coeffs = evecs @ (jnp.exp(-1j * dt * evals) * evecs[0, :].conj())
-    out_leaves = [norm0 * jnp.tensordot(coeffs, buf, axes=1) for buf in basis]
-    return jax.tree_util.tree_unflatten(treedef, out_leaves)
+    """Apply exp(-i dt H) in a complex frame where H is Hermitian."""
+    return _lanczos_expm(h_matvec, x0, dt, krylov_dim, skew=False)
 
 
 def arnoldi_expm(matvec, x0, dt, krylov_dim=10):
@@ -165,6 +90,7 @@ def arnoldi_expm(matvec, x0, dt, krylov_dim=10):
     k_max = min(int(krylov_dim), int(x0.size))
     basis = jnp.zeros((k_max,) + x0.shape, dtype=x0.dtype).at[0].set(v0)
     hess = jnp.zeros((k_max, k_max), dtype=x0.dtype)
+    tol = k_max * jnp.finfo(norm0.dtype).eps
     flat_axes = tuple(range(1, basis.ndim))
     vec_axes = tuple(range(x0.ndim))
 
@@ -180,7 +106,7 @@ def arnoldi_expm(matvec, x0, dt, krylov_dim=10):
         h_buf = h_buf.at[:, j].set(h1 + h2)
 
         beta = jnp.linalg.norm(w)
-        active = (op_scale > 0.0) & (beta > 1e-14 * op_scale) & (j + 1 < k_max)
+        active = (beta > tol * op_scale) & (j + 1 < k_max)
         safe_b = jnp.where(active, beta, 1.0)
         v_next = jnp.where(active, w / safe_b, jnp.zeros_like(w))
         next_idx = jnp.minimum(j + 1, k_max - 1)
@@ -192,7 +118,7 @@ def arnoldi_expm(matvec, x0, dt, krylov_dim=10):
         )
         return (v_next, op_scale, basis_buf, h_buf), None
 
-    (_, _, basis, hess), _ = lax.scan(step, (v0, jnp.asarray(0.0), basis, hess), jnp.arange(k_max))
+    (_, _, basis, hess), _ = lax.scan(step, (v0, jnp.zeros_like(norm0), basis, hess), jnp.arange(k_max))
     coeffs = jsp_linalg.expm(dt * hess)[:, 0]
     return norm0 * jnp.tensordot(coeffs, basis, axes=1)
 
@@ -204,70 +130,118 @@ def right_hop_factor(rmat):
 
 
 def orthogonal_expand(q_l, cand, k_add, key, *, cand_r=None):
-    """Select `k_add` orthonormal vectors in `Q_L^perp` spanning `cand` (or factored `cand @ cand_r`)."""
-    rows, _ = q_l.shape
-    cand_max = jnp.max(jnp.abs(cand)) if cand.size > 0 else jnp.asarray(0.0, dtype=jnp.float64)
-    p_l = cand - q_l @ (q_l.conj().T @ cand)
-    p_l = p_l - q_l @ (q_l.conj().T @ p_l)
-    p_l_max = jnp.max(jnp.abs(p_l)) if p_l.size > 0 else jnp.asarray(0.0, dtype=jnp.float64)
-    has_pl = (cand_max > 0.0) & (p_l_max > 1e-13 * cand_max)
-    p_l_u = jnp.where(has_pl, p_l / jnp.where(has_pl, p_l_max, 1.0), 0.0)
+    """Leading supported generator directions orthogonal to the physical trial frame.
+
+    With factored candidates A B, sketch and project the factors directly. The
+    backward error of the projected product sets its numerical rank. Directions
+    outside the supported residual have zero coefficients and zero projectors.
+    """
+    columns = cand.shape[1] if cand_r is None else cand_r.shape[1]
+    if columns == 0 or k_add == 0:
+        return jnp.zeros((q_l.shape[0], k_add), dtype=q_l.dtype)
+    dtype = jnp.result_type(q_l, cand)
+    projected = cand - q_l @ (q_l.conj().T @ cand)
+    projected -= q_l @ (q_l.conj().T @ projected)
+    scale = jnp.linalg.norm(cand)
     if cand_r is not None:
-        cr_max = jnp.max(jnp.abs(cand_r)) if cand_r.size > 0 else jnp.asarray(0.0, dtype=jnp.float64)
-        has_cr = cr_max > 0.0
-        cand_r_u = jnp.where(has_cr, cand_r / jnp.where(has_cr, cr_max, 1.0), 0.0)
+        scale *= jnp.linalg.norm(cand_r)
+    sketch_size = min(columns, k_add + _CBE_OVERSAMPLE)
+    if columns > sketch_size:
+        probe = jax.random.normal(key, (columns, sketch_size), dtype=dtype)
+        sketch = projected @ (probe if cand_r is None else cand_r @ probe)
+        frame, _ = bt.qr(sketch)
+        small = frame.conj().T @ projected
     else:
-        cand_r_u = None
+        frame, small = None, projected
+    if cand_r is not None:
+        small = small @ cand_r
+    count = min(k_add, *small.shape)
+    vectors, singular = bt.leading_left(small, count)
+    addition = vectors if frame is None else frame @ vectors
+    addition -= q_l @ (q_l.conj().T @ addition)
+    addition, _ = bt.qr(addition)
+    eps = jnp.finfo(dtype).eps
+    addition *= singular > max(*q_l.shape, *cand.shape, columns) * eps * scale
+    return jnp.pad(addition, ((0, 0), (0, k_add - count)))
 
-    k1, k2 = jax.random.split(key)
-    if jnp.iscomplexobj(q_l):
-        rb = jax.random.normal(k2, (2, rows, k_add), dtype=jnp.float64)
-        backup = lax.complex(rb[0], rb[1])
-    else:
-        backup = jax.random.normal(k2, (rows, k_add), dtype=jnp.float64)
-    backup = backup - q_l @ (q_l.conj().T @ backup)
-    backup = backup - q_l @ (q_l.conj().T @ backup)
-    backup, _ = bt.qr(backup)
 
-    n_cand = cand.shape[1] if cand_r is None else cand_r.shape[1]
-    if n_cand == 0:
-        return backup
+def expand_frame(q, bond, generator, capacity, key, *, batch_needs=None):
+    """Fill free trial directions from the projected generator, up to capacity.
 
-    sketch_dim = min(n_cand, k_add + _CBE_OVERSAMPLE)
-    if n_cand > sketch_dim:
-        if jnp.iscomplexobj(q_l):
-            rw = jax.random.normal(k1, (2, n_cand, sketch_dim), dtype=jnp.float64)
-            omega = lax.complex(rw[0], rw[1])
-        else:
-            omega = jax.random.normal(k1, (n_cand, sketch_dim), dtype=jnp.float64)
-        y = (p_l_u @ omega) if cand_r_u is None else (p_l_u @ (cand_r_u @ omega))
-        y = y - q_l @ (q_l.conj().T @ y)
-        y_max = jnp.max(jnp.abs(y))
-        has_y = y_max > 0.0
-        y_u = jnp.where(has_y, y / jnp.where(has_y, y_max, 1.0), 0.0)
-        scale_y = jnp.where(has_y, 1e-13 * jnp.linalg.norm(y_u), 1.0)
-        frame = bt.svd_left_basis(jnp.concatenate((y_u, scale_y * backup), axis=1))
-        frame = frame - q_l @ (q_l.conj().T @ frame)
-        frame, _ = bt.qr(frame)
-        proj_p = (frame.conj().T @ p_l_u) if cand_r_u is None else ((frame.conj().T @ p_l_u) @ cand_r_u)
-        pp_max = jnp.max(jnp.abs(proj_p))
-        has_pp = pp_max > 0.0
-        pp_u = jnp.where(has_pp, proj_p / jnp.where(has_pp, pp_max, 1.0), 0.0)
-        scale_pp = jnp.where(has_pp, 1e-13 * jnp.linalg.norm(pp_u), 1.0)
-        proj = jnp.concatenate((pp_u, scale_pp * (frame.conj().T @ backup)), axis=1)
-        u_exp = frame @ bt.svd_left_basis(proj, cap=k_add)
-    else:
-        p = p_l_u if cand_r_u is None else (p_l_u @ cand_r_u)
-        p_max = jnp.max(jnp.abs(p))
-        has_p = p_max > 0.0
-        p_u = jnp.where(has_p, p / jnp.where(has_p, p_max, 1.0), 0.0)
-        scale_p = jnp.where(has_p, 1e-13 * jnp.linalg.norm(p_u), 1.0)
-        u_exp = bt.svd_left_basis(jnp.concatenate((p_u, scale_p * backup), axis=1), cap=k_add)
+    A saturated cut returns immediately. Its candidate contractions are traced
+    for layout and run only if the cut can admit an additional direction.
+    """
+    old = q.shape[1]
+    left_shape, right_shape = jax.eval_shape(generator)
+    columns = (left_shape if right_shape is None else right_shape).shape[1]
+    width = max(old, min(q.shape[0], capacity, old + columns))
+    extra = width - old
+    padded = jnp.pad(q, ((0, 0), (0, extra)))
+    bond = jnp.pad(bond, ((0, extra), (0, 0)))
+    if columns == 0:
+        return padded, bond
+    active = jnp.count_nonzero(jnp.any(q != 0, axis=0))
 
-    u_exp = u_exp - q_l @ (q_l.conj().T @ u_exp)
-    u_exp = u_exp - q_l @ (q_l.conj().T @ u_exp)
-    u_exp, _ = bt.qr(u_exp)
-    return u_exp
+    def enrich(_):
+        candidates, right = generator()
+        def append(_):
+            addition = orthogonal_expand(q, candidates, extra, key, cand_r=right)
+            return jnp.concatenate((q, addition), axis=1)
+        def fill(_):
+            count = min(width, columns)
+            addition = orthogonal_expand(q, candidates, count, key, cand_r=right)
+            index = jnp.arange(width) - active
+            selected = addition[:, jnp.clip(index, 0, count - 1)]
+            valid = (index < count) & (index < capacity - active)
+            return jnp.where(index < 0, padded, jnp.where(valid, selected, 0))
+        return lax.cond(active == old, append, fill, None) if extra else fill(None)
+
+    free = active < min(capacity, q.shape[0])
+
+    def select():
+        return enrich(None) if extra else lax.cond(free, enrich, lambda _: padded, None)
+
+    # A per-lane cond under vmap evaluates both branches. A collective scalar
+    # predicate instead keeps the candidate contraction inside one batch-wide cond.
+    frame = select() if batch_needs is None else lax.cond(batch_needs(free), select, lambda: padded)
+    return frame, bond
+
+
+def _signature(tree):
+    leaves, structure = jax.tree.flatten(tree)
+    return structure, tuple((a.shape, a.dtype) for a in leaves)
+
+
+def sweep_sites(step, carry, sites, *, scan):
+    """Fold a directed path. Compile stationary runs as a single scan.
+
+    A run needs identical local data layouts *and* a stationary carry. A split
+    at the boundary can change its rank even when successive sites look alike.
+    Shapes are inferred while tracing. No numerical decomposition runs here.
+    """
+    sites = list(sites)
+    frames = []
+    start = 0
+    while start < len(sites):
+        end = start + 1
+        if scan:
+            signature = _signature(sites[start])
+            while end < len(sites) and _signature(sites[end]) == signature:
+                end += 1
+        while start < end:
+            count = end - start
+            if count > 1:
+                next_carry, _ = jax.eval_shape(step, carry, sites[start])
+                if _signature(next_carry) == _signature(carry):
+                    data = jax.tree.map(lambda *xs: jnp.stack(xs), *sites[start:end])
+                    carry, batch = lax.scan(step, carry, data, length=count)
+                    frames.extend(jax.tree.map(lambda x: x[i], batch) for i in range(count))
+                    break
+            carry, frame = step(carry, sites[start])
+            frames.append(frame)
+            start += 1
+        start = end
+    return carry, frames
 
 
 def sweep_1site(
@@ -276,6 +250,7 @@ def sweep_1site(
     center,
     *,
     n_substeps=1,
+    sites=None,
     empty_env=dict,
     shift_left_fn,
     update_left_env_fn,
@@ -289,69 +264,120 @@ def sweep_1site(
     init_back_carry_fn=None,
     prep_weight_fn=None,
     carry_back_fn=None,
-    pre_expand_fn=None,
-    pre_expand_right_fn=None,
+    shift_right_fn=None,
+    pre_expand_left_fn=None,
+    enrich_left_fn=None,
 ):
-    """Topology-independent 2nd-order symmetric 1-site TDVP (+ optional pre-sweep/inline CBE & Backbone BT) driver."""
+    """Symmetric projector-splitting TDVP. Enter at `center`, exit at site 0.
+
+    Gauge moves are lossless. The forward split may expand the trial space.
+    The backward split applies the rank budget and the current cut weight.
+    The site records carry only data for the bound local operations. Dense
+    records can be scanned. Index-addressed sector operations run directly.
+    """
     n = len(roots)
-    roots = list(roots)
+    scan = sites is not None
+    sites = tuple(sites if scan else range(n))
+    edge = empty_env()
+    half_dt = duration / (2 * n_substeps)
+
+    def transport_left(roots, center):
+        def move(right, pair):
+            s, left = pair
+            return shift_left_fn(s, left, right)
+        data = [(sites[s], roots[s - 1]) for s in range(center, 0, -1)]
+        first, suffix = sweep_sites(move, roots[center], data, scan=scan)
+        return (first, *reversed(suffix), *roots[center + 1:])
+
+    def environments(roots):
+        def update(right, pair):
+            s, root = pair
+            right = update_right_env_fn(s, right, root)
+            return right, right
+        _, right = sweep_sites(update, edge, zip(sites[:0:-1], roots[:0:-1]), scan=scan)
+        return (None, *reversed(right), edge)
+
     if n == 1:
-        return roots
+        def local(root, _):
+            return evolve_site_fn(sites[0], root, edge, edge, 2 * half_dt), None
+        root, _ = sweep_sites(local, roots[0], [None] * n_substeps, scan=scan)
+        return [root]
 
-    while center > 0:
-        roots[center - 1], roots[center] = shift_left_fn(center, roots[center - 1], roots[center])
-        center -= 1
+    if pre_expand_left_fn is not None:
+        # Prepare the right generator trial directly from the incoming center.
+        # The prefix is already isometric and needs only its MPO environments.
+        def prefix_env(left_env, data):
+            s, iso = data
+            return update_left_env_fn(s, left_env, iso), (iso, left_env)
 
-    right_envs = [None] * (n + 1)
-    right_envs[n] = empty_env() if callable(empty_env) else empty_env
-    for s in range(n - 1, 0, -1):
-        right_envs[s] = update_right_env_fn(s, right_envs[s + 1], roots[s])
+        env, prefix = sweep_sites(prefix_env, edge, zip(sites[:center], roots[:center]), scan=scan)
 
-    if pre_expand_fn is not None and pre_expand_fn(roots):
-        pre_step = split_or_expand_right_fn if pre_expand_right_fn is None else pre_expand_right_fn
-        left_env = empty_env() if callable(empty_env) else empty_env
-        for s in range(n - 1):
-            roots[s], bond = pre_step(
-                s, roots[s], roots[s + 1], left_env, right_envs[s + 2],
-            )
-            left_env = update_left_env_fn(s, left_env, roots[s])
-            roots[s + 1] = absorb_left_fn(bond, roots[s + 1])
-        for s in range(n - 1, 0, -1):
-            roots[s - 1], roots[s] = shift_left_fn(s, roots[s - 1], roots[s])
-            right_envs[s] = update_right_env_fn(s, right_envs[s + 1], roots[s])
+        def move_right(carry, data):
+            current, left_env = carry
+            s, right = data
+            iso, current = shift_right_fn(s, current, right)
+            return (current, update_left_env_fn(s, left_env, iso)), (iso, left_env)
 
-    half_dt = jnp.asarray(duration / (2.0 * n_substeps), dtype=jnp.float64)
-    neg_half_dt = -half_dt
-    left_envs = [None] * (n + 1)
-    left_envs[0] = empty_env() if callable(empty_env) else empty_env
+        data = zip(sites[center:-1], roots[center+1:])
+        (last, _), suffix = sweep_sites(move_right, (roots[center], env), data, scan=scan)
+        prefix.extend(suffix)
 
-    for _ in range(n_substeps):
-        for s in range(n):
-            roots[s] = evolve_site_fn(s, roots[s], left_envs[s], right_envs[s + 1], half_dt)
-            if s < n - 1:
-                roots[s], bond = split_or_expand_right_fn(
-                    s, roots[s], roots[s + 1], left_envs[s], right_envs[s + 2],
-                )
-                left_envs[s + 1] = update_left_env_fn(s, left_envs[s], roots[s])
-                bond = evolve_bond_fn(s + 1, bond, left_envs[s + 1], right_envs[s + 1], neg_half_dt)
-                roots[s + 1] = absorb_left_fn(bond, roots[s + 1])
+        def enrich_right(carry, data):
+            current, right_env = carry
+            s, (left, left_env) = data
+            bond, iso = pre_expand_left_fn(s, left, current, left_env, right_env)
+            right_env = update_right_env_fn(s, right_env, iso)
+            return (absorb_right_fn(left, bond), right_env), (iso, right_env)
 
-        transfer_back = init_back_carry_fn() if init_back_carry_fn is not None else None
-        for s in range(n - 1, -1, -1):
-            roots[s] = evolve_site_fn(s, roots[s], left_envs[s], right_envs[s + 1], half_dt)
-            if s > 0:
-                if prep_weight_fn is not None:
-                    reading, weights = prep_weight_fn(s, transfer_back)
-                else:
-                    reading, weights = None, None
-                bond, roots[s] = split_left_fn(s, roots[s], weights)
-                if carry_back_fn is not None and reading is not None:
-                    transfer_back = carry_back_fn(reading, roots[s])
-                right_envs[s] = update_right_env_fn(s, right_envs[s + 1], roots[s])
-                bond = evolve_bond_fn(s, bond, left_envs[s], right_envs[s], neg_half_dt)
-                roots[s - 1] = absorb_right_fn(roots[s - 1], bond)
+        data = zip(reversed(sites[1:]), reversed(prefix))
+        (first, _), frames = sweep_sites(enrich_right, (last, edge), data, scan=scan)
+        suffix, envs = zip(*reversed(frames))
+        roots, right_envs = (first, *suffix), (None, *envs, edge)
+    else:
+        roots = transport_left(tuple(roots), center)
+        right_envs = environments(roots)
 
-    return roots
+    def substep(state, _):
+        roots, right_envs = state
+
+        def forward(carry, data):
+            current, left = carry
+            s, s_next, right, env, env_next = data
+            current = evolve_site_fn(s, current, left, env, half_dt)
+            iso, bond = split_or_expand_right_fn(s, current, right, left, env_next)
+            left = update_left_env_fn(s, left, iso)
+            bond = evolve_bond_fn(s_next, bond, left, env, -half_dt)
+            return (absorb_left_fn(bond, right), left), (iso, left)
+
+        data = zip(sites[:-1], sites[1:], roots[1:], right_envs[1:], right_envs[2:])
+        (current, left), frames = sweep_sites(forward, (roots[0], edge), data, scan=scan)
+        current = evolve_site_fn(sites[-1], current, left, edge, half_dt)
+
+        def backward(carry, data):
+            current, right, transfer = carry
+            s, (prev, left), before = data
+            current = evolve_site_fn(s, current, left, right, half_dt)
+            reading, weight = prep_weight_fn(s, transfer) if prep_weight_fn else (None, None)
+            bond, iso = split_left_fn(s, current, weight)
+            if enrich_left_fn is not None:
+                bond, iso = enrich_left_fn(s, prev, current, bond, iso, before, right)
+            if reading is not None:
+                transfer = carry_back_fn(reading, iso)
+            right = update_right_env_fn(s, right, iso)
+            bond = evolve_bond_fn(s, bond, left, right, -half_dt)
+            return (absorb_right_fn(prev, bond), right, transfer), (iso, right)
+
+        transfer = init_back_carry_fn() if init_back_carry_fn else None
+        before = ([edge, *(env for _, env in frames[:-1])] if enrich_left_fn is not None
+                  else [None] * len(frames))
+        data = zip(reversed(sites[1:]), reversed(frames), reversed(before))
+        (current, right, _), frames = sweep_sites(backward, (current, edge, transfer), data, scan=scan)
+        first = evolve_site_fn(sites[0], current, edge, right, half_dt)
+        suffix, environments = zip(*reversed(frames))
+        return ((first, *suffix), (None, *environments, edge)), None
+
+    (roots, _), _ = sweep_sites(substep, (roots, right_envs), [None] * n_substeps, scan=scan)
+    return list(roots)
 
 
 def sweep_2site(
@@ -377,7 +403,7 @@ def sweep_2site(
     if m == 1:
         return [single_site_fn(psi[0], duration)] if single_site_fn is not None else psi
 
-    half_dt = jnp.asarray(0.5 * duration, dtype=jnp.float64)
+    half_dt = 0.5 * duration
     neg_half_dt = -half_dt
     er = [None] * m
     er[m - 1] = init_right_env

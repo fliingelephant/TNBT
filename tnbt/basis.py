@@ -1,0 +1,114 @@
+"""Coordinate maps for one physical Hilbert space.
+
+Primal coefficients c represent g = S c in the orthonormal frame. A covector
+represented by t pairs with c as tᴴ c, so its orthonormal coordinates are S⁻ᴴ t.
+A leading axis on a map or boundary vector enumerates local modes.
+"""
+from dataclasses import dataclass
+
+import jax
+import jax.numpy as jnp
+
+
+def evaluation_rows(covectors):
+    """Rows tᴴ for contraction with stored coefficients. Mode axes retain their order."""
+    return jax.tree.map(jnp.conj, covectors)
+
+
+def _apply(matrix, vector):
+    if matrix is None:
+        return vector
+    if vector is None:
+        return matrix[..., :, 0]
+    return (matrix @ vector[..., None])[..., 0]
+
+
+def _unit(vector):
+    """Unit local vector, with None encoding the exact first basis vector."""
+    if vector is None or vector.size == 0:
+        return None
+    norm = jnp.linalg.norm(vector, axis=-1, keepdims=True)
+    unit = vector / jnp.where(norm > 0, norm, 1)
+    if not isinstance(unit, jax.core.Tracer) and bool(
+        jnp.all(unit[..., 0] == 1) & jnp.all(unit[..., 1:] == 0)
+    ):
+        return None
+    return unit
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class LocalMetric:
+    """Physical inner product SᴴS, trace covector and initial vector in storage coordinates.
+
+    Missing maps specify an orthonormal frame. Missing boundary vectors specify e₀.
+    """
+
+    to_ortho: object = None
+    from_ortho: object = None
+    trace_vec: object = None
+    init_vec: object = None
+
+    @property
+    def is_ortho(self):
+        return self.to_ortho is None
+
+    def _dual_trace_raw(self):
+        transform = None if self.is_ortho else self.from_ortho.conj().swapaxes(-1, -2)
+        return _apply(transform, self.trace_vec)
+
+    @property
+    def dual_init_vec(self):
+        return _unit(self._dual_trace_raw())
+
+    @property
+    def dual_trace_vec(self):
+        return _unit(_apply(self.to_ortho, self.init_vec))
+
+    def log_scale(self, n_modes):
+        """Log norm of the physical product trace omitted by unit dual seeds."""
+        trace = self._dual_trace_raw()
+        if trace is None or n_modes == 0:
+            return jnp.asarray(0., dtype=jnp.float64)
+        norms = jnp.linalg.norm(trace, axis=-1)
+        return jnp.broadcast_to(jnp.log(norms), (n_modes,)).sum()
+
+
+def normalized_maps(metric, n_modes):
+    """Use the same unit-norm bath seed for all primal samples at a site."""
+    if metric is None or metric.is_ortho:
+        return None, None
+    scale = jnp.linalg.norm(_apply(metric.to_ortho, metric.init_vec), axis=-1)[..., None, None]
+    shape = (n_modes, *metric.to_ortho.shape[-2:])
+    return (jnp.broadcast_to(metric.to_ortho / scale, shape),
+            jnp.broadcast_to(metric.from_ortho * scale, shape))
+
+
+
+def physical_operator(op, metric):
+    """Represent a storage operator in the orthonormal frame, including any mode batch."""
+    if metric is None or metric.is_ortho:
+        return op
+    transform, inverse = metric.to_ortho, metric.from_ortho
+    shape = (*transform.shape[:-2], *((1,) * (op.ndim - transform.ndim)), *transform.shape[-2:])
+    return transform.reshape(shape) @ op @ inverse.reshape(shape)
+
+
+def dual_map(op, metric=None):
+    """Adjoint of a physical operator, expressed in the orthonormal frame."""
+    return physical_operator(op, metric).conj().swapaxes(-1, -2)
+
+
+def pullback_leg(tensor, metric, axis=-1, *, adjoint_guide=False):
+    """Map primal pilots by S or dual sample covectors by Sᴴ along the physical leg."""
+    if metric is None or metric.is_ortho:
+        return tensor
+    matrix = metric.to_ortho
+    if not adjoint_guide:
+        matrix = matrix.conj().swapaxes(-2, -1)
+    data = jnp.moveaxis(tensor, axis, -1)
+    if matrix.ndim == 2:
+        pulled = data @ matrix.T
+    else:
+        pulled = jnp.einsum('m...p,mqp->m...q', data, matrix)
+    return jnp.moveaxis(pulled, -1, axis)

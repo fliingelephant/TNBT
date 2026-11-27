@@ -3,7 +3,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tnbt import bath, bt, isotropic_2des, linear_absorption, solve_2des, spectrum_2des
+from tnbt import LocalMetric, bath, isotropic_2des, linear_absorption, solve_2des, spectrum_2des
 from tnbt.tn import arm as arm_ops, comb_multi
 from tnbt import spectroscopy
 
@@ -249,7 +249,7 @@ def test_complex_bt_bundle_and_local_metric_exact():
     s_mat = jnp.broadcast_to(jnp.eye(d, dtype=jnp.complex128), (m_cnt, d, d)).at[:, 1:, 1:].set(
         randc((m_cnt, d - 1, d - 1)) * 0.5 + jnp.eye(d - 1)[None]
     )
-    lm = bt.LocalMetric(to_ortho=s_mat, from_ortho=jnp.linalg.inv(s_mat))
+    lm = LocalMetric(to_ortho=s_mat, from_ortho=jnp.linalg.inv(s_mat))
     sx_mem = jnp.einsum('pa,qb,tc,abc->pqt', s_mat[0], s_mat[1], s_mat[2], x_mem)
     exact_pb = sum(float(abs(jnp.vdot(ov, sx_mem)) ** 2) for ov in o_vecs)
     bt_pb, bh_pb = comb_multi.build_observability_from_states(

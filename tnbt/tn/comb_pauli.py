@@ -15,10 +15,10 @@ import numpy as np
 from jax import lax
 
 from tnbt import bath, bt
-from tnbt.basis import evaluation_rows
+from tnbt.basis import LocalMetric, evaluation_rows, pullback_leg
 from tnbt.evolve import tdvp
+from tnbt.observability import trajectories
 from tnbt.tn import arm as arm_ops, comb
-from tnbt import training
 
 _INV_SQRT2 = 1.0 / math.sqrt(2.0)
 
@@ -41,11 +41,11 @@ def pauli_alpha(n_sites):
 
 
 def pauli_metric(n_sites):
-    """Universal `bt.LocalMetric` `S_rel = diag(1, 1/a, 1/a, 1/a)` pairing `B^(a)` and `Sigma`."""
+    """Universal `LocalMetric` `S_rel = diag(1, 1/a, 1/a, 1/a)` pairing `B^(a)` and `Sigma`."""
     alpha = pauli_alpha(n_sites)
     s_diag = jnp.asarray([1.0, 1.0 / alpha, 1.0 / alpha, 1.0 / alpha], dtype=jnp.float64)
     si_diag = jnp.asarray([1.0, alpha, alpha, alpha], dtype=jnp.float64)
-    return bt.LocalMetric(to_ortho=jnp.diag(s_diag), from_ortho=jnp.diag(si_diag), trace_vec=None)
+    return LocalMetric(to_ortho=jnp.diag(s_diag), from_ortho=jnp.diag(si_diag), trace_vec=None)
 
 
 def _apply_pauli_scale(w, alpha):
@@ -976,12 +976,12 @@ def strip_global_identity(roots, arms=None, id_vecs=None):
 
 def compress_backbone(proj_roots, cap, seed=0, *, metric=None, adjoint_guide=False, exact=None):
     if metric is not None and adjoint_guide:
-        proj_roots = [bt.pullback_leg(p, metric, axis=2, adjoint_guide=True) for p in proj_roots]
+        proj_roots = [pullback_leg(p, metric, axis=2, adjoint_guide=True) for p in proj_roots]
     terms = proj_roots[0].shape[0]
     edge = jnp.ones((terms, 1, 1), dtype=proj_roots[0].dtype)
     def select(core, left, right, site):
         tensor, head, overlap = _compress_backbone_site(core, left, right, site, cap, seed, exact)
-        return bt.pullback_leg(tensor, metric if not adjoint_guide else None, axis=1), head, overlap
+        return pullback_leg(tensor, metric if not adjoint_guide else None, axis=1), head, overlap
     return comb.compress_backbone(proj_roots, edge, edge, _backbone_left_factor_step, select)
 
 
@@ -1020,7 +1020,7 @@ def normalized_ensemble(observables, adjoint):
 def _train_pauli(states, active_idx, advance, n_sites, *, arm_bt, backbone_bt, strip,
                  observables, max_lags, stop_tol, bundle_rank, backbone_bundle_rank,
                  seed, adjoint, basis, metrics, compress_arm, frame):
-    samples = training.trajectories(states, advance, max_lags=max_lags, stop_tol=stop_tol)
+    samples = trajectories(states, advance, max_lags=max_lags, stop_tol=stop_tol)
     fut = comb.fit_samples(samples, n_sites, bundle_rank, partial(_project_and_compress_backbone,
         backbone_bundle_rank=backbone_bundle_rank, n_sites=n_sites, seed=seed, adjoint_guide=not adjoint),
         arm_bt=arm_bt, backbone_bt=backbone_bt, strip=strip, metrics=metrics,
@@ -1056,7 +1056,7 @@ def build_future(
 
     leg_metrics = (
         bath.metric(basis, site_params, shared_bath, degree, n_sites=n_sites, custom_metric=custom_metric)
-        if has_bath else [bt.LocalMetric()] * n_sites
+        if has_bath else [LocalMetric()] * n_sites
     )
     init_vecs = [(lm.dual_init_vec if adjoint_bath else lm.init_vec) if has_bath else None for lm in leg_metrics]
     adj_trace_vecs = [(lm.dual_trace_vec if adjoint_bath else lm.trace_vec) if has_bath else None for lm in leg_metrics]

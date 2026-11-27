@@ -6,6 +6,7 @@ import pytest
 from scipy.linalg import expm
 
 from tnbt import (
+    LocalMetric,
     bath,
     bath_design,
     bt,
@@ -16,6 +17,7 @@ from tnbt import (
     solve_2des,
     solve_manybody,
 )
+from tnbt.observability import should_stop_lags
 from tnbt.tn import comb
 from tnbt.tn import arm as arm_ops, comb_1ex, comb_multi, comb_pauli
 
@@ -954,7 +956,7 @@ def test_physical_metric_arm_truncation_and_custom_metric_interface():
     s_ta4 = jnp.eye(d_wh4, dtype=jnp.float64).at[0, 1:].set(-t_wh4[1:])
     si_ta4 = jnp.eye(d_wh4, dtype=jnp.float64).at[0, 1:].set(t_wh4[1:])
     s_wa, si_wa = q_hh4 @ s_ta4, si_ta4 @ q_hh4.T
-    lm_wa = bt.LocalMetric(to_ortho=s_wa, from_ortho=si_wa)
+    lm_wa = LocalMetric(to_ortho=s_wa, from_ortho=si_wa)
     p_3m = bath.bath_parameters(bath.normalize_bath(b3, 2)[0][0])
     g_wh3 = bath.wh_mode_gates(p_3m, jnp.asarray(8.0), degree=4, adjoint=False)
     g_ta3 = jnp.einsum('ab,mqbc,cd->mqad', si_ta4, g_wh3, s_ta4)
@@ -979,7 +981,7 @@ def test_physical_metric_arm_truncation_and_custom_metric_interface():
         _, r_phys, _ = solve(c2, step_fs=4.0, degree=4, arm_rank=32, back_rank=16, observability=obs,
                              custom_gates=(g_ta2, None), custom_metric=lm_wa)
         _, r_raw, _ = solve(c2, step_fs=4.0, degree=4, arm_rank=32, back_rank=16, observability=obs,
-                            custom_gates=(g_ta2, None), custom_metric=bt.LocalMetric())
+                            custom_gates=(g_ta2, None), custom_metric=LocalMetric())
         _, r_scaled, _ = solve(c2, step_fs=4.0, degree=4, arm_rank=32, back_rank=16, observability=obs,
                                custom_gates=(g_ta2, None), custom_metric=(0.3 * s_wa, (1.0 / 0.3) * si_wa))
         assert float(np.max(np.abs(r_phys - r_raw))) < 1e-12
@@ -990,7 +992,7 @@ def test_physical_metric_arm_truncation_and_custom_metric_interface():
         d_b = lm_nat.trace_vec.shape[-1]
         s_sc = 0.4 * jnp.eye(d_b, dtype=jnp.float64)
         si_sc = (1.0 / 0.4) * jnp.eye(d_b, dtype=jnp.float64)
-        lm_sc = bt.LocalMetric(to_ortho=s_sc, from_ortho=si_sc, trace_vec=lm_nat.trace_vec, init_vec=lm_nat.init_vec)
+        lm_sc = LocalMetric(to_ortho=s_sc, from_ortho=si_sc, trace_vec=lm_nat.trace_vec, init_vec=lm_nat.init_vec)
 
         _, c_phys, _ = linear_absorption(h2, b2, mu2, 2, 4.0, degree=deg, arm_rank=24, back_rank=16, observability='trace_only', basis=basis)
         _, c_sc, _ = linear_absorption(h2, b2, mu2, 2, 4.0, degree=deg, arm_rank=24, back_rank=16, observability='trace_only', basis=basis, custom_metric=lm_sc)
@@ -1088,7 +1090,7 @@ def test_physical_metric_arm_truncation_and_custom_metric_interface():
             comb_pauli.build_ising_mpo(1, 0.0, 0.5, adjoint=True),
             comb_pauli.all_polarized_roots(1), 0.2, 0.2,
             bath=dict(omega=[[1.0]], gamma=[[0.2]], c=[0.1], nfs=[2], eig_vals=(-1.0, +1.0)),
-            observability='trace_only', custom_metric=bt.LocalMetric(),
+            observability='trace_only', custom_metric=LocalMetric(),
         )
 
 
@@ -1096,16 +1098,16 @@ def test_half_window_stop_tol_coupled_lags_and_canonical_truncation():
     """Half-window `should_stop_lags` is dt-invariant, coupled BT honors `stop_tol`, and `canonicalize(..., cap=...)` truncates without backbone zero-padding."""
     assert not hasattr(comb_1ex, 'pad_roots') and not hasattr(comb_pauli, 'pad_roots')
     # 1. Half-window early stopping: dt-invariant, oscillation-immune, disabled at stop_tol=0
-    assert not bt.should_stop_lags([1.0], 1e-2)
-    assert not bt.should_stop_lags([1.0, 0.0, 1.0, 0.0], 1e-2)
-    assert not bt.should_stop_lags([1e-4, 1e-3, 1e-2, 1.0], 1e-2)
-    assert not bt.should_stop_lags([1.0, 1e-6, 1e-6, 1e-6], 0.0)
+    assert not should_stop_lags([1.0], 1e-2)
+    assert not should_stop_lags([1.0, 0.0, 1.0, 0.0], 1e-2)
+    assert not should_stop_lags([1e-4, 1e-3, 1e-2, 1.0], 1e-2)
+    assert not should_stop_lags([1.0, 1e-6, 1e-6, 1e-6], 0.0)
     t_stops = []
     for dt in (0.5, 0.25, 0.1):
         ws = []
         for k in range(1, int(round(30.0 / dt)) + 1):
             ws.append(float(np.exp(-k * dt)))
-            if bt.should_stop_lags(ws, 1e-2):
+            if should_stop_lags(ws, 1e-2):
                 t_stops.append(k * dt)
                 break
     assert len(t_stops) == 3 and max(t_stops) - min(t_stops) < 1.0

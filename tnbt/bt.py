@@ -11,9 +11,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from tnbt.training import build_observability, should_stop_lags
-
-from tnbt.basis import LocalMetric, dual_map, pullback_leg
+from tnbt import basis
 
 _OVERSAMPLE = 8
 
@@ -671,15 +669,15 @@ def _map_chain(cores, metric, axis, primal, packed):
     if metric is None:
         return cores
     if packed:
-        return pullback_leg(cores, metric, axis + 1, adjoint_guide=primal)
+        return basis.pullback_leg(cores, metric, axis + 1, adjoint_guide=primal)
     if isinstance(metric, (list, tuple)):
         metrics = metric
     elif metric.to_ortho is not None and metric.to_ortho.ndim == 3:
         maps = jnp.broadcast_to(metric.to_ortho, (len(cores), *metric.to_ortho.shape[-2:]))
-        metrics = (LocalMetric(to_ortho=s) for s in maps)
+        metrics = (basis.LocalMetric(to_ortho=s) for s in maps)
     else:
         metrics = (metric,) * len(cores)
-    return tuple(pullback_leg(core, lm, axis, adjoint_guide=primal) for core, lm in zip(cores, metrics))
+    return tuple(basis.pullback_leg(core, lm, axis, adjoint_guide=primal) for core, lm in zip(cores, metrics))
 
 
 def compress_chain(chains, grams, cap, *, seed=0, metric=None, adjoint_guide=False,

@@ -10,8 +10,8 @@ import numpy as np
 from tnbt import bath, bt
 from tnbt.basis import evaluation_rows
 from tnbt.evolve import tdvp, tebd
+from tnbt.observability import trajectories
 from tnbt.tn import arm as arm_ops, comb
-from tnbt import training
 
 SWAP = (0, 2, 1, 3)
 PAIRS = tuple((a, b) for a in range(4) for b in range(4) if a & b == a)
@@ -1497,10 +1497,11 @@ def build_future(
         ]
         arm_dims = [a[0].shape[0] if len(a) > 0 else 1 for a in arms]
         roots = canonicalize(net0, cap=dual_back_rank, exact='e0', arm_dims=arm_dims)
+        arm_transfers = comb.initial_overlaps(guide, arms)
         if has_bath:
             # Opening Strang half-step aligns backward/pilot lags with the forward staggered cut boundary.
-            roots = step(roots, arms, 0.5 * dt_signed, 0, dual_back_rank, exact='e0')
-        arm_transfers = comb.initial_overlaps(guide, arms)
+            roots = step(roots, arms, 0.5 * dt_signed, 0, dual_back_rank,
+                         exact='e0', back_bundle=g_back, arm_transfers=arm_transfers)
         states.append([roots, arms, arm_transfers])
 
 
@@ -1515,7 +1516,7 @@ def build_future(
         signal = comb.memory_weight(arms, grams, vac_frames) if stop_tol > 0 else 0.
         return (roots, arms, arm_transfers), grams, signal
 
-    samples = training.trajectories(states, advance, max_lags=max_lags, stop_tol=stop_tol)
+    samples = trajectories(states, advance, max_lags=max_lags, stop_tol=stop_tol)
     guide = comb.fit_samples(
         samples, n_sites, bundle_rank, lambda roots, overlaps: compress_backbone(
             comb.project_sectors(roots, overlaps), backbone_bundle_rank, seed),

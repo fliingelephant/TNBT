@@ -11,7 +11,6 @@ from tnbt import bath as bath_mod, bt
 from tnbt.basis import dual_map, normalized_maps
 from tnbt.evolve import tdvp
 from tnbt.tn import arm as arm_ops, comb
-from tnbt import training
 
 _LOCAL_MPO_TRANS = {
     (0, 0): ((0, 0), (1, 1), (2, 2), (3, 3)),
@@ -1045,8 +1044,10 @@ def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
     specs = prep['constraints'][adjoint] if isinstance(exact, str) and exact == 'auto' else [exact] * len(arms)
     transfers = None
     if back_bundle:
+        bases = fut['back_arm_bases']
+        bundles = [pair or (basis, None) for pair, basis in zip(bundles, bases)]
         overlap = _kernel(arm_ops.bundle_overlap, batched, (None, 0))
-        transfers = [overlap(b, a)[..., :width] for b, a, width in zip(fut['back_arm_bases'], arms, arm_widths(roots))]
+        transfers = [overlap(b, a)[..., :width] for b, a, width in zip(bases, arms, arm_widths(roots))]
     electronic = partial(apply_tdvp, mpo=prep['mpo'], cap=back_rank, k_exp=k_exp, krylov_dim=krylov_dim,
                          back_bundle=back_bundle, arm_transfers=transfers, batched=batched)
     shift = _kernel(shift_right, batched, (0, 0))

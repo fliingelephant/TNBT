@@ -119,6 +119,8 @@ def physical_frame(matrix, mask, space, cap, factor):
     def padded(pair):
         l, q = pair
         extra = width - l.shape[1]
+        if extra == 0:
+            return pair
         return jnp.pad(l, ((0, 0), (0, extra))), jnp.pad(q, ((0, extra), (0, 0)))
 
     return jax.lax.cond(space.count <= cap, lambda: padded(complete()), lambda: padded(factor()))

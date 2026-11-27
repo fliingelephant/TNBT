@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from scipy.linalg import expm
 
-from tnbt import bath, bt, evolve, solve, spectral_maps
+from tnbt import LocalMetric, bath, bt, build_observability, dual_map, evolve, solve, spectral_maps
 from tnbt.tn import arm as arm_ops, comb_1ex, comb_pauli
 
 jax.config.update('jax_enable_x64', True)
@@ -175,7 +175,7 @@ def test_bt_unified_cut_local_metric_and_qr_hop():
     chain_5d = chain_5d.at[0, 0, 1, 1, 0].set(2.0).at[0, 1, 1, 2, 0].set(1.0)
     grams_2 = jnp.broadcast_to(jnp.diag(jnp.asarray([0.0, 1.0])), (2, 2, 2))
     s_scale = jnp.diag(jnp.asarray([1.0, 1.0, 10.0]))
-    lm_sc = bt.LocalMetric(to_ortho=s_scale[None], from_ortho=jnp.linalg.inv(s_scale)[None])
+    lm_sc = LocalMetric(to_ortho=s_scale[None], from_ortho=jnp.linalg.inv(s_scale)[None])
     t_id, f_id, _ = bt.compress_chain(chain_5d, grams_2, 1, exact=True)
     t_sc, f_sc, _ = bt.compress_chain(chain_5d, grams_2, 1, metric=lm_sc, exact=True)
     g_id = (f_id[0] @ t_id[0, :, :, 0]).T @ (f_id[0] @ t_id[0, :, :, 0])
@@ -219,11 +219,11 @@ def test_bt_unified_cut_local_metric_and_qr_hop():
 
     pm = comb_pauli.pauli_metric(16)
     op = jnp.asarray(rng.standard_normal((4, 4)))
-    adj_jit = jax.jit(bt.dual_map)(op, pm)
+    adj_jit = jax.jit(dual_map)(op, pm)
     assert float(jnp.max(jnp.abs(adj_jit - (pm.to_ortho @ op @ pm.from_ortho).T))) < 1e-14
-    lm_batch = bt.LocalMetric(to_ortho=jnp.stack([pm.to_ortho, jnp.eye(4)]),
+    lm_batch = LocalMetric(to_ortho=jnp.stack([pm.to_ortho, jnp.eye(4)]),
                               from_ortho=jnp.stack([pm.from_ortho, jnp.eye(4)]))
-    adj_vmap = jax.vmap(bt.dual_map)(jnp.stack([op, op]), lm_batch)
+    adj_vmap = jax.vmap(dual_map)(jnp.stack([op, op]), lm_batch)
     assert float(jnp.max(jnp.abs(adj_vmap[0] - adj_jit))) < 1e-14
     assert float(jnp.max(jnp.abs(adj_vmap[1] - op.T))) < 1e-14
 
@@ -232,15 +232,15 @@ def test_bt_unified_cut_local_metric_and_qr_hop():
         calls.append((adjoint, guide is not None))
         return dict(bundles=('b',), back_bundle=None, info=dict())
 
-    assert bt.build_observability(mock_pass, observability='none')['info']['observability'] == 'none'
-    assert bt.build_observability(mock_pass, observability='trace_only')['info']['observability'] == 'trace_only'
+    assert build_observability(mock_pass, observability='none')['info']['observability'] == 'none'
+    assert build_observability(mock_pass, observability='trace_only')['info']['observability'] == 'trace_only'
     with pytest.raises(ValueError, match='trace_only'):
-        bt.build_observability(mock_pass, observability='trace')
+        build_observability(mock_pass, observability='trace')
     assert calls == []
-    out0 = bt.build_observability(mock_pass, observability='full', dual_iters=0)
+    out0 = build_observability(mock_pass, observability='full', dual_iters=0)
     assert out0['info']['dual_iters'] == 0 and calls == [(True, False)]
     calls.clear()
-    out2 = bt.build_observability(mock_pass, observability='full', dual_iters=2)
+    out2 = build_observability(mock_pass, observability='full', dual_iters=2)
     assert out2['info']['dual_iters'] == 2 and calls == [(False, False), (True, True), (False, True), (True, True)]
 
 
@@ -714,8 +714,8 @@ def test_biorthogonal_dual_basis_invariants():
     s_inv = jnp.linalg.inv(s_mat)
     assert float(jnp.max(jnp.abs(s_mat @ s_inv - jnp.eye(d)))) < 1e-13
     g_non = jnp.einsum('ab,mqbc,cd->mqad', s_inv, g_fwd[:1], s_mat)
-    lm_non = bt.LocalMetric(to_ortho=s_mat[None], from_ortho=s_inv[None])
-    g_dual = bt.dual_map(g_non, lm_non)
+    lm_non = LocalMetric(to_ortho=s_mat[None], from_ortho=s_inv[None])
+    g_dual = dual_map(g_non, lm_non)
     for q in range(4):
         assert abs(float(jnp.linalg.norm(g_dual[0, q], ord=2)) - 1.0) < 1e-12
 
@@ -731,7 +731,7 @@ def test_biorthogonal_dual_basis_invariants():
     _, r_custom, _ = solve(
         case, step_fs=4.0, degree=nb, arm_rank=10, back_rank=10, observability='full',
         observables=obs2, max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
-        custom_gates=(g_non, None), custom_metric=bt.LocalMetric(to_ortho=s_mat[None], from_ortho=s_inv[None], trace_vec=(s_mat.T @ t0)[None]),
+        custom_gates=(g_non, None), custom_metric=LocalMetric(to_ortho=s_mat[None], from_ortho=s_inv[None], trace_vec=(s_mat.T @ t0)[None]),
     )
     assert float(np.max(np.abs(r_auto - r_custom))) < 1e-12
 
@@ -765,7 +765,7 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     # 2. `bt.compress_chain` `adjoint_guide=True` invariance (5D & list) + L1 partial-trace heads with non-unitary metric
     s_scale = jnp.diag(jnp.asarray([1.0, 10.0, 1.0]))
     s_inv = jnp.linalg.inv(s_scale)
-    lm_sc = bt.LocalMetric(to_ortho=s_scale[None], from_ortho=s_inv[None])
+    lm_sc = LocalMetric(to_ortho=s_scale[None], from_ortho=s_inv[None])
     grams_2 = jnp.broadcast_to(jnp.diag(jnp.asarray([0.0, 1.0])), (2, 2, 2))
     c_g = jnp.zeros((1, 2, 2, 3, 2), dtype=jnp.float64)
     c_g = c_g.at[0, 0, 1, 1, 0].set(2.0).at[0, 1, 1, 2, 0].set(1.0)
@@ -783,7 +783,7 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     rng = np.random.default_rng(13)
     c_hs = jnp.asarray(rng.standard_normal((2, 2, 1, 3, 1)))
     s_hs = jnp.asarray([[1.0, 0.3, -0.2], [0.0, 2.0, 0.4], [0.0, 0.0, 0.5]])
-    lm_hs = bt.LocalMetric(to_ortho=s_hs, from_ortho=jnp.linalg.inv(s_hs))
+    lm_hs = LocalMetric(to_ortho=s_hs, from_ortho=jnp.linalg.inv(s_hs))
     t_hs, f_hs, _ = bt.compress_chain(c_hs, jnp.ones((2, 1, 1)), 3, metric=lm_hs, exact=True)
     w0_hs = jnp.sum(c_hs[0, :, 0, :, 0] ** 2, axis=1)
     c1_pulled = c_hs[1, :, 0, :, 0] @ s_hs
@@ -807,11 +807,11 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     gb_bg = bath.mode_gates(p_site, jnp.asarray(4.0), degree=6, adjoint=True)
     gf_wh = bath.wh_mode_gates(p_site, jnp.asarray(4.0), degree=6, adjoint=False)
     gb_wh = bath.wh_mode_gates(p_site, jnp.asarray(4.0), degree=6, adjoint=True)
-    lm_wh = bt.LocalMetric(trace_vec=bath.wh_trace_vector(6))
+    lm_wh = LocalMetric(trace_vec=bath.wh_trace_vector(6))
     _, r_mix_wh, _ = solve(
         case2, step_fs=4.0, degree=6, arm_rank=12, back_rank=12, k_exp=0,
         observability='full', observables=obs2, dual_iters=1, max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
-        custom_gates=([gf_bg, gf_wh], [gb_bg, gb_wh]), custom_metric=[bt.LocalMetric(), lm_wh],
+        custom_gates=([gf_bg, gf_wh], [gb_bg, gb_wh]), custom_metric=[LocalMetric(), lm_wh],
     )
     assert float(np.max(np.abs(np.trace(r_mix_wh, axis1=1, axis2=2) - 1.0))) < 1e-13
     assert float(np.max(np.abs(r_mix_wh - r_ref2))) < 2e-3
@@ -819,11 +819,11 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     # Shared custom_gates array + per-site metrics in `bath.step_gates` (adjoint=True computes per-site dual)
     d_loc = gf_bg.shape[-1]
     s_non = jnp.eye(d_loc).at[1, 1].set(2.0).at[1, 2].set(0.3)
-    lm_non = bt.LocalMetric(to_ortho=s_non[None], from_ortho=jnp.linalg.inv(s_non)[None])
+    lm_non = LocalMetric(to_ortho=s_non[None], from_ortho=jnp.linalg.inv(s_non)[None])
     g_dual_mix = bath.step_gates('bargmann', None, True, 4.0, 6, n_sites=2, adjoint=True,
-                                 metrics=[bt.LocalMetric(), lm_non], custom_gates=(np.asarray(gf_bg), None))
-    assert float(jnp.max(jnp.abs(g_dual_mix[0] - bt.dual_map(gf_bg)))) < 1e-13
-    assert float(jnp.max(jnp.abs(g_dual_mix[1] - bt.dual_map(gf_bg, lm_non)))) < 1e-13
+                                 metrics=[LocalMetric(), lm_non], custom_gates=(np.asarray(gf_bg), None))
+    assert float(jnp.max(jnp.abs(g_dual_mix[0] - dual_map(gf_bg)))) < 1e-13
+    assert float(jnp.max(jnp.abs(g_dual_mix[1] - dual_map(gf_bg, lm_non)))) < 1e-13
 
     # 4. Empty arm [empty, bath], heterogeneous custom-gate dims (2, 3) with NumPy arrays, stacked `contract_arm`
     b_empty = dict(freq=[], rate=[], hr=[], temp=[])

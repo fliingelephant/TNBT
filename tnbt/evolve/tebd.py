@@ -3,7 +3,6 @@
 Zero imports from `tnbt.tn.*`: concrete TN representations (such as `comb_1ex`) supply
 local phase/pair-swap and canonicalization hooks into `make_swap_propagator`.
 """
-import jax
 import jax.numpy as jnp
 
 

@@ -5,7 +5,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tnbt import bath as bath_mod, training
+from tnbt import bath as bath_mod
+from tnbt.observability import build_observability, exact_constraint
 from tnbt.basis import dual_map
 from tnbt.tn import comb_multi
 
@@ -46,7 +47,7 @@ def linear_absorption(
     custom_metric=None,
 ):
     """Linear optical response `I(t)` via multi-sector `comb_multi`."""
-    exact_flag = None if training.exact_constraint(observability) is None else 'auto'
+    exact_flag = None if exact_constraint(observability) is None else 'auto'
     d_arm = arm_rank if dual_arm_rank is None else dual_arm_rank
     d_back = back_rank if dual_back_rank is None else dual_back_rank
     h_rot, w_ref = _shift_hamiltonian(hamiltonian, frame_freq)
@@ -175,7 +176,7 @@ def solve_2des(
     A zero budget uses only that boundary. Pulses are applied losslessly.
     """
     cache = _cache
-    exact = None if training.exact_constraint(observability) is None else 'auto'
+    exact = None if exact_constraint(observability) is None else 'auto'
     if min(n1, n2, n3, t3_pilot_samples) < 0 or min(sample_stride, t1_batch_size, q_samples, t2_pilot_samples) < 1:
         raise ValueError('Invalid delay grid or optical sampling budget.')
     if not pathways or not set(pathways) <= PATHWAYS.keys():
@@ -379,7 +380,7 @@ def solve_2des(
         return (adjoint_pass if adjoint else primal_pass)(guide or {})
 
     if active:
-        guides = training.build_observability(run_pass, observability=observability, dual_iters=dual_iters)
+        guides = build_observability(run_pass, observability=observability, dual_iters=dual_iters)
         packed = {}
         for sector in sectors:
             def pack():

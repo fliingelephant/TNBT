@@ -7,9 +7,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tnbt import bath as bath_mod, training
+from tnbt import bath as bath_mod
+from tnbt.observability import build_observability, exact_constraint
 from tnbt.tn import arm as arm_ops, comb, comb_1ex, comb_pauli
-from tnbt.spectroscopy import isotropic_2des, isotropic_linear, linear_absorption, solve_2des, spectrum_2des
 
 
 def _guide(run_pass, mode, iterations, cached, targets, arms, backbone, frame):
@@ -39,7 +39,7 @@ def _guide(run_pass, mode, iterations, cached, targets, arms, backbone, frame):
         return dict(bundles=None, back_bundle=None, info=dict(observability=mode, dual_iters=0, arm_bt=False, backbone_bt=False, bundle_rank=None))
     if mode == 'full' and (targets is None or isinstance(targets, (int, np.integer)) or len(targets) == 0):
         raise ValueError("observability='full' requires an explicit non-empty sequence of observables.")
-    return training.build_observability(run_pass, observability=mode, dual_iters=iterations)
+    return build_observability(run_pass, observability=mode, dual_iters=iterations)
 
 
 @jax.jit
@@ -115,7 +115,7 @@ def solve(
     future_metric=None,
 ):
     """Evolve a single-exciton open quantum system on `comb_1ex`."""
-    back_exact = training.exact_constraint(observability)
+    back_exact = exact_constraint(observability)
     n_sites, hamiltonian, rho0, bath_spec, dt_out, t_max = _unpack_case(case)
     if custom_gates is not None:
         cg_fwd = custom_gates[0]
@@ -333,7 +333,7 @@ def solve_manybody(
 ):
     """Evolve any `2^N` Pauli-comb Liouvillian MPO with no bath, Gaussian bath, or coupled bosonic bath."""
     t_start = time.perf_counter()
-    back_exact = training.exact_constraint(observability)
+    back_exact = exact_constraint(observability)
     n_sites = len(mpo_fwd)
     alpha_sys = comb_pauli.pauli_alpha(n_sites)
     is_coupled = isinstance(bath, dict) and 'omega' in bath

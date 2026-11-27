@@ -4,8 +4,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tnbt import bath, bt, solve, solve_manybody
-from tnbt.tn import comb_1ex, comb_pauli
+from tnbt import LocalMetric, bath, bt, solve, solve_manybody
+from tnbt.tn import comb_1ex, comb_multi, comb_pauli
+from tnbt.tn.arm import bundle_overlap
 
 
 def test_pauli_primal_arm_marginal_uses_hilbert_schmidt_metric():
@@ -28,6 +29,16 @@ def test_cached_guide_matches_target_geometry_and_controls():
     gates = bath.step_gates('bargmann', params, True, 4., 2, n_sites=2, adjoint=True, metrics=metrics)
     step = comb_1ex.bind_backbone(comb_1ex.make_tdvp_propagator(h, k_exp=0))
     guide = comb_1ex.build_future(gates, metrics, step, 4., observables=observables, **weights)
+
+    def guided_step(roots, arms, duration, center, rank, *, exact, back_bundle, arm_transfers):
+        if duration == -2.:
+            assert back_bundle is guide['back_bundle']
+            for basis, arm, transfer in zip(guide['back_arm_bases'], arms, arm_transfers):
+                np.testing.assert_allclose(transfer, bundle_overlap(basis, arm), rtol=0., atol=1e-14)
+        return step(roots, arms, duration, center, rank, exact=exact,
+                    back_bundle=back_bundle, arm_transfers=arm_transfers)
+
+    comb_1ex.build_future(gates, metrics, guided_step, 4., observables=observables, guide=guide, **weights)
     reference = solve(case, observables=observables, **kw, **weights)[1]
     np.testing.assert_allclose(solve(case, future_metric=guide, **kw)[1], reference, atol=1e-14)
     with pytest.raises(ValueError, match='future_metric'):
@@ -113,6 +124,32 @@ def test_backbone_only_guide_transports_the_actual_bath_overlap():
     np.testing.assert_allclose(traces[1], traces[0], atol=1e-14)
 
 
+@pytest.mark.parametrize('batched', [False, True])
+def test_optical_backbone_only_guide_updates_arm_overlaps(monkeypatch, batched):
+    h = np.array([[0., 60.], [60., 95.]])
+    b = dict(freq=[230.], rate=[20.], hr=[.22], temp=[0.])
+    prep = comb_multi.prepare_propagator(h, b, 4., degree=2)
+    vacuum = comb_multi.vacuum_network(2)
+    states = [(comb_multi.kick_ket(vacuum, mu), prep['boundaries'][0])
+              for mu in (np.array([1., .3]), np.array([.2, 1.]))]
+    guide = comb_multi.build_observability_from_states(states, prep['mode_counts'], bundle_rank=2)
+    guide['bundles'] = None
+    roots, arms = comb_multi.stack_states(states, arm_rank=2) if batched else states[0]
+    observed = []
+    electronic = comb_multi.apply_tdvp
+
+    def record(roots, **options):
+        observed.append(tuple(options['arm_transfers']))
+        return electronic(roots, **options)
+
+    monkeypatch.setattr(comb_multi, 'apply_tdvp', record)
+    roots, arms = comb_multi.evolve_state(roots, arms, h, b, 1, 4., arm_rank=2, back_rank=2,
+                                         k_exp=0, fut=guide, prebuilt=prep, batched=batched)
+    overlap = jax.vmap(bundle_overlap, in_axes=(None, 0)) if batched else bundle_overlap
+    for basis, arm, width, actual in zip(guide['back_arm_bases'], arms, comb_multi.arm_widths(roots), observed[-1]):
+        np.testing.assert_allclose(actual, overlap(basis, arm)[..., :width], rtol=0., atol=1e-13)
+
+
 def test_complex_trace_covector_is_evaluated_in_its_physical_frame():
     """A rank-one arm split and both unweighted readouts preserve tᴴ c."""
     from tnbt.tn import arm
@@ -127,7 +164,7 @@ def test_complex_trace_covector_is_evaluated_in_its_physical_frame():
     gates = jnp.broadcast_to(jnp.eye(2, dtype=s.dtype), (1, 4, 2, 2))
     centers, reduced, _, log_tau = arm.advance_gaussian_arm(
         (center,), packed, gates, (0,), cap=1, exact=trace,
-        metric=bt.LocalMetric(s, inv, trace_vec=trace), hermitian=False,
+        metric=LocalMetric(s, inv, trace_vec=trace), hermitian=False,
     )
     expected = center @ physical_trace
     actual = centers[0] @ reduced[0, :, :, 0] @ trace.conj()
@@ -196,7 +233,7 @@ def test_fractional_readout_uses_the_same_trace_as_a_full_step():
     rho = np.full((2, 2), .5)
     case = dict(hamiltonian=np.zeros((2, 2)), rho0=rho, bath=b, dt_out=1., t_max=2.)
     eye = jnp.eye(3)
-    metric = bt.LocalMetric(eye / 2, eye * 2, eye[0] / 2, eye[0] * 2)
+    metric = LocalMetric(eye / 2, eye * 2, eye[0] / 2, eye[0] * 2)
     _, trajectory, _ = solve(case, degree=1, step_fs=2., observability='none', custom_metric=metric)
     np.testing.assert_allclose(trajectory, np.broadcast_to(rho, trajectory.shape), rtol=0., atol=1e-14)
 

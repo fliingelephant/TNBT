@@ -754,29 +754,19 @@ def _compress_chain_jit(chains, grams, tests, cap, exact):
     return tensors, weight, overlap
 
 
-@partial(jax.jit, static_argnames=('head_mode',))
-def chain_heads(tensors, weight, *, head_mode='vacuum', init_vec=None):
-    """Square-root observability factors `R_m (L, cap, cap)` propagated without per-bond squaring."""
+@jax.jit
+def chain_heads(tensors, weight):
+    """Square-root L1 partial-trace factors `R_m (L, cap, cap)` propagated as exact Frobenius isometries."""
     is_complex = jnp.iscomplexobj(tensors)
-    iv = (None if init_vec is None
-          else jnp.broadcast_to(jnp.asarray(init_vec, dtype=tensors.dtype), (tensors.shape[0], tensors.shape[2])))
     g0 = 0.5 * (weight + weight.conj().T) if is_complex else 0.5 * (weight + weight.T)
     values, vectors = jnp.linalg.eigh(g0)
     r0 = jnp.sqrt(jnp.clip(values, 0.0))[:, None] * vectors.conj().T
 
-    def step(r_cur, data):
-        tensor, iv_j = data
-        if head_mode == 'hs':
-            moved = jnp.einsum('ab,bpk->apk', r_cur, tensor).reshape(-1, tensor.shape[2])
-            _, r_next = qr(moved)
-        else:
-            scalar = tensor[:, 0, :] if iv_j is None else jnp.einsum('lpk,p->lk', tensor, iv_j.conj())
-            r_next = r_cur @ scalar
-            nrm = jnp.linalg.norm(r_next)
-            r_next = jnp.where(nrm > 0.0, r_next / jnp.where(nrm > 0.0, nrm, 1.0), r_next)
+    def step(r_cur, tensor):
+        _, r_next = qr(jnp.einsum('ab,bpk->apk', r_cur, tensor).reshape(-1, tensor.shape[2]))
         return r_next, r_cur
 
-    _, factors = lax.scan(step, r0, (tensors, iv))
+    _, factors = lax.scan(step, r0, tensors)
     return factors
 
 
@@ -796,17 +786,14 @@ def _pullback_list(items, metric, axis, adjoint_guide):
 
 def compress_chain(
     chains, grams, cap, *,
-    seed=0, metric=None, adjoint_guide=False,
-    head_mode='vacuum', exact=None,
+    seed=0, metric=None, adjoint_guide=False, exact=None,
 ):
-    """Compress 1D chain terms in physical orthonormal coordinates (`g = S c`).
+    """Compress 1D chain terms in physical orthonormal coordinates (`g = S c`) with L1 partial-trace heads.
 
     - `adjoint_guide=False` (dual `g` -> primal `c`): compress in `g`, then pull covectors via `S^H`.
     - `adjoint_guide=True`  (primal `c` -> dual `g`): push `c -> g` via `S`, then compress in `g`.
     Accepts a stacked 5D array `(L, terms, b, d, b)` or a list of per-site 4D arrays `(terms, b_l, d_j, b_r)`.
     """
-    init_vec = ((metric.dual_init_vec if adjoint_guide else metric.init_vec)
-                if isinstance(metric, LocalMetric) else None)
     if isinstance(chains, jnp.ndarray):
         if metric is not None and adjoint_guide:
             chains = pullback_leg(chains, metric, axis=3, adjoint_guide=True)
@@ -824,8 +811,7 @@ def compress_chain(
         tensors_ortho, weight, overlap = _compress_chain_jit(chains, grams, tests, cap, use_exact)
         tensors = (pullback_leg(tensors_ortho, metric, axis=2, adjoint_guide=False)
                    if (metric is not None and not adjoint_guide) else tensors_ortho)
-        head_tensors = tensors_ortho if head_mode == 'hs' else tensors
-        factors = chain_heads(head_tensors, weight, head_mode=head_mode, init_vec=init_vec)
+        factors = chain_heads(tensors_ortho, weight)
         return tensors, factors, overlap
 
     # Variable-dim chain list: each element has shape (terms, b_l, d_j, b_r)
@@ -859,7 +845,6 @@ def compress_chain(
 
     tensors = (_pullback_list(tensors_ortho, metric, axis=1, adjoint_guide=False)
                if (metric is not None and not adjoint_guide) else tensors_ortho)
-    head_tensors = tensors_ortho if head_mode == 'hs' else tensors
 
     weight = jnp.einsum('tik,til->kl', overlap.conj(), jnp.einsum('tij,tjl->til', grams, overlap))
     weight = 0.5 * (weight + weight.conj().T) if is_complex else 0.5 * (weight + weight.T)
@@ -867,23 +852,7 @@ def compress_chain(
     r_cur = jnp.sqrt(jnp.clip(vals, 0.0))[:, None] * vecs.conj().T
 
     heads = []
-    if isinstance(metric, (list, tuple)):
-        iv_list = [(m.dual_init_vec if adjoint_guide else m.init_vec) if m is not None else None for m in metric]
-    elif init_vec is None:
-        iv_list = None
-    else:
-        iv_arr = jnp.asarray(init_vec)
-        iv_list = [iv_arr[j] if iv_arr.ndim == 2 else iv_arr for j in range(length)]
-    for j in range(length):
+    for t_j in tensors_ortho:
         heads.append(r_cur)
-        if head_mode == 'hs':
-            moved = jnp.einsum('ab,bpk->apk', r_cur, head_tensors[j]).reshape(-1, head_tensors[j].shape[2])
-            _, r_cur = qr(moved)
-        else:
-            iv_j = None if (iv_list is None or iv_list[j] is None) else jnp.asarray(iv_list[j], dtype=head_tensors[j].dtype)
-            scalar = (head_tensors[j][:, 0, :] if iv_j is None
-                      else jnp.einsum('lpk,p->lk', head_tensors[j], iv_j.conj()))
-            r_cur = r_cur @ scalar
-            nrm = jnp.linalg.norm(r_cur)
-            r_cur = jnp.where(nrm > 0.0, r_cur / jnp.where(nrm > 0.0, nrm, 1.0), r_cur)
+        _, r_cur = qr(jnp.einsum('ab,bpk->apk', r_cur, t_j).reshape(-1, t_j.shape[2]))
     return tuple(tensors), tuple(heads), overlap

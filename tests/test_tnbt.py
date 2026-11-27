@@ -748,7 +748,7 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     assert lj.shape == (2, 2) and qj.shape == (2, 3)
     assert float(jnp.linalg.norm((m - lj @ qj) @ w.conj().T)) < 1e-14
 
-    # 2. `bt.compress_chain` `adjoint_guide=True` invariance (5D & list) + `head_mode='hs'` with non-unitary metric
+    # 2. `bt.compress_chain` `adjoint_guide=True` invariance (5D & list) + L1 partial-trace heads with non-unitary metric
     s_scale = jnp.diag(jnp.asarray([1.0, 10.0, 1.0]))
     s_inv = jnp.linalg.inv(s_scale)
     lm_sc = bt.LocalMetric(to_ortho=s_scale[None], from_ortho=s_inv[None])
@@ -770,7 +770,7 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     c_hs = jnp.asarray(rng.standard_normal((2, 2, 1, 3, 1)))
     s_hs = jnp.asarray([[1.0, 0.3, -0.2], [0.0, 2.0, 0.4], [0.0, 0.0, 0.5]])
     lm_hs = bt.LocalMetric(to_ortho=s_hs, from_ortho=jnp.linalg.inv(s_hs))
-    t_hs, f_hs, _ = bt.compress_chain(c_hs, jnp.ones((2, 1, 1)), 3, metric=lm_hs, head_mode='hs', exact=True)
+    t_hs, f_hs, _ = bt.compress_chain(c_hs, jnp.ones((2, 1, 1)), 3, metric=lm_hs, exact=True)
     w0_hs = jnp.sum(c_hs[0, :, 0, :, 0] ** 2, axis=1)
     c1_pulled = c_hs[1, :, 0, :, 0] @ s_hs
     g1_exact = jnp.einsum('t,tp,tq->pq', w0_hs, c1_pulled, c1_pulled)

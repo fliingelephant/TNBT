@@ -660,17 +660,19 @@ def test_unified_dual_anchor_no_skip_zero_and_direct_backbone_overlap():
     )
     assert info_het['max_tr_err'] < 1e-12 and np.all(np.isfinite(out_het))
 
-    # 5. #8: Variable-dim list path in bt.compress_chain resolves sigma=1e-11 without squaring (vacuum & hs)
+    # 5. #8: Variable-dim list path in bt.compress_chain resolves sigma=1e-11 without squaring and preserves Frobenius norm
+    assert 'head_mode' not in inspect.signature(bt.compress_chain).parameters
+    assert 'head_mode' not in inspect.signature(bt.chain_heads).parameters
     sig = 1e-11
     c_list = [
         jnp.zeros((2, 1, 2, 1), dtype=jnp.float64).at[0, 0, 0, 0].set(1.0).at[1, 0, 0, 0].set(1.0),
         jnp.zeros((2, 1, 2, 1), dtype=jnp.float64).at[0, 0, 0, 0].set(1.0).at[1, 0, 1, 0].set(sig),
     ]
     g_list = jnp.ones((2, 1, 1), dtype=jnp.float64)
-    for mode in ('vacuum', 'hs'):
-        _, heads_l, _ = bt.compress_chain(c_list, g_list, cap=2, head_mode=mode, exact=True)
-        svs = jnp.linalg.svd(heads_l[1], compute_uv=False)
-        assert float(jnp.min(svs)) > 0.5 * sig and abs(float(jnp.min(svs)) - sig) < 0.2 * sig
+    _, heads_l, _ = bt.compress_chain(c_list, g_list, cap=2, exact=True)
+    svs = jnp.linalg.svd(heads_l[1], compute_uv=False)
+    assert float(jnp.min(svs)) > 0.5 * sig and abs(float(jnp.min(svs)) - sig) < 0.2 * sig
+    assert abs(float(jnp.linalg.norm(heads_l[1])) - float(jnp.linalg.norm(heads_l[0]))) < 1e-13
 
 
 def test_spectroscopy_explicit_pilot_controls_and_distinct_dipoles():

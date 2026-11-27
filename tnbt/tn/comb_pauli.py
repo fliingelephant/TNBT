@@ -1607,7 +1607,7 @@ def build_coupled_future(
                 for g in grams_s
             ], axis=0)
             tensors, heads, ov = bt.compress_chain(
-                padded, g_arr, bundle_rank, seed=seed + s, exact=True, head_mode='hs',
+                padded, g_arr, bundle_rank, seed=seed + s, exact=True,
             )
             arm_bundles.append((tensors, heads))
             arm_overlaps[s] = ov

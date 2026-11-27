@@ -330,6 +330,10 @@ def pad_roots(roots, arm_rank, back_rank, site_dims, *, exact='e0'):
         for s, root in enumerate(roots)
     ]
     idx_arr = [jnp.asarray(i, dtype=jnp.int64) for i in range(n + 1)]
+    for s in range(n - 1):
+        padded[s], padded[s + 1] = shift_right(
+            padded[s], padded[s + 1], exact=exact, prefix_sites=idx_arr[s + 1],
+        )
     for s in range(n - 1, 0, -1):
         padded[s - 1], padded[s] = shift_left(
             padded[s - 1], padded[s], cap=back_rank, exact=exact, suffix_sites=idx_arr[n - s],
@@ -1183,7 +1187,7 @@ def _pair_gate_swap(root_l, root_r, phi, cap, exact, center_right, prefix_sites,
     return new_l, new_r
 
 
-def make_tebd_propagator(hamiltonian, *, n_substeps=1, bt_slack=2):
+def make_tebd_propagator(hamiltonian, *, n_substeps=1, slack=2):
     """Build a pluggable 2nd-order swap-network TEBD propagator for `comb_1ex`."""
     raw_h = np.asarray(hamiltonian)
     h = raw_h.astype(np.complex128 if np.iscomplexobj(raw_h) else np.float64)
@@ -1203,7 +1207,7 @@ def make_tebd_propagator(hamiltonian, *, n_substeps=1, bt_slack=2):
         backbone_carry=backbone_carry,
         init_back_carry_fn=lambda: {3: jnp.ones((1, 1), dtype=jnp.float64)},
         n_substeps=n_substeps,
-        bt_slack=bt_slack,
+        slack=slack,
     )
 
 
@@ -1341,7 +1345,7 @@ def compress_backbone(proj_roots, cap, seed=0):
 
 def build_future(
     hamiltonian, site_params, shared_bath, step_fs, *,
-    degree=6, observables=None, max_lags=75, stop_tol=2e-3,
+    degree=6, observables=None, max_lags=75, stop_tol=1e-2,
     dual_arm_rank=6, dual_back_rank=6, bundle_rank=16,
     backbone_bt=True, backbone_bundle_rank=16,
     propagator=None, k_exp=2, krylov_dim=6, expander=expand_bond_cbe,
@@ -1401,12 +1405,11 @@ def build_future(
     has_bath = any(m > 0 for m in mode_counts)
     states = []
     for net0 in init_nets:
-        roots = canonicalize(net0, exact='e0')
         arms = [
             arm_ops.initial_arms((site_dims[s],), 1, init_vec=init_vecs[s], bond=dual_arm_rank)[0]
             for s in range(n_sites)
         ]
-        roots = pad_roots(roots, dual_arm_rank, dual_back_rank, site_dims, exact='e0')
+        roots = pad_roots(net0, dual_arm_rank, dual_back_rank, site_dims, exact='e0')
         if has_bath:
             # Opening Strang half-step aligns backward/pilot lags with the forward staggered cut boundary.
             roots = propagator(roots, 0.5 * dt_signed, 0, dual_back_rank, exact='e0')
@@ -1421,7 +1424,7 @@ def build_future(
 
     used = 0
     if states:
-        cum_mem, quiet = 0.0, 0
+        lag_mems = []
         for lag in range(max_lags):
             lag_mem = 0.0
             for st in states:
@@ -1462,9 +1465,8 @@ def build_future(
                         root_terms[site].append(roots[site])
             used = lag + 1
             if stop_tol > 0.0:
-                cum_mem += lag_mem
-                quiet = quiet + 1 if (used >= 3 and cum_mem > 0.0 and lag_mem <= stop_tol * cum_mem) else 0
-                if quiet >= 2:
+                lag_mems.append(lag_mem)
+                if bt.should_stop_lags(lag_mems, stop_tol):
                     break
     lags_used = [used] * len(init_nets)
 

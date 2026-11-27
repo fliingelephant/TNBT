@@ -573,9 +573,11 @@ def pad_roots(roots, arm_rank, back_rank, site_dims=None, *, exact='e0'):
         jnp.pad(r, ((0, b[s] - r.shape[0]), (0, 0), (0, a_site[s] - r.shape[2]), (0, b[s + 1] - r.shape[3])))
         for s, r in enumerate(roots)
     ]
+    for s in range(n - 1):
+        padded[s], padded[s + 1] = shift_right(padded[s], padded[s + 1], exact=exact)
     for s in range(n - 1, 0, -1):
         padded[s - 1], padded[s] = shift_left(
-            padded[s - 1], padded[s], cap=min(back_rank, b[s]), exact=exact,
+            padded[s - 1], padded[s], cap=back_rank, exact=exact,
         )
     return padded
 
@@ -1119,29 +1121,6 @@ def _arm_sweep_trace(r_cur, a_cur, at_cur, mpo, gates, bundles, arm_rank, back_r
     return tuple(r_list), tuple(a_list), (tuple(at_list) if at_list is not None else None), tuple(lt_list)
 
 
-def _pre_expand_cbe(roots, mpo, cap, k_exp, exact='e0'):
-    n = len(roots)
-    if n <= 1 or k_exp <= 0:
-        return list(roots)
-    roots = list(roots)
-    right_envs = [None] * (n + 1)
-    right_envs[n] = jnp.ones((1, 1, 1), dtype=jnp.float64)
-    for s in range(n - 1, 0, -1):
-        right_envs[s] = update_right_env(right_envs[s + 1], roots[s], mpo[s])
-    left_env = jnp.ones((1, 1, 1), dtype=jnp.float64)
-    for s in range(n - 1):
-        roots[s], bond = expand_bond_cbe(
-            roots[s], roots[s + 1], mpo[s], mpo[s + 1],
-            left_env, right_envs[s + 2], cap, k_exp, jnp.asarray(s, dtype=jnp.int64), exact=exact,
-        )
-        left_env = update_left_env(left_env, roots[s], mpo[s])
-        roots[s + 1] = absorb_left(bond, roots[s + 1])
-    for s in range(n - 1, 0, -1):
-        bond, roots[s] = split_left(roots[s], cap=cap, exact=exact)
-        roots[s - 1] = absorb_right(roots[s - 1], bond)
-    return roots
-
-
 # ---------------------------------------------------------------------------
 # 5. Observability Gramians, backbone bundle, and dual/primal pass
 # ---------------------------------------------------------------------------
@@ -1288,7 +1267,7 @@ def _project_and_compress_backbone(
 
 def build_future(
     n_sites, mpo_adj, site_params, shared_bath, step_fs, *,
-    degree=4, observables=None, max_lags=60, stop_tol=2e-3,
+    degree=4, observables=None, max_lags=60, stop_tol=1e-2,
     dual_arm_rank=6, dual_back_rank=12, bundle_rank=12,
     arm_bt=True, backbone_bt=True, backbone_bundle_rank=16,
     k_exp=4, krylov_dim=10, n_substeps=1, seed=0,
@@ -1404,14 +1383,15 @@ def build_future(
     for idx, (obs_eff, nrm0) in enumerate(prepped):
         if common_scale == 0.0 or nrm0 <= 1e-14 * common_scale:
             continue
-        roots = canonicalize([obs_eff[0] / common_scale] + list(obs_eff[1:]), exact='e0')
         arms = (
             [arm_ops.initial_arms((site_dims[s],), 1, init_vec=init_vecs[s], bond=dual_arm_rank)[0]
              for s in range(n_sites)]
             if has_bath else None
         )
-        roots = pad_roots(roots, dual_arm_rank if has_bath else 1, dual_back_rank, site_dims, exact='e0')
-        roots = _pre_expand_cbe(roots, mpo_adj, dual_back_rank, k_exp, exact='e0')
+        roots = pad_roots(
+            [obs_eff[0] / common_scale] + list(obs_eff[1:]),
+            dual_arm_rank if has_bath else 1, dual_back_rank, site_dims, exact='e0',
+        )
         roots_t = tuple(roots)
         arms_t = tuple(arms) if arms is not None else None
         at_t = (
@@ -1431,7 +1411,7 @@ def build_future(
 
     lags_used = [0] * len(prepped)
     if states:
-        cum_norm, quiet, used = 0.0, 0, 0
+        lag_mems, used = [], 0
         for lag in range(max_lags):
             lag_weight = 0.0
             for st in states:
@@ -1451,9 +1431,8 @@ def build_future(
                     lag_weight += float(lag_w_j)
             used = lag + 1
             if stop_tol > 0.0:
-                cum_norm += lag_weight
-                quiet = quiet + 1 if (used >= 3 and cum_norm > 0.0 and lag_weight <= stop_tol * cum_norm) else 0
-                if quiet >= 2:
+                lag_mems.append(lag_weight)
+                if bt.should_stop_lags(lag_mems, stop_tol):
                     break
         for idx in active_idx:
             lags_used[idx] = used
@@ -1501,7 +1480,8 @@ def build_future(
 
 def build_coupled_future(
     n_sites, mpo, built, dt, *,
-    observables=None, max_lags=30, dual_arm_rank=8, dual_back_rank=12,
+    observables=None, max_lags=30, stop_tol=1e-2,
+    dual_arm_rank=8, dual_back_rank=12,
     bundle_rank=12, arm_bt=True, backbone_bt=True, backbone_bundle_rank=16,
     k_exp=4, krylov_dim=10, arm_krylov_dim=10, n_substeps=1,
     seed=0, adjoint=True, guide=None,
@@ -1512,6 +1492,7 @@ def build_coupled_future(
     mpos = built['adj_mpos'] if adjoint else built['mpos']
     t_vecs = built['adj_t_vecs'] if adjoint else built['t_vecs']
     init_vecs = built['e_ids'] if adjoint else built['v_vac']
+    vac_rows = tuple(v / jnp.linalg.norm(v) for v in init_vecs)
     alpha_pass = 1.0 if adjoint else pauli_alpha(n_sites)
 
     sub_half, sub_full = strang_substeps(n_substeps, has_bath=True)
@@ -1530,7 +1511,8 @@ def build_coupled_future(
     max_n = max((n for _, n in prepped), default=0.0)
     common_scale = (max_n * float(np.sqrt(sum((n / max_n) ** 2 for _, n in prepped)))) if max_n > 0.0 else 0.0
 
-    for obs_eff, nrm0 in prepped:
+    states, active_idx = [], []
+    for idx, (obs_eff, nrm0) in enumerate(prepped):
         if common_scale == 0.0 or nrm0 <= 1e-14 * common_scale:
             continue
         r_b = canonicalize([obs_eff[0] / common_scale] + list(obs_eff[1:]), exact='e0')
@@ -1547,35 +1529,59 @@ def build_coupled_future(
             k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=sub_half,
             back_bundle=g_back, arm_transfers=at_b, exact='e0',
         )
-        for _ in range(max_lags):
-            for s in range(n_sites):
-                if s:
-                    r_b[s - 1], r_b[s] = shift_right(r_b[s - 1], r_b[s], exact='e0')
-                b_t, b_h = g_bundles[s] if (g_bundles is not None and g_bundles[s] is not None) else (None, None)
-                r_b[s], a_b[s], tr, _ = update_coupled_arm(
-                    r_b[s], a_b[s], mpos, t_vecs, dt,
-                    cap=dual_arm_rank, tdvp_cap=dual_arm_rank, krylov_dim=arm_krylov_dim,
-                    bundle=b_t, heads=b_h, alpha=alpha_pass,
-                )
-                if at_b is not None:
-                    at_b[s] = (tr if b_t is not None
-                               else arm_ops.bundle_overlap(None, a_b[s], a_dim=r_b[s].shape[2]))
-            r_b = apply_tdvp(
-                r_b, mpo, dt, n_sites - 1, dual_back_rank,
-                k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=sub_full,
-                back_bundle=g_back, arm_transfers=at_b, exact='e0',
-            )
-            if arm_bt:
-                grams, _ = root_grams(r_b, dual_arm_rank)
-                for s in range(n_sites):
-                    arm_terms[s][0].append(a_b[s])
-                    arm_terms[s][1].append(grams[s])
-            if with_back_bt:
-                snap_b = strip_global_identity(r_b, a_b, [built['e_ids']] * n_sites) if adjoint else r_b
-                for s in range(n_sites):
-                    root_terms[s].append(snap_b[s])
+        states.append([r_b, a_b, at_b])
+        active_idx.append(idx)
 
-    has_samples = bool((arm_terms and arm_terms[0][0]) or (root_terms and root_terms[0]))
+    lags_used = [0] * len(prepped)
+    if states:
+        lag_mems, used = [], 0
+        for lag in range(max_lags):
+            lag_mem = 0.0
+            for st in states:
+                r_b, a_b, at_b = st
+                for s in range(n_sites):
+                    if s:
+                        r_b[s - 1], r_b[s] = shift_right(r_b[s - 1], r_b[s], exact='e0')
+                    b_t, b_h = g_bundles[s] if (g_bundles is not None and g_bundles[s] is not None) else (None, None)
+                    r_b[s], a_b[s], tr, _ = update_coupled_arm(
+                        r_b[s], a_b[s], mpos, t_vecs, dt,
+                        cap=dual_arm_rank, tdvp_cap=dual_arm_rank, krylov_dim=arm_krylov_dim,
+                        bundle=b_t, heads=b_h, alpha=alpha_pass,
+                    )
+                    if at_b is not None:
+                        at_b[s] = (tr if b_t is not None
+                                   else arm_ops.bundle_overlap(None, a_b[s], a_dim=r_b[s].shape[2]))
+                r_b = apply_tdvp(
+                    r_b, mpo, dt, n_sites - 1, dual_back_rank,
+                    k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=sub_full,
+                    back_bundle=g_back, arm_transfers=at_b, exact='e0',
+                )
+                st[0] = r_b
+                if arm_bt or stop_tol > 0.0:
+                    grams, _ = root_grams(tuple(r_b), dual_arm_rank)
+                    for s in range(n_sites):
+                        if arm_bt:
+                            arm_terms[s][0].append(a_b[s])
+                            arm_terms[s][1].append(grams[s])
+                        if stop_tol > 0.0:
+                            v_u = arm_ops.contract_arm(a_b[s], vac_rows)
+                            g_s = grams[s]
+                            tot_n2 = float(jnp.sum(jnp.diagonal(g_s)))
+                            u_n2 = float(jnp.vdot(v_u, g_s[:v_u.shape[0], :v_u.shape[0]] @ v_u).real)
+                            lag_mem += max(tot_n2 - u_n2, 0.0)
+                if with_back_bt:
+                    snap_b = strip_global_identity(r_b, a_b, [built['e_ids']] * n_sites) if adjoint else r_b
+                    for s in range(n_sites):
+                        root_terms[s].append(snap_b[s])
+            used = lag + 1
+            if stop_tol > 0.0:
+                lag_mems.append(lag_mem)
+                if bt.should_stop_lags(lag_mems, stop_tol):
+                    break
+        for idx in active_idx:
+            lags_used[idx] = used
+
+    has_samples = any(u > 0 for u in lags_used)
     arm_bundles = None
     arm_overlaps = [None] * n_sites
     if arm_bt and has_samples:
@@ -1617,7 +1623,7 @@ def build_coupled_future(
 
     eff_rank = max((b[0][0].shape[0] for b in arm_bundles if b is not None), default=None) if arm_bundles is not None else None
     info = dict(
-        basis='coupled', observables=len(observables),
+        basis='coupled', observables=len(observables), lags_used=lags_used,
         bundle_rank=eff_rank,
         arm_bt=arm_bt, backbone_bt=with_back_bt,
         backbone_bundle_rank=backbone_bundle_rank if with_back_bt else None,

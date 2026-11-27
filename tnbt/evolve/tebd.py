@@ -39,7 +39,7 @@ def make_swap_propagator(
     backbone_carry,
     init_back_carry_fn=None,
     n_substeps=1,
-    bt_slack=2,
+    slack=2,
 ):
     """Build a 2nd-order swap-network TEBD propagator decoupled from TN internals."""
     fwd_layers = odd_even_swap_schedule(n_sites)
@@ -68,7 +68,7 @@ def make_swap_propagator(
             return roots
         use_bt = back_bundle is not None and arm_transfers is not None
         back_tensors, back_heads = back_bundle if use_bt else (None, None)
-        swap_cap = cap + bt_slack if use_bt else cap
+        swap_cap = cap + slack
 
         sub_dt = float(duration_fs) / float(n_substeps)
         half_dt = 0.5 * sub_dt
@@ -102,18 +102,22 @@ def make_swap_propagator(
             for s in range(n_sites):
                 roots[s] = apply_onsite(roots[s], half_phases[s])
 
-            if use_bt:
+            if use_bt or slack > 0:
                 cur = _move_center(roots, cur, n_sites - 1, exact)
-                transfer_back = init_back_carry_fn()
+                transfer_back = init_back_carry_fn() if use_bt else None
                 for s in range(n_sites - 1, 0, -1):
-                    reading, weights = backbone_prep(
-                        back_tensors[s], back_heads[s], arm_transfers[s], transfer_back,
-                    )
+                    if use_bt:
+                        reading, weights = backbone_prep(
+                            back_tensors[s], back_heads[s], arm_transfers[s], transfer_back,
+                        )
+                    else:
+                        weights = None
                     bond, roots[s] = split_left(
                         roots[s], cap=cap, exact=exact,
                         suffix_sites=idx_arr[n_sites - s], weights=weights,
                     )
-                    transfer_back = backbone_carry(reading, roots[s])
+                    if use_bt:
+                        transfer_back = backbone_carry(reading, roots[s])
                     roots[s - 1] = absorb_right(roots[s - 1], bond)
                 cur = 0
             else:

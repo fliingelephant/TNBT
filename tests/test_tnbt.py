@@ -463,7 +463,7 @@ def test_site_specific_variable_mode_counts_and_adaptive_lags():
     )
     t_adapt, r_adapt, info_adapt = solve(
         case, step_fs=8.0, degree=4, arm_rank=8, back_rank=8,
-        observability='full', observables=obs3, max_lags=40, stop_tol=5e-3,
+        observability='full', observables=obs3, max_lags=40, stop_tol=1e-2,
         dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
     )
     assert np.allclose(t_fixed, t_adapt) and not info_fixed['shared_bath']

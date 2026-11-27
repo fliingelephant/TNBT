@@ -92,7 +92,7 @@ def solve(
     expander=comb_1ex.expand_bond_cbe,
     observables=None,
     max_lags=75,
-    stop_tol=2e-3,
+    stop_tol=1e-2,
     dual_arm_rank=6,
     dual_back_rank=6,
     bundle_rank=16,
@@ -187,13 +187,12 @@ def solve(
     ))
     rotations = dict(zip(durations, spectral_maps(hamiltonian, jnp.asarray(durations, dtype=jnp.float64))))
 
-    roots = comb_1ex.canonicalize(comb_1ex.matrix_network(rho0), exact=back_exact)
     site_dims = tuple(tuple(g.shape[-1] for g in site_gates) for site_gates in gates)
     arms = [
         arm_ops.initial_arms((site_dims[s],), 1, init_vec=leg_metrics[s].init_vec, bond=arm_rank)[0]
         for s in range(n_sites)
     ]
-    roots = comb_1ex.pad_roots(roots, arm_rank, back_rank, site_dims, exact=back_exact)
+    roots = comb_1ex.pad_roots(comb_1ex.matrix_network(rho0), arm_rank, back_rank, site_dims, exact=back_exact)
     arm_transfers = (
         [arm_ops.bundle_overlap(
             bundles[s][0] if (bundles is not None and bundles[s] is not None) else None,
@@ -813,7 +812,7 @@ def solve_manybody(
     arm_bt=True,
     backbone_bt=True,
     max_lags=60,
-    stop_tol=2e-3,
+    stop_tol=1e-2,
     dual_arm_rank=6,
     dual_back_rank=12,
     bundle_rank=12,
@@ -868,7 +867,8 @@ def solve_manybody(
                 return comb_pauli.build_coupled_future(
                     n_sites, mpo_adj if adjoint else mpo_fwd, built, step,
                     observables=(observables if adjoint else [init_roots]),
-                    max_lags=max_lags, dual_arm_rank=dual_arm_rank, dual_back_rank=dual_back_rank,
+                    max_lags=max_lags, stop_tol=stop_tol,
+                    dual_arm_rank=dual_arm_rank, dual_back_rank=dual_back_rank,
                     bundle_rank=bundle_rank, arm_bt=arm_bt, backbone_bt=backbone_bt,
                     backbone_bundle_rank=backbone_bundle_rank,
                     k_exp=k_exp, krylov_dim=krylov_dim, arm_krylov_dim=arm_krylov_dim,
@@ -995,9 +995,7 @@ def solve_manybody(
         else:
             gates = arms = site_dims = None
 
-        roots = comb_pauli.canonicalize(init_roots, exact=back_exact)
-        roots = comb_pauli.pad_roots(roots, arm_rank if has_bath else 1, back_rank, site_dims, exact=back_exact)
-        roots = comb_pauli._pre_expand_cbe(roots, mpo_fwd, back_rank, k_exp, exact=back_exact)
+        roots = comb_pauli.pad_roots(init_roots, arm_rank if has_bath else 1, back_rank, site_dims, exact=back_exact)
         arm_transfers = (
             tuple(
                 arm_ops.bundle_overlap(

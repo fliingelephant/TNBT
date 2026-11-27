@@ -1014,3 +1014,77 @@ def test_physical_metric_arm_truncation_and_custom_metric_interface():
             bath=dict(omega=[[1.0]], gamma=[[0.2]], c=[0.1], nfs=[2], eig_vals=(-1.0, +1.0)),
             observability='trace_only', custom_metric=bt.LocalMetric(),
         )
+
+
+def test_half_window_stop_tol_coupled_lags_and_pad_roots_canonical():
+    """Half-window `should_stop_lags` is dt-invariant, coupled BT honors `stop_tol`, and `pad_roots` sweeps L->R before cutting."""
+    # 1. Half-window early stopping: dt-invariant, oscillation-immune, disabled at stop_tol=0
+    assert not bt.should_stop_lags([1.0], 1e-2)
+    assert not bt.should_stop_lags([1.0, 0.0, 1.0, 0.0], 1e-2)
+    assert not bt.should_stop_lags([1e-4, 1e-3, 1e-2, 1.0], 1e-2)
+    assert not bt.should_stop_lags([1.0, 1e-6, 1e-6, 1e-6], 0.0)
+    t_stops = []
+    for dt in (0.5, 0.25, 0.1):
+        ws = []
+        for k in range(1, int(round(30.0 / dt)) + 1):
+            ws.append(float(np.exp(-k * dt)))
+            if bt.should_stop_lags(ws, 1e-2):
+                t_stops.append(k * dt)
+                break
+    assert len(t_stops) == 3 and max(t_stops) - min(t_stops) < 1.0
+
+    # 2. Coupled-bath `build_coupled_future` honors `stop_tol` (Heisenberg decay stops early; finite-T Fock primal runs cleanly)
+    mpo_f = comb_pauli.build_ising_mpo(2, 0.3, 0.4, adjoint=False)
+    mpo_a = comb_pauli.build_ising_mpo(2, 0.3, 0.4, adjoint=True)
+    built = bath.build_coupled_mpos([[1.0]], [[2.5]], [0.5], [3], eig_vals=(-1.0, +1.0), gamma_up=[[0.5]], basis='fock', n_bars=[0.25])
+    obs_c = [comb_pauli.sum_sz_roots(2)]
+    init_c = [comb_pauli.all_polarized_roots(2)]
+    f_fix = comb_pauli.build_coupled_future(
+        2, mpo_a, built, 0.5, observables=obs_c,
+        max_lags=20, stop_tol=0.0, dual_arm_rank=4, dual_back_rank=6, bundle_rank=6, adjoint=True,
+    )
+    f_adp = comb_pauli.build_coupled_future(
+        2, mpo_a, built, 0.5, observables=obs_c,
+        max_lags=20, stop_tol=1e-2, dual_arm_rank=4, dual_back_rank=6, bundle_rank=6, adjoint=True,
+    )
+    assert f_fix['info']['lags_used'] == [20]
+    assert 2 <= f_adp['info']['lags_used'][0] < 20
+    # Primal finite-T Fock relaxes to dressed polaron equilibrium (constant non-vacuum weight -> no false early stop)
+    f_primal = comb_pauli.build_coupled_future(
+        2, mpo_f, built, 0.5, observables=init_c,
+        max_lags=8, stop_tol=1e-2, dual_arm_rank=4, dual_back_rank=6, bundle_rank=6, adjoint=False,
+    )
+    assert f_primal['info']['lags_used'] == [8]
+
+    # 3. `pad_roots` L->R + R->L keeps dominant Schmidt component when input bond > back_rank (no blind isometry cut)
+    z_site = jnp.zeros((1, 4, 1, 1), dtype=jnp.float64).at[0, 3, 0, 0].set(1.0)
+    x_site = jnp.zeros((1, 4, 1, 1), dtype=jnp.float64).at[0, 1, 0, 0].set(1.0)
+    y_site = jnp.zeros((1, 4, 1, 1), dtype=jnp.float64).at[0, 2, 0, 0].set(1.0)
+    # Build 10*XXXX + 2*YYYY + 0.1*ZZZZ as bond-3 MPS, right-canonicalize, then cut to back_rank=2 (exact=None)
+    def _sum3(ws, ops):
+        out = []
+        for s in range(4):
+            bl, br = (1 if s == 0 else 3), (1 if s == 3 else 3)
+            core = jnp.zeros((bl, 4, 1, br), dtype=jnp.float64)
+            for k, (w, op) in enumerate(zip(ws, ops)):
+                val = (w if s == 0 else 1.0) * op[0, :, 0, 0]
+                core = core.at[0 if s == 0 else k, :, 0, 0 if s == 3 else k].set(val)
+            out.append(core)
+        return out
+    dom_mps = _sum3((10.0, 2.0, 0.1), (x_site, y_site, z_site))
+    dom_can = comb_pauli.canonicalize(dom_mps, exact=None)
+    p_cut = comb_pauli.pad_roots(dom_can, 1, 2, None, exact=None)
+    f_ref, f_cut = comb_pauli.vacuum_frame(dom_mps), comb_pauli.vacuum_frame(p_cut)
+    err2 = float(
+        comb_pauli.inner_product_frames(f_ref, f_ref)
+        + comb_pauli.inner_product_frames(f_cut, f_cut)
+        - 2.0 * comb_pauli.inner_product_frames(f_ref, f_cut)
+    )
+    # Exact optimal rank-2 error^2 is 0.1^2 * ||ZZZZ||^2 = 0.01 (NOT dropping 10^2=100 or 2^2=4!)
+    n_z = float(comb_pauli.inner_product_frames(comb_pauli.vacuum_frame([z_site] * 4), comb_pauli.vacuum_frame([z_site] * 4)))
+    assert abs(err2 - 0.01 * n_z) < 1e-11
+
+    # 4. `pair_complex_poles` respects `tol` for nearly-real poles
+    modes_tight = bath.pair_complex_poles([complex(-1.0, 5e-3)], [complex(1.0, 0.0)], tol=1e-4)
+    modes_loose = bath.pair_complex_poles([complex(-1.0, 5e-3)], [complex(1.0, 0.0)], tol=1e-2)
+    assert abs(modes_tight[0][0] + 5e-3) < 1e-14 and modes_loose[0][0] == 0.0

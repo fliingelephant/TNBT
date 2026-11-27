@@ -621,6 +621,18 @@ def build_observability(run_pass, *, observability='full', dual_iters=0):
     return q_metric
 
 
+def should_stop_lags(weights, stop_tol):
+    """Stop when the exponential tail estimate `(I_2 / I_1)^2` over `[0, T/2]` vs `[T/2, T]` is `<= stop_tol`."""
+    if stop_tol <= 0.0 or len(weights) < 2:
+        return False
+    mid = len(weights) // 2
+    first = sum(weights[:mid])
+    if first <= 0.0:
+        return False
+    ratio = sum(weights[mid:]) / first
+    return ratio * ratio <= stop_tol
+
+
 _EXACT_SVD_THRESHOLD = 256
 
 

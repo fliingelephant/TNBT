@@ -520,7 +520,7 @@ def pair_complex_poles(lams, weights, tol=1e-2):
                           float((wp - wm).real), float((wp + wm).imag)))
         else:
             used[i] = True
-            if abs(lams[i].imag) < 1e-2 * max(abs(lams[i].real), 1e-3):
+            if abs(lams[i].imag) < tol * max(abs(lams[i].real), 1e-3):
                 modes.append((0.0, float(-2.0 * lams[i].real),
                               float(weights[i].real), 0.0, 0.0, float(weights[i].imag)))
             else:

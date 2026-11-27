@@ -610,11 +610,11 @@ def leave_arm(root_shape_lr, factors, centers, alpha=1.0):
 
 
 def update_arm(root, arm, gates, cap=16, *, bundle=None, heads=None,
-               exact='e0', bundle_scale=1.0, alpha=1.0, metric=None):
+               exact='e0', alpha=1.0, metric=None):
     factors, centers = enter_arm(root, alpha)
     centers, updated, transfer, log_tau = arm_ops.advance_gaussian_arm(
         centers, arm, gates, (0, 3, 1), cap,
-        bundle=bundle, heads=heads, exact=exact, bundle_scale=bundle_scale, metric=metric,
+        bundle=bundle, heads=heads, exact=exact, metric=metric,
     )
     return leave_arm((root.shape[0], root.shape[3]), factors, centers, alpha), updated, transfer, log_tau
 
@@ -1026,18 +1026,14 @@ def apply_tdvp(roots, mpo, duration, center, cap=16, *, k_exp=4, krylov_dim=10,
 
 
 def _arm_sweep_trace(r_cur, a_cur, at_cur, mpo, gates, bundles, arm_rank, back_rank, k_exp,
-                     arm_exacts, bundle_scales, back_exact, uniform_arms, alpha=1.0,
+                     arm_exacts, back_exact, uniform_arms, alpha=1.0,
                      leg_metrics=None):
     n_sites = len(r_cur)
     r_list, a_list = list(r_cur), list(a_cur)
     at_list = list(at_cur) if at_cur is not None else None
     lt_list = [jnp.asarray(0.0, dtype=jnp.float64)] * n_sites
     i0_a, i1_a = (_uniform_interior(r_list, mpo, back_rank, k_exp) if uniform_arms else (0, 0))
-    per_site_sc = isinstance(bundle_scales, (tuple, list))
     per_site_ex = isinstance(arm_exacts, (tuple, list))
-
-    def _site_sc(s):
-        return bundle_scales[s] if per_site_sc else bundle_scales
 
     def _site_ex(s):
         return arm_exacts[s] if per_site_ex else arm_exacts
@@ -1045,12 +1041,12 @@ def _arm_sweep_trace(r_cur, a_cur, at_cur, mpo, gates, bundles, arm_rank, back_r
     def _site_lm(s):
         return None if leg_metrics is None else leg_metrics[s]
 
-    def _site_arm(r_s, a_s, g_s, b_s, h_s, sc_s, ex_s, lm_s):
+    def _site_arm(r_s, a_s, g_s, b_s, h_s, ex_s, lm_s):
         if len(a_s) == 0:
             return r_s, a_s, None, jnp.asarray(0.0, dtype=jnp.float64)
         return update_arm(
             r_s, a_s, g_s, arm_rank, bundle=b_s, heads=h_s,
-            exact=ex_s, bundle_scale=sc_s, alpha=alpha, metric=lm_s,
+            exact=ex_s, alpha=alpha, metric=lm_s,
         )
 
     if i1_a - i0_a >= 2:
@@ -1059,7 +1055,7 @@ def _arm_sweep_trace(r_cur, a_cur, at_cur, mpo, gates, bundles, arm_rank, back_r
                 r_list[s - 1], r_list[s] = shift_right(r_list[s - 1], r_list[s], exact=back_exact)
             b_s, h_s = bundles[s] if (bundles is not None and bundles[s] is not None) else (None, None)
             r_list[s], a_list[s], tr, lt_list[s] = _site_arm(
-                r_list[s], a_list[s], gates[s], b_s, h_s, _site_sc(s), _site_ex(s), _site_lm(s),
+                r_list[s], a_list[s], gates[s], b_s, h_s, _site_ex(s), _site_lm(s),
             )
             if at_list is not None and tr is not None:
                 at_list[s] = tr
@@ -1067,8 +1063,6 @@ def _arm_sweep_trace(r_cur, a_cur, at_cur, mpo, gates, bundles, arm_rank, back_r
         r_mid = jnp.stack(r_list[i0_a:i1_a])
         a_mid = tuple(jnp.stack([a_list[s][m] for s in range(i0_a, i1_a)]) for m in range(len(a_list[0])))
         g_mid = tuple(jnp.stack([gates[s][m] for s in range(i0_a, i1_a)]) for m in range(len(gates[0])))
-        sc_mid = (jnp.stack([jnp.asarray(bundle_scales[s], dtype=jnp.float64) for s in range(i0_a, i1_a)])
-                  if per_site_sc else jnp.broadcast_to(jnp.asarray(bundle_scales, dtype=jnp.float64), (i1_a - i0_a,)))
         ex0 = _site_ex(i0_a)
         ex_is_arr = not (ex0 is None or isinstance(ex0, str))
         ex_mid = jnp.stack([_site_ex(s) for s in range(i0_a, i1_a)]) if ex_is_arr else None
@@ -1083,17 +1077,17 @@ def _arm_sweep_trace(r_cur, a_cur, at_cur, mpo, gates, bundles, arm_rank, back_r
             b_mid = h_mid = None
 
         def _arm_scan(c_in, data):
-            r_s, a_s, g_s, b_s, h_s, sc_s, ex_s, s_s, si_s = data
+            r_s, a_s, g_s, b_s, h_s, ex_s, s_s, si_s = data
             lm_s = bt.LocalMetric(to_ortho=s_s, from_ortho=si_s) if has_lm else None
             cur, a_new, tr, lt = _site_arm(
-                absorb_left(c_in, r_s), a_s, g_s, b_s, h_s, sc_s,
+                absorb_left(c_in, r_s), a_s, g_s, b_s, h_s,
                 ex_s if ex_is_arr else ex0, lm_s,
             )
             q_s, c_out = split_right(cur, exact=back_exact)
             return c_out, (q_s, a_new, tr, lt)
 
         c_b, (q_mid, a_mid_new, tr_mid, lt_mid) = lax.scan(
-            _arm_scan, c_b, (r_mid, a_mid, g_mid, b_mid, h_mid, sc_mid, ex_mid, s_mid, si_mid),
+            _arm_scan, c_b, (r_mid, a_mid, g_mid, b_mid, h_mid, ex_mid, s_mid, si_mid),
         )
         for k in range(i1_a - i0_a):
             s = i0_a + k
@@ -1108,7 +1102,7 @@ def _arm_sweep_trace(r_cur, a_cur, at_cur, mpo, gates, bundles, arm_rank, back_r
                 r_list[s - 1], r_list[s] = shift_right(r_list[s - 1], r_list[s], exact=back_exact)
             b_s, h_s = bundles[s] if (bundles is not None and bundles[s] is not None) else (None, None)
             r_list[s], a_list[s], tr, lt_list[s] = _site_arm(
-                r_list[s], a_list[s], gates[s], b_s, h_s, _site_sc(s), _site_ex(s), _site_lm(s),
+                r_list[s], a_list[s], gates[s], b_s, h_s, _site_ex(s), _site_lm(s),
             )
             if at_list is not None and tr is not None:
                 at_list[s] = tr
@@ -1118,7 +1112,7 @@ def _arm_sweep_trace(r_cur, a_cur, at_cur, mpo, gates, bundles, arm_rank, back_r
                 r_list[s - 1], r_list[s] = shift_right(r_list[s - 1], r_list[s], exact=back_exact)
             b_s, h_s = bundles[s] if (bundles is not None and bundles[s] is not None) else (None, None)
             r_list[s], a_list[s], tr, lt_list[s] = _site_arm(
-                r_list[s], a_list[s], gates[s], b_s, h_s, _site_sc(s), _site_ex(s), _site_lm(s),
+                r_list[s], a_list[s], gates[s], b_s, h_s, _site_ex(s), _site_lm(s),
             )
             if at_list is not None and tr is not None:
                 at_list[s] = tr
@@ -1216,8 +1210,9 @@ def strip_global_identity(roots, arms=None, id_vecs=None):
                 alphas.append(e0)
             else:
                 iv = None if id_vecs is None else id_vecs[s]
-                rows = () if iv is None else (iv if isinstance(iv, (tuple, list)) else (iv,) * len(a))
-                v = arm_ops.contract_arm(a, tuple(r.conj() for r in rows))
+                rows = (None if iv is None
+                        else (tuple(r.conj() for r in iv) if isinstance(iv, (tuple, list)) else iv.conj()))
+                v = arm_ops.contract_arm(a, rows)
                 nrm = jnp.linalg.norm(v)
                 v = jnp.where(nrm > 0.0, v / jnp.where(nrm > 0.0, nrm, 1.0), 0.0)
                 alpha = v.conj()
@@ -1312,12 +1307,21 @@ def build_future(
         bath.metric(basis, site_params, shared_bath, degree, n_sites=n_sites, custom_metric=custom_metric)
         if has_bath else [bt.LocalMetric()] * n_sites
     )
-    t_scales = tuple(lm.mode_scales for lm in leg_metrics)
-    init_vecs = [lm.dual_init_vec if (has_bath and adjoint_bath) else None for lm in leg_metrics]
+    init_vecs = [(lm.dual_init_vec if adjoint_bath else lm.init_vec) if has_bath else None for lm in leg_metrics]
     adj_trace_vecs = [(lm.dual_trace_vec if adjoint_bath else lm.trace_vec) if has_bath else None for lm in leg_metrics]
     arm_exacts = tuple('e0' if tv is None else tv for tv in adj_trace_vecs)
     alpha_pass = 1.0 if adjoint_bath else pauli_alpha(n_sites)
     pass_metrics = None if adjoint_bath else tuple(leg_metrics)
+    vac_rows = []
+    for s in range(n_sites):
+        m_s, lm, iv = mode_counts[s], leg_metrics[s], init_vecs[s]
+        if m_s == 0 or adjoint_bath or lm.is_ortho:
+            vac_rows.append(None if iv is None else iv.conj())
+        else:
+            s_arr, _ = arm_ops._prep_arm_metric(lm, m_s)
+            g0 = (s_arr[:, :, 0] if iv is None
+                  else jnp.einsum('mqp,mp->mq', s_arr, jnp.broadcast_to(jnp.asarray(iv, dtype=s_arr.dtype), (m_s, s_arr.shape[-1]))))
+            vac_rows.append(jnp.einsum('mqp,mq->mp', s_arr, g0.conj()))
 
     if has_bath:
         raw_gates = bath.step_gates(
@@ -1362,7 +1366,7 @@ def build_future(
             r_cur, a_cur, at_cur, _ = _arm_sweep_trace(
                 r_cur, a_cur, at_cur, mpo_adj, step_gates, g_bundles,
                 dual_arm_rank, dual_back_rank, k_exp,
-                arm_exacts, t_scales, 'e0', uniform_dual_arms, alpha=alpha_pass,
+                arm_exacts, 'e0', uniform_dual_arms, alpha=alpha_pass,
                 leg_metrics=pass_metrics,
             )
             center = n_sites - 1
@@ -1377,13 +1381,7 @@ def build_future(
             lag_w = jnp.asarray(0.0, dtype=jnp.float64)
             for s in range(n_sites):
                 if mode_counts[s] > 0:
-                    if not adjoint_bath and not leg_metrics[s].is_ortho:
-                        s_arr, _ = arm_ops._prep_arm_metric(leg_metrics[s], mode_counts[s])
-                        v_rows = tuple(jnp.einsum('qp,q->p', s_arr[m], s_arr[m, :, 0].conj()) for m in range(mode_counts[s]))
-                        v_u = arm_ops.contract_arm(a_cur[s], v_rows)
-                    else:
-                        iv = init_vecs[s]
-                        v_u = arm_ops.contract_arm(a_cur[s], () if iv is None else (iv,) * mode_counts[s])
+                    v_u = arm_ops.contract_arm(a_cur[s], vac_rows[s])
                     g_s = grams[s]
                     tot_n2 = jnp.sum(jnp.diagonal(g_s))
                     u_n2 = jnp.vdot(v_u, g_s[:v_u.shape[0], :v_u.shape[0]] @ v_u).real
@@ -1420,7 +1418,7 @@ def build_future(
             tuple(
                 arm_ops.bundle_overlap(
                     g_bundles[s][0] if (g_bundles is not None and g_bundles[s] is not None) else None,
-                    arms_t[s] if arms_t is not None else None, t_scales[s], a_dim=roots_t[s].shape[2],
+                    arms_t[s] if arms_t is not None else None, a_dim=roots_t[s].shape[2],
                 )
                 for s in range(n_sites)
             )
@@ -1473,7 +1471,7 @@ def build_future(
             padded_list, gram_list = terms[s]
             tensors, factors, arm_ov = bt.compress_chain(
                 jnp.stack(padded_list, axis=1), jnp.stack(gram_list), bundle_rank,
-                seed=seed + s, scale=t_scales[s], metric=leg_metrics[s], adjoint_guide=not adjoint_bath,
+                seed=seed + s, metric=leg_metrics[s], adjoint_guide=not adjoint_bath,
             )
             terms[s] = None
             bundles.append((

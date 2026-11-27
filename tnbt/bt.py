@@ -9,7 +9,7 @@ Pure-JAX core with zero imports from any other `tnbt` module:
        - General exact Q:  `exact=(p, cols)` (arbitrary p conserved linear functionals)
      Uses QR-reduced square-root SVD (zero normal-equation squaring) and supports
      static-shape padding (`pad=True`).
-  2. Universal local leg basis/metric `LocalMetric(to_ortho, from_ortho, trace_vec)`
+  2. Universal local leg basis/metric `LocalMetric(to_ortho, from_ortho, trace_vec, init_vec)`
      (PyTree-native) with intrinsic adjoint `dual_map` and arbitrary-leg `pullback_leg`.
   3. Observability compression (`sketch_basis`, `compress_chain`, `chain_heads`) and
      unified primal-dual fixed-point driver `build_observability(..., dual_iters=0)`.
@@ -408,13 +408,14 @@ def cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False):
         eye_c = jnp.eye(columns, dtype=dtype)
         left, basis, tau = lax.cond(
             has_t,
-            lambda _: (_reflect_cols(matrix), _reflect_back(eye_c), t_norm.astype(jnp.float64)),
+            lambda _: (_reflect_cols(matrix).at[:, 0].set(matrix @ that),
+                       _reflect_back(eye_c), t_norm.astype(jnp.float64)),
             lambda _: (matrix, eye_c, jnp.asarray(0.0, dtype=jnp.float64)),
             None,
         )
         return (*_pad_cut_factors(left, basis, cap), tau) if pad else (left, basis, tau)
 
-    m_rot = _reflect_cols(matrix)
+    m_rot = _reflect_cols(matrix).at[:, 0].set(matrix @ that)
     w_rot = None if weight is None else _reflect_cols(weight)
     w_sub = None if w_rot is None else w_rot[:, 1:]
     m0 = m_rot[:, 0]
@@ -470,91 +471,89 @@ def cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False):
 class LocalMetric:
     """Universal PyTree-native local leg coordinate metric: `<y, x> = (S y)^H (S x)`.
 
-    Unifies system legs (trace-anchored Pauli B^(alpha)), bath legs (Bargmann, thermal Fock,
-    Wigner-Hermite), and temporal legs (CC-TEMPO):
+    Unifies system legs (trace-anchored Pauli B^(alpha)), bath legs (Bargmann, Fock,
+    Wigner-Hermite), and custom non-orthogonal bases:
       - `to_ortho`: `S` of shape `(d, d)` or `(M, d, d)`, or `None` when orthonormal (`S = I`).
       - `from_ortho`: `S^-1` of matching shape, or `None`.
-      - `trace_vec`: trace covector `t` of shape `(d,)`, or `None` when trace-anchored (`t = e_0`).
+      - `trace_vec`: trace covector `t` of shape `(d,)` or `(M, d)`, or `None` when `t = e_0`.
+      - `init_vec`: initial state vector `v_0` of shape `(d,)` or `(M, d)`, or `None` when `v_0 = e_0`.
     """
     to_ortho: object = None
     from_ortho: object = None
     trace_vec: object = None
+    init_vec: object = None
 
     @property
     def is_ortho(self):
         return self.to_ortho is None
 
     def _dual_trace_raw(self):
-        """Unnormalized dual trace covector `t_g = S^{-H} t` in orthonormal coordinates."""
-        if self.from_ortho is None:
-            return self.trace_vec
-        if self.from_ortho.ndim == 3:
-            if self.from_ortho.shape[0] == 0:
-                return None
-            fi = self.from_ortho[0]
-        else:
-            fi = self.from_ortho
-        if self.trace_vec is None:
-            return fi[0, :].conj()
-        return fi.conj().T @ self.trace_vec
+        """Unnormalized dual initial vector `t_g = S^{-H} t` in orthonormal coordinates (`None` means `e_0`)."""
+        fi, tv = self.from_ortho, self.trace_vec
+        if fi is None:
+            return tv
+        if fi.ndim == 2:
+            if tv is None:
+                return fi[0, :].conj()
+            if tv.ndim == 1:
+                return fi.conj().T @ tv
+            return jnp.einsum('ba,mb->ma', fi.conj(), tv)
+        if tv is None:
+            return fi[:, 0, :].conj()
+        if tv.ndim == 1:
+            return jnp.einsum('mba,b->ma', fi.conj(), tv)
+        return jnp.einsum('mba,mb->ma', fi.conj(), tv)
 
-    @property
-    def mode_scales(self):
-        """Per-mode `||S_m^{-H} t||` (shape `(M,)` for 3D `from_ortho`, else scalar `trace_norm`)."""
-        if self.from_ortho is not None and self.from_ortho.ndim == 3:
-            if self.from_ortho.shape[0] == 0:
-                return jnp.ones((0,), dtype=jnp.float64)
-            t_all = (self.from_ortho[:, 0, :].conj() if self.trace_vec is None
-                     else jnp.einsum('mba,b->ma', self.from_ortho.conj(), self.trace_vec))
-            return jnp.linalg.norm(t_all, axis=-1)
-        return self.trace_norm
-
-    @property
-    def trace_norm(self):
-        if self.from_ortho is not None and self.from_ortho.ndim == 3:
-            if self.from_ortho.shape[0] == 0:
-                return 1.0
-            return jnp.max(self.mode_scales)
+    def log_scale(self, n_modes):
+        """Total log-norm `sum_m log ||S_m^{-H} t_m||` across `n_modes` modes."""
         t_g = self._dual_trace_raw()
-        return 1.0 if t_g is None else jnp.linalg.norm(t_g)
+        if t_g is None or n_modes == 0:
+            return jnp.asarray(0.0, dtype=jnp.float64)
+        nrms = jnp.linalg.norm(t_g, axis=-1)
+        if nrms.ndim == 0:
+            return float(n_modes) * jnp.log(jnp.where(nrms > 0.0, nrms, 1.0))
+        return jnp.sum(jnp.log(jnp.where(nrms > 0.0, nrms, 1.0)))
+
+    @staticmethod
+    def _unit_or_none(vec):
+        if vec is None or (vec.ndim == 2 and vec.shape[0] == 0):
+            return None
+        nrm = jnp.linalg.norm(vec, axis=-1, keepdims=True)
+        u = vec / jnp.where(nrm > 0.0, nrm, 1.0)
+        if not isinstance(u, jax.core.Tracer):
+            if u.ndim == 1:
+                if float(jnp.linalg.norm(u[1:])) < 1e-14 and abs(float(jnp.real(u[0])) - 1.0) < 1e-14:
+                    return None
+            elif float(jnp.linalg.norm(u[:, 1:])) < 1e-14 and float(jnp.max(jnp.abs(u[:, 0] - 1.0))) < 1e-14:
+                return None
+        return u
 
     @property
     def dual_init_vec(self):
-        t_g = self._dual_trace_raw()
-        if t_g is None:
-            return None
-        nrm = jnp.linalg.norm(t_g)
-        u = t_g / jnp.where(nrm > 0.0, nrm, 1.0)
-        if (not isinstance(u, jax.core.Tracer)
-                and float(jnp.linalg.norm(u[1:])) < 1e-14
-                and abs(float(jnp.real(u[0])) - 1.0) < 1e-14):
-            return None
-        return u
+        """Unit dual initial vector `unit(S^{-H} t)`, or `None` when `e_0`."""
+        return self._unit_or_none(self._dual_trace_raw())
 
     @property
     def dual_trace_vec(self):
-        """Unit dual conserved covector `S e_0` (left fixed point of `dual_map(G)`), or `None` when `e_0`."""
-        if self.to_ortho is None:
-            return None
-        if self.to_ortho.ndim == 3:
-            if self.to_ortho.shape[0] == 0:
-                return None
-            v = self.to_ortho[:, :, 0]
-            nrm = jnp.linalg.norm(v, axis=-1, keepdims=True)
-            u = v / jnp.where(nrm > 0.0, nrm, 1.0)
-            if (not isinstance(u, jax.core.Tracer)
-                    and float(jnp.linalg.norm(u[:, 1:])) < 1e-14
-                    and float(jnp.max(jnp.abs(u[:, 0] - 1.0))) < 1e-14):
-                return None
-            return u
-        v = self.to_ortho[:, 0]
-        nrm = jnp.linalg.norm(v)
-        u = v / jnp.where(nrm > 0.0, nrm, 1.0)
-        if (not isinstance(u, jax.core.Tracer)
-                and float(jnp.linalg.norm(u[1:])) < 1e-14
-                and abs(float(jnp.real(u[0])) - 1.0) < 1e-14):
-            return None
-        return u
+        """Unit dual conserved covector `unit(S v_0)` (left fixed point of `dual_map(G)`), or `None` when `e_0`."""
+        s_mat, iv = self.to_ortho, self.init_vec
+        if s_mat is None:
+            return self._unit_or_none(iv)
+        if s_mat.ndim == 2:
+            if iv is None:
+                v = s_mat[:, 0]
+            elif iv.ndim == 1:
+                v = s_mat @ iv
+            else:
+                v = jnp.einsum('ab,mb->ma', s_mat, iv)
+        else:
+            if iv is None:
+                v = s_mat[:, :, 0]
+            elif iv.ndim == 1:
+                v = jnp.einsum('mab,b->ma', s_mat, iv)
+            else:
+                v = jnp.einsum('mab,mb->ma', s_mat, iv)
+        return self._unit_or_none(v)
 
 
 def dual_map(op, metric=None):
@@ -744,26 +743,28 @@ def _compress_chain_jit(chains, grams, tests, cap, exact):
 
 
 @partial(jax.jit, static_argnames=('head_mode',))
-def chain_heads(tensors, weight, scale=1.0, *, head_mode='vacuum', init_vec=None):
+def chain_heads(tensors, weight, *, head_mode='vacuum', init_vec=None):
     """Square-root observability factors `R_m (L, cap, cap)` propagated without per-bond squaring."""
     is_complex = jnp.iscomplexobj(tensors)
-    iv = None if init_vec is None else jnp.asarray(init_vec, dtype=tensors.dtype)
-    scales = jnp.broadcast_to(jnp.asarray(scale, dtype=jnp.float64), (tensors.shape[0],))
+    iv = (None if init_vec is None
+          else jnp.broadcast_to(jnp.asarray(init_vec, dtype=tensors.dtype), (tensors.shape[0], tensors.shape[2])))
     g0 = 0.5 * (weight + weight.conj().T) if is_complex else 0.5 * (weight + weight.T)
     values, vectors = jnp.linalg.eigh(g0)
     r0 = jnp.sqrt(jnp.clip(values, 0.0))[:, None] * vectors.conj().T
 
     def step(r_cur, data):
-        tensor, sc = data
+        tensor, iv_j = data
         if head_mode == 'hs':
             moved = jnp.einsum('ab,bpk->apk', r_cur, tensor).reshape(-1, tensor.shape[2])
             _, r_next = qr(moved)
         else:
-            scalar = sc * (tensor[:, 0, :] if iv is None else jnp.einsum('lpk,p->lk', tensor, iv.conj()))
+            scalar = tensor[:, 0, :] if iv_j is None else jnp.einsum('lpk,p->lk', tensor, iv_j.conj())
             r_next = r_cur @ scalar
+            nrm = jnp.linalg.norm(r_next)
+            r_next = jnp.where(nrm > 0.0, r_next / jnp.where(nrm > 0.0, nrm, 1.0), r_next)
         return r_next, r_cur
 
-    _, factors = lax.scan(step, r0, (tensors, scales))
+    _, factors = lax.scan(step, r0, (tensors, iv))
     return factors
 
 
@@ -783,7 +784,7 @@ def _pullback_list(items, metric, axis, adjoint_guide):
 
 def compress_chain(
     chains, grams, cap, *,
-    seed=0, scale=1.0, metric=None, adjoint_guide=False,
+    seed=0, metric=None, adjoint_guide=False,
     head_mode='vacuum', exact=None,
 ):
     """Compress 1D chain terms in physical orthonormal coordinates (`g = S c`).
@@ -792,7 +793,8 @@ def compress_chain(
     - `adjoint_guide=True`  (primal `c` -> dual `g`): push `c -> g` via `S`, then compress in `g`.
     Accepts a stacked 5D array `(L, terms, b, d, b)` or a list of per-site 4D arrays `(terms, b_l, d_j, b_r)`.
     """
-    init_vec = metric.dual_init_vec if (adjoint_guide and isinstance(metric, LocalMetric)) else None
+    init_vec = ((metric.dual_init_vec if adjoint_guide else metric.init_vec)
+                if isinstance(metric, LocalMetric) else None)
     if isinstance(chains, jnp.ndarray):
         if metric is not None and adjoint_guide:
             chains = pullback_leg(chains, metric, axis=3, adjoint_guide=True)
@@ -811,7 +813,7 @@ def compress_chain(
         tensors = (pullback_leg(tensors_ortho, metric, axis=2, adjoint_guide=False)
                    if (metric is not None and not adjoint_guide) else tensors_ortho)
         head_tensors = tensors_ortho if head_mode == 'hs' else tensors
-        factors = chain_heads(head_tensors, weight, scale=scale, head_mode=head_mode, init_vec=init_vec)
+        factors = chain_heads(head_tensors, weight, head_mode=head_mode, init_vec=init_vec)
         return tensors, factors, overlap
 
     # Variable-dim chain list: each element has shape (terms, b_l, d_j, b_r)
@@ -853,15 +855,23 @@ def compress_chain(
     r_cur = jnp.sqrt(jnp.clip(vals, 0.0))[:, None] * vecs.conj().T
 
     heads = []
-    iv = None if init_vec is None else jnp.asarray(init_vec, dtype=head_tensors[0].dtype)
-    scales = jnp.broadcast_to(jnp.asarray(scale, dtype=jnp.float64), (length,))
+    if isinstance(metric, (list, tuple)):
+        iv_list = [(m.dual_init_vec if adjoint_guide else m.init_vec) if m is not None else None for m in metric]
+    elif init_vec is None:
+        iv_list = None
+    else:
+        iv_arr = jnp.asarray(init_vec)
+        iv_list = [iv_arr[j] if iv_arr.ndim == 2 else iv_arr for j in range(length)]
     for j in range(length):
         heads.append(r_cur)
         if head_mode == 'hs':
             moved = jnp.einsum('ab,bpk->apk', r_cur, head_tensors[j]).reshape(-1, head_tensors[j].shape[2])
             _, r_cur = qr(moved)
         else:
-            scalar = scales[j] * (head_tensors[j][:, 0, :] if iv is None
-                                  else jnp.einsum('lpk,p->lk', head_tensors[j], iv.conj()))
+            iv_j = None if (iv_list is None or iv_list[j] is None) else jnp.asarray(iv_list[j], dtype=head_tensors[j].dtype)
+            scalar = (head_tensors[j][:, 0, :] if iv_j is None
+                      else jnp.einsum('lpk,p->lk', head_tensors[j], iv_j.conj()))
             r_cur = r_cur @ scalar
+            nrm = jnp.linalg.norm(r_cur)
+            r_cur = jnp.where(nrm > 0.0, r_cur / jnp.where(nrm > 0.0, nrm, 1.0), r_cur)
     return tuple(tensors), tuple(heads), overlap

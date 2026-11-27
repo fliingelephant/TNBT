@@ -124,9 +124,7 @@ def solve(
         basis, site_params, shared_bath, degree, n_sites=n_sites, custom_metric=custom_metric,
     )
     trace_vecs = [lm.trace_vec for lm in leg_metrics]
-    bundle_scales = [lm.mode_scales for lm in leg_metrics]
     arm_exacts = [None if back_exact is None else ('e0' if tv is None else tv) for tv in trace_vecs]
-    bath_mod.check_wh_limits(basis, degree, site_params, max(float(lm.trace_norm) for lm in leg_metrics), exact=back_exact)
 
     if propagator is None:
         propagator = comb_1ex.make_tdvp_propagator(
@@ -191,12 +189,15 @@ def solve(
 
     roots = comb_1ex.canonicalize(comb_1ex.matrix_network(rho0), exact=back_exact)
     site_dims = tuple(tuple(g.shape[-1] for g in site_gates) for site_gates in gates)
-    arms = arm_ops.initial_arms(site_dims, n_sites, bond=arm_rank)
+    arms = [
+        arm_ops.initial_arms((site_dims[s],), 1, init_vec=leg_metrics[s].init_vec, bond=arm_rank)[0]
+        for s in range(n_sites)
+    ]
     roots = comb_1ex.pad_roots(roots, arm_rank, back_rank, site_dims, exact=back_exact)
     arm_transfers = (
         [arm_ops.bundle_overlap(
             bundles[s][0] if (bundles is not None and bundles[s] is not None) else None,
-            arms[s], bundle_scales[s], a_dim=next(iter(roots[s].values())).shape[1],
+            arms[s], a_dim=next(iter(roots[s].values())).shape[1],
         ) for s in range(n_sites)]
         if back_bundle is not None else None
     )
@@ -225,7 +226,7 @@ def solve(
                 b_s, h_s = bundles[site] if (bundles is not None and bundles[site] is not None) else (None, None)
                 roots[site], arms[site], tr, log_taus[site] = comb_1ex.update_arm(
                     roots[site], arms[site], gates[site], arm_rank,
-                    bundle=b_s, heads=h_s, exact=arm_exacts[site], bundle_scale=bundle_scales[site],
+                    bundle=b_s, heads=h_s, exact=arm_exacts[site],
                     pad_arm=True, metric=leg_metrics[site],
                 )
                 if arm_transfers is not None and b_s is not None:
@@ -297,7 +298,10 @@ def linear_absorption(
     mu = np.asarray(dipole, dtype=np.complex128)
     vac_r = comb_multi.vacuum_network(n_sites)
     init_r = comb_multi.kick_ket(vac_r, mu, create=True)
-    init_a = comb_multi.initial_arms(prep['site_dims'])
+    init_a = [
+        arm_ops.initial_arms((dims,), 1, init_vec=lm.init_vec, stacked=True)[0]
+        for dims, lm in zip(prep['site_dims'], prep['leg_metrics'])
+    ]
     init_a_bwd = [
         arm_ops.initial_arms((dims,), 1, init_vec=lm.dual_init_vec, stacked=True)[0]
         for dims, lm in zip(prep['site_dims'], prep['leg_metrics'])
@@ -326,7 +330,7 @@ def linear_absorption(
     )
     corr = np.array([
         complex(comb_multi.comb_inner(
-            init_r, init_a_bwd, *saved[k], pair_mats=prep['pair_mats'], mode_scales=prep['mode_scales'],
+            init_r, init_a_bwd, *saved[k], pair_mats=prep['pair_mats'], log_scales=prep['log_scales'],
         ))
         for k in fwd_steps
     ], dtype=np.complex128)
@@ -383,7 +387,10 @@ def solve_2des(
     need_nr_se = bool(p_set & {'R4'}) or (bool(p_set & {'R6'}) and need_fe)
 
     vac_r = comb_multi.vacuum_network(n_sites)
-    vac_a = comb_multi.initial_arms(prep['site_dims'])
+    vac_a = [
+        arm_ops.initial_arms((dims,), 1, init_vec=lm.init_vec, stacked=True)[0]
+        for dims, lm in zip(prep['site_dims'], leg_metrics)
+    ]
     vac_a_bwd = [
         arm_ops.initial_arms((dims,), 1, init_vec=lm.dual_init_vec, stacked=True)[0]
         for dims, lm in zip(prep['site_dims'], leg_metrics)
@@ -593,10 +600,10 @@ def solve_2des(
         fut_t1 = fut_t2 = None
 
     batch_eg = (comb_multi.prepare_bra_batch(
-        [bwd_eg[k] for k in bwd_steps], pair_mats=prep['pair_mats'], mode_scales=prep['mode_scales'],
+        [bwd_eg[k] for k in bwd_steps], pair_mats=prep['pair_mats'], log_scales=prep['log_scales'],
     ) if bwd_eg is not None else None)
     batch_fe = (comb_multi.prepare_bra_batch(
-        [bwd_fe[k] for k in bwd_steps], pair_mats=prep['pair_mats'], mode_scales=prep['mode_scales'],
+        [bwd_fe[k] for k in bwd_steps], pair_mats=prep['pair_mats'], log_scales=prep['log_scales'],
     ) if bwd_fe is not None else None)
 
     a0_r = comb_multi.kick_ket(vac_r, mu1, create=True)
@@ -748,7 +755,7 @@ def spectrum_2des(t1, t3, responses, w_ref=0.0, *, pad_factor=4, gamma_fs=0.0):
 )
 def _manybody_step_jit(
     r_cur, a_cur, at_cur, mpo_fwd, half_step, full_step,
-    gates, bundles, back_tensors, back_heads, arm_exact_vecs, trace_vecs, bundle_scales, leg_metrics,
+    gates, bundles, back_tensors, back_heads, arm_exact_vecs, trace_vecs, leg_metrics,
     *, has_bath, back_rank, arm_rank, k_exp, krylov_dim, sub_half, n_substeps,
     back_exact, arm_exact_modes, uniform_arms, alpha_sys,
 ):
@@ -764,7 +771,7 @@ def _manybody_step_jit(
         )
         r_cur, a_cur, at_cur, log_taus = comb_pauli._arm_sweep_trace(
             r_cur, a_cur, at_cur, mpo_fwd, gates, bundles, arm_rank, back_rank, k_exp,
-            arm_exacts, bundle_scales, back_exact, uniform_arms, alpha=alpha_sys,
+            arm_exacts, back_exact, uniform_arms, alpha=alpha_sys,
             leg_metrics=leg_metrics,
         )
         r_cur = comb_pauli._tdvp_core(
@@ -781,10 +788,7 @@ def _manybody_step_jit(
         frame = comb_pauli.vacuum_frame(r_cur, log_taus)
     else:
         frame = tuple(
-            jnp.einsum(
-                'lpib,i->lpb', r_cur[s],
-                arm_ops.contract_arm(a_cur[s], (trace_vecs[s],) * len(a_cur[s]) if trace_vecs[s] is not None else ()),
-            )
+            jnp.einsum('lpib,i->lpb', r_cur[s], arm_ops.contract_arm(a_cur[s], trace_vecs[s]))
             for s in range(n_sites)
         )
     return r_cur, a_cur, at_cur, frame, comb_pauli.trace_frame(frame)
@@ -872,15 +876,12 @@ def solve_manybody(
                 )
 
             fut = bt.build_observability(_run_coupled_pass, observability=observability, dual_iters=dual_iters)
-        leg_metrics = trace_vecs = bundle_scales = arm_exacts = None
+        leg_metrics = trace_vecs = arm_exacts = None
     else:
         leg_metrics = (bath_mod.metric(basis, site_params, shared_bath, degree, n_sites=n_sites, custom_metric=custom_metric)
                        if has_bath else [bt.LocalMetric()] * n_sites)
         trace_vecs = tuple(lm.trace_vec for lm in leg_metrics)
-        bundle_scales = tuple(lm.mode_scales for lm in leg_metrics)
         arm_exacts = tuple(None if back_exact is None else ('e0' if tv is None else tv) for tv in trace_vecs)
-        if has_bath:
-            bath_mod.check_wh_limits(basis, degree, site_params, max(float(lm.trace_norm) for lm in leg_metrics), exact=back_exact)
         if future_metric is not None:
             fut = future_metric
         else:
@@ -987,7 +988,10 @@ def solve_manybody(
             )
             gates = tuple(tuple(sg[k] for k in range(sg.shape[0])) for sg in raw_gates_list)
             site_dims = tuple(tuple(g.shape[-1] for g in sg) for sg in gates)
-            arms = arm_ops.initial_arms(site_dims, n_sites, bond=arm_rank)
+            arms = [
+                arm_ops.initial_arms((site_dims[s],), 1, init_vec=leg_metrics[s].init_vec, bond=arm_rank)[0]
+                for s in range(n_sites)
+            ]
         else:
             gates = arms = site_dims = None
 
@@ -998,7 +1002,7 @@ def solve_manybody(
             tuple(
                 arm_ops.bundle_overlap(
                     bundles[s][0] if (bundles is not None and bundles[s] is not None) else None,
-                    arms[s] if arms is not None else None, bundle_scales[s], a_dim=roots[s].shape[2],
+                    arms[s] if arms is not None else None, a_dim=roots[s].shape[2],
                 )
                 for s in range(n_sites)
             )
@@ -1026,17 +1030,14 @@ def solve_manybody(
             f0 = comb_pauli.vacuum_frame(roots_t)
         else:
             f0 = tuple(
-                jnp.einsum(
-                    'lpib,i->lpb', roots_t[s],
-                    arm_ops.contract_arm(arms_t[s], (trace_vecs[s],) * len(arms_t[s]) if trace_vecs[s] is not None else ()),
-                )
+                jnp.einsum('lpib,i->lpb', roots_t[s], arm_ops.contract_arm(arms_t[s], trace_vecs[s]))
                 for s in range(n_sites)
             )
         _record(0.0, comb_pauli.trace_frame(f0), observe(f0), max(int(t.shape[3]) for t in roots_t))
         for step_idx in range(1, n_steps + 1):
             roots_t, arms_t, arm_transfers, fk, tr_k = _manybody_step_jit(
                 roots_t, arms_t, arm_transfers, mpo_fwd, half_step, full_step,
-                gates, bundles, back_tensors, back_heads, arm_exact_vecs, trace_vecs, bundle_scales, leg_metrics_t,
+                gates, bundles, back_tensors, back_heads, arm_exact_vecs, trace_vecs, leg_metrics_t,
                 has_bath=has_bath, back_rank=back_rank, arm_rank=arm_rank,
                 k_exp=k_exp, krylov_dim=krylov_dim, sub_half=sub_half, n_substeps=sub_full,
                 back_exact=back_exact, arm_exact_modes=arm_exact_modes,

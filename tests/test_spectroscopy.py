@@ -4,7 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from tnbt import bath, bt, isotropic_2des, linear_absorption, solve_2des, spectrum_2des
-from tnbt.tn import comb_multi
+from tnbt.tn import arm as arm_ops, comb_multi
 
 jax.config.update('jax_enable_x64', True)
 
@@ -148,20 +148,27 @@ def test_adjoint_comb_inner_product():
         (comb_multi.kick_ket(comb_multi.identity_network(3, 1), mu, True),
          comb_multi.kick_ket(comb_multi.kick_bra(comb_multi.kick_ket(vac_r, nu, True), mu, True), nu, True)),
     ]
-    for basis, degree in (('bargmann', 6), ('fock', 5)):
+    for basis, degree in (('bargmann', 6), ('wh', 6), ('fock', 5)):
         prep = comb_multi.prepare_propagator(h, b, 4.0, degree=degree, basis=basis)
-        vac_a = comb_multi.initial_arms(prep['site_dims'])
+        vac_a = [
+            arm_ops.initial_arms((dims,), 1, init_vec=lm.init_vec, stacked=True)[0]
+            for dims, lm in zip(prep['site_dims'], prep['leg_metrics'])
+        ]
+        vac_a_bwd = [
+            arm_ops.initial_arms((dims,), 1, init_vec=lm.dual_init_vec, stacked=True)[0]
+            for dims, lm in zip(prep['site_dims'], prep['leg_metrics'])
+        ]
         for idx, (o0, rho0) in enumerate(pairs):
             rf, af = comb_multi.evolve_state(
                 rho0, vac_a, h, b, 2, 4.0, degree=degree, arm_rank=28, back_rank=32,
                 k_exp=16, krylov_dim=10, adjoint=False, prebuilt=prep, basis=basis,
             )
             rb, ab = comb_multi.evolve_state(
-                o0, vac_a, h, b, 2, 4.0, degree=degree, arm_rank=28, back_rank=32,
+                o0, vac_a_bwd, h, b, 2, 4.0, degree=degree, arm_rank=28, back_rank=32,
                 k_exp=16, krylov_dim=10, adjoint=True, prebuilt=prep, basis=basis,
             )
-            v_fwd = complex(comb_multi.comb_inner(o0, vac_a, rf, af, pair_mats=prep['pair_mats']))
-            v_bwd = complex(comb_multi.comb_inner(rb, ab, rho0, vac_a, pair_mats=prep['pair_mats']))
+            v_fwd = complex(comb_multi.comb_inner(o0, vac_a_bwd, rf, af, pair_mats=prep['pair_mats'], log_scales=prep['log_scales']))
+            v_bwd = complex(comb_multi.comb_inner(rb, ab, rho0, vac_a, pair_mats=prep['pair_mats'], log_scales=prep['log_scales']))
             assert abs(v_fwd - v_bwd) < 5e-6, f'{basis} pair {idx}: {v_fwd} vs {v_bwd}'
 
             fut = comb_multi.build_observability_from_states(
@@ -171,7 +178,7 @@ def test_adjoint_comb_inner_product():
                 rho0, vac_a, h, b, 2, 4.0, degree=degree, arm_rank=28, back_rank=32,
                 k_exp=16, krylov_dim=10, adjoint=False, fut=fut, prebuilt=prep, basis=basis,
             )
-            v_bt = complex(comb_multi.comb_inner(o0, vac_a, rf_bt, af_bt, pair_mats=prep['pair_mats']))
+            v_bt = complex(comb_multi.comb_inner(o0, vac_a_bwd, rf_bt, af_bt, pair_mats=prep['pair_mats'], log_scales=prep['log_scales']))
             assert abs(v_fwd - v_bt) < 5e-6
 
 
@@ -324,14 +331,17 @@ def test_spectroscopy_wh_amplitude_monomer_complex_h_and_dark_state_cbe():
     _, _, s_1pt, _, _ = spectrum_2des(np.array([0.0, 2.0, 4.0]), np.array([0.0]), {'R1': np.ones((3, 1, 1), dtype=np.complex128)})
     assert s_1pt.shape[0] > 0 and s_1pt.shape[2] > 0 and np.all(np.isfinite(s_1pt))
 
-    # 6. Large 64-site x 16-mode WH local mode_scales & `basis='wh_anchored'` spectroscopy
+    # 6. Large 64-site x 16-mode WH & 100-mode D=8 log-space comb_inner spectroscopy
     h64 = np.zeros((64, 64), dtype=np.float64)
     b16 = dict(freq=[150.0] * 16, rate=[30.0] * 16, hr=[0.01] * 16, temp=[300.0] * 16)
     mu64 = np.zeros(64); mu64[0] = 1.0
     _, c64, _ = linear_absorption(h64, b16, mu64, 0, 2.0, degree=6, basis='wh', observability='trace_only')
     assert np.isfinite(c64[0]) and abs(c64[0] - 1.0) < 1e-11
-    _, c_wa, _ = linear_absorption(h2, b_zero, mu, 1, 2.0, degree=2, basis='wh_anchored', observability='trace_only')
-    assert abs(c_wa[0] - 1.0) < 1e-13 and abs(c_wa[1] - c_wh[1]) < 1e-13
+    b100 = dict(freq=[150.0] * 100, rate=[30.0] * 100, hr=[0.005] * 100, temp=[300.0] * 100)
+    _, c100_wh, _ = linear_absorption(h2, b100, mu, 1, 2.0, degree=8, arm_rank=4, back_rank=4, basis='wh', observability='trace_only')
+    _, c100_fk, _ = linear_absorption(h2, b100, mu, 1, 2.0, degree=4, arm_rank=4, back_rank=4, basis='fock', observability='trace_only')
+    assert np.all(np.isfinite(c100_wh)) and abs(c100_wh[0] - 1.0) < 1e-11
+    assert np.all(np.isfinite(c100_fk)) and abs(c100_fk[0] - 1.0) < 1e-11
 
     # 7. Empty-arm heterogeneous bath [empty, bath] works in linear_absorption and solve_2des (bs=1 and bs=4)
     b_empty = dict(freq=[], rate=[], hr=[], temp=[])

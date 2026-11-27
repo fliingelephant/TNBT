@@ -342,7 +342,7 @@ def test_exact_lindblad_dimer_oracle(bath_spec):
 
 
 @pytest.mark.parametrize('observability', ['none', 'trace_only', 'full'])
-@pytest.mark.parametrize('basis', ['bargmann', 'wh', 'wh_anchored', 'fock'])
+@pytest.mark.parametrize('basis', ['bargmann', 'wh', 'fock'])
 def test_all_observability_modes_and_bases_match_oracle(observability, basis):
     h = [[0.0, 60.0], [60.0, 90.0]]
     rho0 = [[0.7, 0.25 + 0.1j], [0.25 - 0.1j, 0.3]]
@@ -684,15 +684,24 @@ def test_custom_gates_full_bt_identity():
 
 
 def test_biorthogonal_dual_basis_invariants():
-    """Verify intrinsic adjoint `(S G S^-1)^H` + `LocalMetric` pullback across Fock and custom_metric."""
+    """Verify intrinsic adjoint `(S G S^-1)^H` + `LocalMetric` pullback across Fock and custom non-orthogonal metric."""
     raw = jnp.asarray([[150.0, 220.0], [0.0, 40.0], [0.08, 0.05], [0.0, 77.0]], dtype=jnp.float64)
     params = bath.bath_parameters(raw)
     nb, d = 5, 25
-    s_mat, s_inv = bath.fock_to_ortho(params, degree=nb)
-    eye = jnp.broadcast_to(jnp.eye(d), (2, d, d))
-    assert float(jnp.max(jnp.abs(s_mat @ s_inv - eye))) < 1e-14
+    lm_fk = bath.metric('fock', [params], True, nb, n_sites=1)[0]
     g_fwd = bath.fock_mode_gates(params, jnp.asarray(4.0), degree=nb, adjoint=False)
-    g_dual = bt.dual_map(g_fwd, bt.LocalMetric(to_ortho=s_mat, from_ortho=s_inv))
+    for q in range(4):
+        assert abs(float(jnp.linalg.norm(g_fwd[0, q], ord=2)) - 1.0) < 1e-12
+
+    # Construct an explicit non-orthogonal basis transform S mapping arbitrary coords -> orthonormal IdTr Fock
+    v0 = lm_fk.init_vec[0]
+    t0 = lm_fk.trace_vec[0]
+    s_mat = jnp.eye(d, dtype=jnp.float64).at[:, 0].set(v0)
+    s_inv = jnp.linalg.inv(s_mat)
+    assert float(jnp.max(jnp.abs(s_mat @ s_inv - jnp.eye(d)))) < 1e-13
+    g_non = jnp.einsum('ab,mqbc,cd->mqad', s_inv, g_fwd[:1], s_mat)
+    lm_non = bt.LocalMetric(to_ortho=s_mat[None], from_ortho=s_inv[None])
+    g_dual = bt.dual_map(g_non, lm_non)
     for q in range(4):
         assert abs(float(jnp.linalg.norm(g_dual[0, q], ord=2)) - 1.0) < 1e-12
 
@@ -700,10 +709,6 @@ def test_biorthogonal_dual_basis_invariants():
     rho0 = [[0.7, 0.25 + 0.1j], [0.25 - 0.1j, 0.3]]
     b = dict(freq=[150.0], rate=[0.0], hr=[0.08], temp=[0.0])
     case = dict(hamiltonian=h, rho0=rho0, bath=b, dt_out=4.0, t_max=20.0)
-    p1 = bath.bath_parameters(jnp.asarray([[150.0], [0.0], [0.08], [0.0]], dtype=jnp.float64))
-    s1, si1 = bath.fock_to_ortho(p1, degree=nb)
-    gf1 = bath.fock_mode_gates(p1, jnp.asarray(4.0), degree=nb, adjoint=False)
-    gb1 = bath.fock_mode_gates(p1, jnp.asarray(4.0), degree=nb, adjoint=True)
     obs2 = comb_1ex.shadow_observables(2, 2, seed=0)
     _, r_auto, _ = solve(
         case, step_fs=4.0, degree=nb, arm_rank=10, back_rank=10, observability='full',
@@ -712,7 +717,7 @@ def test_biorthogonal_dual_basis_invariants():
     _, r_custom, _ = solve(
         case, step_fs=4.0, degree=nb, arm_rank=10, back_rank=10, observability='full',
         observables=obs2, max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
-        custom_gates=(gf1, gb1), custom_metric=bt.LocalMetric(to_ortho=s1, from_ortho=si1),
+        custom_gates=(g_non, None), custom_metric=bt.LocalMetric(to_ortho=s_mat[None], from_ortho=s_inv[None], trace_vec=(s_mat.T @ t0)[None]),
     )
     assert float(np.max(np.abs(r_auto - r_custom))) < 1e-12
 
@@ -843,23 +848,23 @@ def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
     assert float(jnp.linalg.norm(y_sk - v1)) < 1e-14
     assert float(jnp.abs(y_hm[0] - jnp.exp(-1.0j))) < 1e-14
 
-    # 6. `basis='wh_anchored'` matches exact Lindblad dimer (including interior offset) & scales to M=48 D=8
+    # 6. Literal orthonormal `basis='wh'` matches exact Lindblad dimer (including interior offset) & scales to M=48 D=8
     b_dimer = [
         dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0]),
         dict(freq=[220.0], rate=[0.0], hr=[0.05], temp=[0.0]),
     ]
-    t_wa, r_wa, info_wa = solve(
+    t_wh, r_wh, info_wh = solve(
         dict(hamiltonian=h2, rho0=rho2, bath=b_dimer, dt_out=2.0, t_max=16.0),
         step_fs=4.0, degree=6, arm_rank=12, back_rank=12, observability='full',
-        observables=obs2, basis='wh_anchored', max_lags=6,
+        observables=obs2, basis='wh', max_lags=6,
     )
-    assert info_wa['basis'] == 'wh_anchored'
-    assert float(np.max(np.abs(r_wa - _dense_lindblad_dimer(h2, b_dimer, rho2, t_wa, n_fock=8)))) < 2e-3
-    assert float(np.max(np.abs(np.trace(r_wa, axis1=1, axis2=2) - 1.0))) < 1e-13
+    assert info_wh['basis'] == 'wh'
+    assert float(np.max(np.abs(r_wh - _dense_lindblad_dimer(h2, b_dimer, rho2, t_wh, n_fock=8)))) < 2e-3
+    assert float(np.max(np.abs(np.trace(r_wh, axis1=1, axis2=2) - 1.0))) < 1e-13
 
     b48 = dict(freq=np.linspace(50.0, 1500.0, 48), rate=np.full(48, 80.0), hr=np.full(48, 0.005), temp=np.full(48, 300.0))
     c48 = dict(hamiltonian=h2, rho0=rho2, bath=b48, dt_out=4.0, t_max=12.0)
-    with pytest.raises(ValueError, match='wh_anchored'):
-        solve(c48, step_fs=4.0, degree=8, arm_rank=8, back_rank=8, observability='trace_only', basis='wh')
-    _, r48_wa, _ = solve(c48, step_fs=4.0, degree=8, arm_rank=8, back_rank=8, observability='full', observables=obs2, basis='wh_anchored', max_lags=4)
-    assert np.all(np.isfinite(r48_wa)) and float(np.max(np.abs(np.trace(r48_wa, axis1=1, axis2=2) - 1.0))) < 1e-13
+    with pytest.raises(ValueError, match='bargmann'):
+        solve(c48, step_fs=4.0, degree=8, arm_rank=8, back_rank=8, observability='trace_only', basis='wh_anchored')
+    _, r48_wh, _ = solve(c48, step_fs=4.0, degree=8, arm_rank=8, back_rank=8, observability='full', observables=obs2, basis='wh', max_lags=4)
+    assert np.all(np.isfinite(r48_wh)) and float(np.max(np.abs(np.trace(r48_wh, axis1=1, axis2=2) - 1.0))) < 1e-13

@@ -190,7 +190,7 @@ def test_nonmarkovian_phonon_exact_fock_n2():
         ('bargmann', 6, 'full', 8, 12),
         ('fock', 5, 'trace_only', 12, 16),
         ('fock', 5, 'full', 10, 12),
-        ('wh_anchored', 6, 'trace_only', 12, 16),
+        ('wh', 6, 'trace_only', 12, 16),
         ('wh', 6, 'full', 8, 12),
         ('wh', 6, 'none', 20, 16),
     ):

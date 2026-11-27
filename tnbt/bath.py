@@ -1,7 +1,7 @@
 """Bath physical models, local mode bases, Gaussian gates, and coupled-bath MPOs.
 
 Every bath representation produces local mode operators plus a `bt.LocalMetric`
-so BT handles Bargmann, thermal-anchored Fock, Wigner-Hermite, paired Brownian,
+so BT handles Bargmann, orthonormal IdTr Fock, Wigner-Hermite, paired Brownian,
 and coupled bosonic MPOs identically.
 """
 from functools import partial
@@ -253,7 +253,7 @@ def wh_coherence_rows(parameters, durations_fs, degree=6):
 
 
 # ---------------------------------------------------------------------------
-# 3. Thermal-anchored Fock basis & orthonormal IdTr metric
+# 3. Orthonormal Hermitian IdTr Fock basis
 # ---------------------------------------------------------------------------
 
 def fock_hermitian_basis(nb):
@@ -279,11 +279,35 @@ def fock_hermitian_basis(nb):
     return np.stack(cols, axis=1)
 
 
-@partial(jax.jit, static_argnames=('degree', 'adjoint'))
-def fock_mode_gates(parameters, duration_fs, degree=5, adjoint=False):
-    """Conditional mode maps `(M, 4, nb^2, nb^2)` in the thermal-anchored Fock basis."""
+@partial(jax.jit, static_argnames=('degree',))
+def _fock_thermal_vecs(parameters, degree=5):
+    """Per-mode unit thermal states `unit(c_th)` and trace covectors `(sqrt(nb) * ||c_th||) e_0`."""
     nb = degree
     d = nb * nb
+    u_dag = jnp.asarray(fock_hermitian_basis(nb)).conj().T
+    diag_idx = jnp.arange(nb) * nb + jnp.arange(nb)
+    diag_to_idtr = u_dag[:, diag_idx].real
+    sqrt_nb = jnp.sqrt(jnp.asarray(float(nb), dtype=jnp.float64))
+    e0 = jnp.zeros((d,), dtype=jnp.float64).at[0].set(1.0)
+    ns = jnp.arange(nb, dtype=jnp.float64)
+
+    def one_mode(values):
+        width = values[3]
+        nbar = 0.5 * jnp.maximum(width * width - 1.0, 0.0)
+        r = nbar / (nbar + 1.0)
+        pops = jnp.where(ns == 0.0, 1.0, jnp.power(jnp.where(r > 0.0, r, 1.0), ns) * (r > 0.0))
+        pops = pops / jnp.sum(pops)
+        c_th = diag_to_idtr @ pops
+        c_norm = jnp.linalg.norm(c_th)
+        return c_th / c_norm, (sqrt_nb * c_norm) * e0
+
+    return lax.map(one_mode, parameters)
+
+
+@partial(jax.jit, static_argnames=('degree', 'adjoint'))
+def fock_mode_gates(parameters, duration_fs, degree=5, adjoint=False):
+    """Conditional mode maps `(M, 4, nb^2, nb^2)` in the orthonormal Hermitian IdTr Fock basis."""
+    nb = degree
     u_mat = jnp.asarray(fock_hermitian_basis(nb))
     u_dag = u_mat.conj().T
     a_np = np.diag(np.sqrt(np.arange(1.0, nb)), k=1)
@@ -305,30 +329,17 @@ def fock_mode_gates(parameters, duration_fs, degree=5, adjoint=False):
     ).real
     x_bra_idtr = _to_idtr(1j * np.kron(eye_np, x_np))
     x_comm_idtr = _to_idtr(-1j * (np.kron(x_np, eye_np) - np.kron(eye_np, x_np))).real
-
-    diag_idx = jnp.arange(nb) * nb + jnp.arange(nb)
-    diag_to_idtr = u_dag[:, diag_idx].real
-    sqrt_nb = jnp.sqrt(jnp.asarray(float(nb), dtype=jnp.float64))
-    eye_d = jnp.eye(d, dtype=jnp.float64)
-    ns = jnp.arange(nb, dtype=jnp.float64)
     dt = duration_fs * CM_TO_RAD_FS
 
     def one_mode(values):
         freq, rate, coupling, width = values[0], values[1], values[2], values[3]
         nbar = 0.5 * jnp.maximum(width * width - 1.0, 0.0)
-        r = nbar / (nbar + 1.0)
-        pops = jnp.where(ns == 0.0, 1.0, jnp.power(jnp.where(r > 0.0, r, 1.0), ns) * (r > 0.0))
-        pops = pops / jnp.sum(pops)
-        c_th = diag_to_idtr @ pops
-        s_mat = eye_d.at[:, 0].set(c_th)
-        s_inv = eye_d.at[0, 0].set(sqrt_nb).at[1:, 0].set(-sqrt_nb * c_th[1:])
-
         l0 = freq * rot_idtr + rate * ((nbar + 1.0) * d_down_idtr + nbar * d_up_idtr)
         l3 = l0 + coupling * x_comm_idtr
         l1 = l0.astype(jnp.complex128) + coupling * x_bra_idtr
-        g0 = (s_inv @ expm(dt * l0) @ s_mat).astype(jnp.complex128)
-        g3 = (s_inv @ expm(dt * l3) @ s_mat).astype(jnp.complex128)
-        g1 = s_inv @ expm(dt * l1) @ s_mat
+        g0 = expm(dt * l0).astype(jnp.complex128)
+        g3 = expm(dt * l3).astype(jnp.complex128)
+        g1 = expm(dt * l1)
         g2 = g1.conj()
         if adjoint:
             return jnp.stack((g0.T, g1.T.conj(), g2.T.conj(), g3.T))
@@ -338,83 +349,15 @@ def fock_mode_gates(parameters, duration_fs, degree=5, adjoint=False):
 
 
 @partial(jax.jit, static_argnames=('degree',))
-def fock_to_ortho(parameters, degree=5):
-    """Physical Hilbert-Schmidt transform `(S, S_inv)` mapping thermal-anchored Fock `c` to IdTr `g = S c`.
-
-    Each mode is scaled by `1 / ||c_th||` so `||S e_0|| == 1` at every temperature (preventing both
-    `nb^{M/2}` blowup and `Tr(rho_th^2)^{M/2}` underflow in primal->dual passes), while
-    `S^{-H} e_0 = (sqrt(nb) * ||c_th||) e_0` derives per-mode `mode_scales` via `LocalMetric`.
-    """
-    nb = degree
-    d = nb * nb
-    u_dag = jnp.asarray(fock_hermitian_basis(nb)).conj().T
-    diag_idx = jnp.arange(nb) * nb + jnp.arange(nb)
-    diag_to_idtr = u_dag[:, diag_idx].real
-    sqrt_nb = jnp.sqrt(jnp.asarray(float(nb), dtype=jnp.float64))
-    eye_d = jnp.eye(d, dtype=jnp.float64)
-    ns = jnp.arange(nb, dtype=jnp.float64)
-
-    def one_mode(values):
-        width = values[3]
-        nbar = 0.5 * jnp.maximum(width * width - 1.0, 0.0)
-        r = nbar / (nbar + 1.0)
-        pops = jnp.where(ns == 0.0, 1.0, jnp.power(jnp.where(r > 0.0, r, 1.0), ns) * (r > 0.0))
-        pops = pops / jnp.sum(pops)
-        c_th = diag_to_idtr @ pops
-        c_norm = jnp.linalg.norm(c_th)
-        s_mat = eye_d.at[:, 0].set(c_th) / c_norm
-        s_inv = eye_d.at[0, 0].set(sqrt_nb).at[1:, 0].set(-sqrt_nb * c_th[1:]) * c_norm
-        return s_mat, s_inv
-
-    return lax.map(one_mode, parameters)
-
-
-def wh_anchored_to_ortho(degree=6):
-    """Exact WH Hilbert-Schmidt transform `(S, S_inv)` mapping `wh_anchored` `c` to trace-aligned WH `g = Q S_ta c`.
-
-    `Q` is the orthogonal Householder reflection mapping `t_wh / ||t_wh|| -> e_0`, so `S^T S == S_ta^T S_ta`
-    (exact WH Hilbert-Schmidt inner product), `||S e_0|| == 1`, `dual_init_vec == e_0` (exact fixed point of
-    `G_dual`), and `||t_wh|| * (S e_0)[0] == 1` — preventing both `||t_wh||^M` blowup and `||t_wh||^{-M}` collapse.
-    """
-    t_wh = wh_trace_vector(degree)
-    d = t_wh.shape[0]
-    u = t_wh / jnp.linalg.norm(t_wh)
-    e0 = jnp.zeros(d, dtype=jnp.float64).at[0].set(1.0)
-    v = u + e0
-    q_rot = -(jnp.eye(d, dtype=jnp.float64) - 2.0 * jnp.outer(v, v) / jnp.dot(v, v))
-    s_ta = jnp.eye(d, dtype=jnp.float64).at[0, 1:].set(-t_wh[1:])
-    si_ta = jnp.eye(d, dtype=jnp.float64).at[0, 1:].set(t_wh[1:])
-    return q_rot @ s_ta, si_ta @ q_rot.T
-
-
-@partial(jax.jit, static_argnames=('degree',))
 def fock_coherence_rows(parameters, durations_fs, degree=5):
-    """Exact coherence readout rows `G_1(dt)[0, :]` in the thermal-anchored Fock basis."""
+    """Exact coherence readout rows `t_m^T G_1(dt)` in the orthonormal IdTr Fock basis."""
+    _, t_vecs = _fock_thermal_vecs(parameters, degree=degree)
+    scales = t_vecs[:, 0]
+
     def one_duration(duration_fs):
-        return fock_mode_gates(parameters, duration_fs, degree=degree, adjoint=False)[:, 1, 0, :]
+        return scales[:, None] * fock_mode_gates(parameters, duration_fs, degree=degree, adjoint=False)[:, 1, 0, :]
 
     return lax.map(one_duration, durations_fs)
-
-
-@partial(jax.jit, static_argnames=('degree', 'adjoint'))
-def wh_anchored_mode_gates(parameters, duration_fs, degree=6, adjoint=False):
-    """Trace-anchored WH mode maps `S_inv G_wh S` (`t = e_0`, `v_vac = e_0`, `||t|| == 1`)."""
-    g_wh = wh_mode_gates(parameters, duration_fs, degree=degree, adjoint=False)
-    t_wh = wh_trace_vector(degree)
-    d = t_wh.shape[0]
-    s_inv = jnp.eye(d, dtype=jnp.float64).at[0, 1:].set(t_wh[1:])
-    s_mat = jnp.eye(d, dtype=jnp.float64).at[0, 1:].set(-t_wh[1:])
-    g_ta = jnp.einsum('ab,mqbc,cd->mqad', s_inv, g_wh, s_mat)
-    return jnp.swapaxes(g_ta, -1, -2).conj() if adjoint else g_ta
-
-
-@partial(jax.jit, static_argnames=('degree',))
-def wh_anchored_coherence_rows(parameters, durations_fs, degree=6):
-    """Exact coherence readout rows `G_ta_1(dt)[0, :]` in the trace-anchored WH basis."""
-    return lax.map(
-        lambda dur: wh_anchored_mode_gates(parameters, dur, degree=degree, adjoint=False)[:, 1, 0, :],
-        durations_fs,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -422,16 +365,14 @@ def wh_anchored_coherence_rows(parameters, durations_fs, degree=6):
 # ---------------------------------------------------------------------------
 
 def gate_fn_for(basis):
-    """Return `(gate_fn, row_fn)` for `'bargmann'`, `'wh'`, `'wh_anchored'`, or `'fock'`."""
+    """Return `(gate_fn, row_fn)` for `'bargmann'`, `'wh'`, or `'fock'`."""
     if basis == 'bargmann':
         return mode_gates, coherence_rows
     if basis == 'wh':
         return wh_mode_gates, wh_coherence_rows
-    if basis == 'wh_anchored':
-        return wh_anchored_mode_gates, wh_anchored_coherence_rows
     if basis == 'fock':
         return fock_mode_gates, fock_coherence_rows
-    raise ValueError(f"basis must be 'bargmann', 'wh', 'wh_anchored', or 'fock', got {basis!r}.")
+    raise ValueError(f"basis must be 'bargmann', 'wh', or 'fock', got {basis!r}.")
 
 
 def local_dim(basis, degree):
@@ -450,35 +391,20 @@ def metric(basis, site_params, shared_bath, degree, *, n_sites=None, custom_metr
             s_arg, si_arg = jnp.asarray(custom_metric[0]), jnp.asarray(custom_metric[1])
             return [bt.LocalMetric(to_ortho=s_arg, from_ortho=si_arg)] * n_sites
         return list(custom_metric)
-    if basis in ('wh', 'wh_anchored') and degree % 2 != 0:
-        raise ValueError(f"basis={basis!r} requires an even degree for exact trace preservation, got {degree}.")
     if basis == 'wh':
-        t_vec = wh_trace_vector(degree)
-        return [bt.LocalMetric(trace_vec=t_vec)] * n_sites
-    if basis == 'wh_anchored':
-        s_mat, s_inv = wh_anchored_to_ortho(degree)
-        return [bt.LocalMetric(to_ortho=s_mat, from_ortho=s_inv)] * n_sites
-    if basis == 'fock' and site_params is not None:
+        if degree % 2 != 0:
+            raise ValueError(f"basis='wh' requires an even degree for exact trace preservation, got {degree}.")
+        return [bt.LocalMetric(trace_vec=wh_trace_vector(degree))] * n_sites
+    if basis == 'fock':
+        if site_params is None:
+            return [bt.LocalMetric()] * n_sites
         if shared_bath:
-            s0, si0 = fock_to_ortho(site_params[0], degree)
-            return [bt.LocalMetric(to_ortho=s0, from_ortho=si0)] * n_sites
-        return [bt.LocalMetric(*fock_to_ortho(p, degree)) for p in site_params]
-    return [bt.LocalMetric()] * n_sites
-
-
-def check_wh_limits(basis, degree, site_params, bundle_scale, exact='e0'):
-    """Validate WH even-degree and trace-norm conditioning constraints."""
-    if basis not in ('wh', 'wh_anchored'):
-        return
-    if degree % 2 != 0:
-        raise ValueError(f"basis={basis!r} requires an even degree for exact trace preservation, got {degree}.")
-    if basis == 'wh' and exact is not None and site_params is not None:
-        max_modes = max((p.shape[0] for p in site_params), default=0)
-        if max_modes > 0 and (bundle_scale ** max_modes) > 1e12:
-            raise ValueError(
-                f"basis='wh' trace norm ||t||^M = {bundle_scale ** max_modes:.2e} > 1e12 "
-                f"(M={max_modes}, D={degree}); use basis='wh_anchored', 'bargmann', or 'fock' for large M."
-            )
+            v0, t0 = _fock_thermal_vecs(site_params[0], degree)
+            return [bt.LocalMetric(trace_vec=t0, init_vec=v0)] * n_sites
+        return [bt.LocalMetric(trace_vec=t, init_vec=v) for v, t in (_fock_thermal_vecs(p, degree) for p in site_params)]
+    if basis == 'bargmann':
+        return [bt.LocalMetric()] * n_sites
+    raise ValueError(f"basis must be 'bargmann', 'wh', or 'fock', got {basis!r}.")
 
 
 def step_gates(

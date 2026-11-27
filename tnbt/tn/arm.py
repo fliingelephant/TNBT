@@ -53,7 +53,7 @@ def _align_root_covector(centers, arm0, t_root, transfer=None):
 # ---------------------------------------------------------------------------
 
 def initial_arms(dimensions, n_sites, *, init_vec=None, bond=1, stacked=False):
-    """Build thermal-vacuum (or custom `init_vec`) 1D bath arms for `n_sites`.
+    """Build initial 1D bath arms for `n_sites` (`init_vec`: `None`, `(d,)`, or `(M, d)`).
 
     - `stacked=False` (default): list of tuples of real float64 cores `(r_m, d_m, r_{m+1})`
       with static right-to-left padded bond dims `r_m = min(bond, d_m * r_{m+1})`.
@@ -69,10 +69,13 @@ def initial_arms(dimensions, n_sites, *, init_vec=None, bond=1, stacked=False):
             ]
         v = jnp.asarray(init_vec, dtype=jnp.complex128)
         return [
-            (jnp.broadcast_to(v[None, None, :, None], (len(dims), 1, dims[0], 1)).copy()
+            (jnp.broadcast_to(v[:, None, :, None] if v.ndim == 2 else v[None, None, :, None],
+                              (len(dims), 1, dims[0], 1)).copy()
              if dims else jnp.zeros((0, 1, 1, 1), dtype=jnp.complex128))
             for dims in dimensions
         ]
+
+    iv = None if init_vec is None else jnp.asarray(init_vec, dtype=jnp.float64)
 
     def _build_arm(site_dims):
         m = len(site_dims)
@@ -83,10 +86,10 @@ def initial_arms(dimensions, n_sites, *, init_vec=None, bond=1, stacked=False):
         cores = []
         for i, d in enumerate(site_dims):
             core = jnp.zeros((r[i], d, r[i + 1]), dtype=jnp.float64)
-            if init_vec is None:
+            if iv is None:
                 core = core.at[0, 0, 0].set(1.0)
             else:
-                core = core.at[0, :, 0].set(jnp.asarray(init_vec, dtype=jnp.float64))
+                core = core.at[0, :, 0].set(iv[i] if iv.ndim == 2 else iv)
             cores.append(core)
         return tuple(cores)
 
@@ -97,11 +100,21 @@ def initial_arms(dimensions, n_sites, *, init_vec=None, bond=1, stacked=False):
 
 
 def contract_arm(arm, rows=()):
-    """Contract a 1D arm with vacuum `e_0` (`rows=()`) or per-mode covectors `rows`."""
+    """Contract a 1D arm with `e_0` (`rows=()` / `None`), 1D `(d,)`, 2D `(M, d)`, or per-mode sequence."""
     if len(arm) == 0:
         return jnp.ones((1,), dtype=jnp.float64)
-    vacuum = len(rows) == 0
-    value = jnp.ones((1,), dtype=jnp.result_type(arm[0], *rows))
+    if rows is None or (not hasattr(rows, 'ndim') and len(rows) == 0):
+        vacuum, row_arr, row_seq = True, None, ()
+        value = jnp.ones((1,), dtype=arm[0].dtype)
+    elif hasattr(rows, 'ndim'):
+        vacuum = False
+        r_j = jnp.asarray(rows)
+        row_arr = jnp.broadcast_to(r_j, (len(arm), r_j.shape[-1]))
+        row_seq = None
+        value = jnp.ones((1,), dtype=jnp.result_type(arm[0], row_arr))
+    else:
+        vacuum, row_arr, row_seq = False, None, rows
+        value = jnp.ones((1,), dtype=jnp.result_type(arm[0], *rows))
 
     def step(value, data):
         if vacuum:
@@ -116,31 +129,39 @@ def contract_arm(arm, rows=()):
             while start > 0 and arm[start - 1].shape == arm[index].shape:
                 start -= 1
         if start == index:
-            data = arm[index] if vacuum else (arm[index], rows[index])
+            if vacuum:
+                data = arm[index]
+            else:
+                data = (arm[index], row_arr[index] if row_arr is not None else row_seq[index])
             value, _ = step(value, data)
         else:
             tensors = jnp.stack(arm[start:index + 1])
-            data = tensors if vacuum else (tensors, jnp.stack(rows[start:index + 1]))
+            if vacuum:
+                data = tensors
+            else:
+                rows_sl = row_arr[start:index + 1] if row_arr is not None else jnp.stack(row_seq[start:index + 1])
+                data = (tensors, rows_sl)
             value, _ = lax.scan(step, value, data, reverse=True)
         index = start - 1
     return value
 
 
-def bundle_overlap(bundle, arm, bundle_scale=1.0, *, a_dim=None, dtype=jnp.float64):
-    """Exact root overlap `<B, arm>` between an arm bundle and a 1D bath arm."""
+def bundle_overlap(bundle, arm, *, a_dim=None, dtype=jnp.float64):
+    """Unit-normalized root overlap `<B, arm>` between an arm bundle and a 1D bath arm."""
     if isinstance(arm, jnp.ndarray):
         m_cnt, b_arm = arm.shape[0], arm.shape[1]
         if bundle is None or m_cnt == 0:
             return jnp.zeros((1, b_arm), dtype=arm.dtype).at[0, 0].set(1.0)
-        b_scales = jnp.broadcast_to(jnp.asarray(bundle_scale, dtype=jnp.float64), (m_cnt,))
         tr0 = jnp.zeros((bundle.shape[3], b_arm), dtype=arm.dtype).at[0, 0].set(1.0)
 
         def _step(tr, data):
-            bt_m, a_m, sc = data
-            reading = jnp.einsum('lpk,kr->lpr', sc * bt_m, tr)
-            return jnp.einsum('lpr,spr->ls', reading, a_m.conj()), None
+            bt_m, a_m = data
+            reading = jnp.einsum('lpk,kr->lpr', bt_m, tr)
+            nxt = jnp.einsum('lpr,spr->ls', reading, a_m.conj())
+            sc = jnp.linalg.norm(nxt)
+            return jnp.where(sc > 0.0, nxt / jnp.where(sc > 0.0, sc, 1.0), nxt), None
 
-        tr, _ = lax.scan(_step, tr0, (bundle, arm, b_scales), reverse=True)
+        tr, _ = lax.scan(_step, tr0, (bundle, arm), reverse=True)
         return tr
 
     m_cnt = 0 if arm is None else len(arm)
@@ -148,11 +169,12 @@ def bundle_overlap(bundle, arm, bundle_scale=1.0, *, a_dim=None, dtype=jnp.float
     dt = arm[0].dtype if m_cnt > 0 else dtype
     if bundle is None or m_cnt == 0:
         return jnp.zeros((1, b_arm), dtype=dt).at[0, 0].set(1.0)
-    b_scales = jnp.broadcast_to(jnp.asarray(bundle_scale, dtype=jnp.float64), (m_cnt,))
     tr = jnp.zeros((bundle[-1].shape[-1], arm[-1].shape[-1]), dtype=dt).at[0, 0].set(1.0)
     for j in range(m_cnt - 1, -1, -1):
-        reading = jnp.einsum('lpk,kr->lpr', b_scales[j] * bundle[j], tr)
+        reading = jnp.einsum('lpk,kr->lpr', bundle[j], tr)
         tr = jnp.einsum('lpr,spr->ls', reading, arm[j].conj())
+        sc = jnp.linalg.norm(tr)
+        tr = jnp.where(sc > 0.0, tr / jnp.where(sc > 0.0, sc, 1.0), tr)
     return tr
 
 
@@ -161,7 +183,7 @@ def bundle_overlap(bundle, arm, bundle_scale=1.0, *, a_dim=None, dtype=jnp.float
 # ---------------------------------------------------------------------------
 
 def _split_exact_arg(exact):
-    """Split unified `exact` (`None | 'e0' | 1D covector`) into `(static_mode, traced_vec)`."""
+    """Split unified `exact` (`None | 'e0' | covector`) into `(static_mode, traced_vec)`."""
     if exact is None:
         return 'none', None
     if isinstance(exact, str):
@@ -172,21 +194,26 @@ def _split_exact_arg(exact):
 
 
 def _prep_arm_metric(metric, m_cnt):
-    """Broadcast & column-0-normalize `(S, S^-1)` to `(M, d, d)` so `||S_m e_0|| == 1`."""
+    """Broadcast & initial-state-normalize `(S, S^-1)` to `(M, d, d)` so `||S_m v_{0,m}|| == 1`."""
     if metric is None or metric.to_ortho is None:
         return None, None
     s_mat, s_inv = metric.to_ortho, metric.from_ortho
     if s_mat.ndim == 2:
         s_mat = jnp.broadcast_to(s_mat, (m_cnt,) + s_mat.shape)
         s_inv = jnp.broadcast_to(s_inv, (m_cnt,) + s_inv.shape)
-    col0_n = jnp.linalg.norm(s_mat[:, :, 0], axis=-1, keepdims=True)[..., None]
-    safe_n = jnp.where(col0_n > 0.0, col0_n, 1.0)
+    if metric.init_vec is None:
+        ref = s_mat[:, :, 0]
+    else:
+        iv = jnp.broadcast_to(jnp.asarray(metric.init_vec, dtype=s_mat.dtype), (m_cnt, s_mat.shape[-1]))
+        ref = jnp.einsum('mqp,mp->mq', s_mat, iv)
+    ref_n = jnp.linalg.norm(ref, axis=-1, keepdims=True)[..., None]
+    safe_n = jnp.where(ref_n > 0.0, ref_n, 1.0)
     return s_mat / safe_n, s_inv * safe_n
 
 
 @partial(jax.jit, static_argnames=('charges', 'cap', 'exact_mode'))
 def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
-                              exact_mode, trace_vec, bundle_scale, s_arr, si_arr):
+                              exact_mode, trace_vec, s_arr, si_arr):
     """Apply conditional Gaussian mode gates along one real-core arm in physical-HS gauge (`G = I + log_tau`)."""
     has_metric = s_arr is not None
     branches = []
@@ -248,7 +275,6 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
     weighted = bundle is not None
     has_exact = exact_mode != 'none'
     orth_trace = exact_mode == 'vec'
-    b_scales = jnp.broadcast_to(jnp.asarray(bundle_scale, dtype=jnp.float64), (len(arm),))
     t_vecs = (
         jnp.broadcast_to(trace_vec, (len(arm), trace_vec.shape[-1]))
         if orth_trace else None
@@ -282,13 +308,13 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
 
     def backward(state, data):
         current, transfer, has_tr, log_tau = state
-        block, b_tensor, head, b_sc, t_vec, si_j = data
+        block, b_tensor, head, t_vec, si_j = data
         theta_g = tuple(bt.contract('adr,rb->adb', branch, center)
                         for branch, center in zip(block, current))
         physical, new_right = theta_g[0].shape[1:]
         columns = physical * new_right
         rows = sum((2 if c == 1 else 1) * v.shape[0] for c, v in zip(charges, theta_g))
-        reading = jnp.einsum('lpk,kr->lpr', b_sc * b_tensor, transfer) if weighted else None
+        reading = jnp.einsum('lpk,kr->lpr', b_tensor, transfer) if weighted else None
         if weighted:
             w_c = head @ reading.reshape(reading.shape[0], columns)
             weight_g = (
@@ -322,7 +348,12 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
             log_tau = jnp.where(next_has_tr, log_tau + jnp.log(jnp.where(tau > 0.0, tau, 1.0)), -jnp.inf)
 
         tensor = bt.contract('pq,lqb->lpb', si_j, ten_g) if has_metric else ten_g
-        next_tr = jnp.einsum('lpr,spr->ls', reading, tensor) if weighted else None
+        if weighted:
+            next_tr = jnp.einsum('lpr,spr->ls', reading, tensor)
+            tr_n = jnp.linalg.norm(next_tr)
+            next_tr = jnp.where(tr_n > 0.0, next_tr / jnp.where(tr_n > 0.0, tr_n, 1.0), next_tr)
+        else:
+            next_tr = None
         return (next_centers, next_tr, next_has_tr, log_tau), tensor
 
     updated = [None] * len(arm)
@@ -352,7 +383,6 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
                 block,
                 bundle[index] if weighted else None,
                 heads[index] if weighted else None,
-                b_scales[index] if weighted else None,
                 t_vecs[index] if orth_trace else None,
                 si_arr[index] if has_metric else None,
             )
@@ -364,7 +394,6 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
                 packed_branches,
                 jnp.stack(bundle[start:index + 1]) if weighted else None,
                 jnp.stack(heads[start:index + 1]) if weighted else None,
-                b_scales[start:index + 1] if weighted else None,
                 t_vecs[start:index + 1] if orth_trace else None,
                 si_arr[start:index + 1] if has_metric else None,
             )
@@ -377,18 +406,18 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
 
 
 def advance_gaussian_arm(centers, arm, gates, charges, cap=16, *,
-                         bundle=None, heads=None, exact='e0', bundle_scale=1.0, metric=None):
+                         bundle=None, heads=None, exact='e0', metric=None):
     """Apply conditional Gaussian mode gates along one real-core arm via `bt.cut` / `bt.cut_anchored`."""
     mode, vec = _split_exact_arg(exact)
     s_arr, si_arr = _prep_arm_metric(metric, len(arm))
     return _advance_gaussian_arm_jit(
-        centers, arm, gates, charges, cap, bundle, heads, mode, vec, bundle_scale, s_arr, si_arr,
+        centers, arm, gates, charges, cap, bundle, heads, mode, vec, s_arr, si_arr,
     )
 
 
 @partial(jax.jit, static_argnames=('charges', 'cap', 'exact_mode'))
 def _advance_gaussian_arm_complex_jit(centers, arm, gates, charges, cap,
-                                      bundle, heads, exact_mode, trace_vec, bundle_scale,
+                                      bundle, heads, exact_mode, trace_vec,
                                       s_arr, si_arr):
     """Apply conditional mode gates along one static `(M, b, d, b)` complex arm in physical-HS gauge."""
     m_cnt, b_in, phys, _ = arm.shape
@@ -433,15 +462,14 @@ def _advance_gaussian_arm_complex_jit(centers, arm, gates, charges, cap,
         jnp.broadcast_to(trace_vec.astype(jnp.complex128), (m_cnt, phys))
         if use_trace else None
     )
-    b_scales = jnp.broadcast_to(jnp.asarray(bundle_scale, dtype=jnp.float64), (m_cnt,))
 
     def backward(state, data):
         current, transfer, has_tr, log_tau = state
-        block, b_tensor, head, b_sc, t_vec, si_j = data
+        block, b_tensor, head, t_vec, si_j = data
         theta_g = tuple(jnp.einsum('adr,rb->adb', br, c) for br, c in zip(block, current))
         out_d = theta_g[0].shape[1]
         cols = out_d * b_out
-        reading = jnp.einsum('lpk,kr->lpr', b_sc * b_tensor, transfer) if weighted else None
+        reading = jnp.einsum('lpk,kr->lpr', b_tensor, transfer) if weighted else None
         if weighted:
             w_c = head @ reading.reshape(reading.shape[0], cols)
             weight_g = (
@@ -470,7 +498,12 @@ def _advance_gaussian_arm_complex_jit(centers, arm, gates, charges, cap,
 
         ten_g = right_g.reshape(b_out, out_d, b_out)
         tensor = bt.contract('pq,lqb->lpb', si_j, ten_g) if has_metric else ten_g
-        next_tr = jnp.einsum('lpr,spr->ls', reading, tensor.conj()) if weighted else None
+        if weighted:
+            next_tr = jnp.einsum('lpr,spr->ls', reading, tensor.conj())
+            tr_n = jnp.linalg.norm(next_tr)
+            next_tr = jnp.where(tr_n > 0.0, next_tr / jnp.where(tr_n > 0.0, tr_n, 1.0), next_tr)
+        else:
+            next_tr = None
         following, off = [], 0
         for v in theta_g:
             nr = v.shape[0]
@@ -489,7 +522,6 @@ def _advance_gaussian_arm_complex_jit(centers, arm, gates, charges, cap,
             branches_rest,
             bundle[1:] if weighted else None,
             heads[1:] if weighted else None,
-            b_scales[1:] if weighted else None,
             t_vecs_c[1:] if use_trace else None,
             si_arr[1:] if has_metric else None,
         )
@@ -500,7 +532,6 @@ def _advance_gaussian_arm_complex_jit(centers, arm, gates, charges, cap,
         branch0,
         bundle[0] if weighted else None,
         heads[0] if weighted else None,
-        b_scales[0] if weighted else None,
         t_vecs_c[0] if use_trace else None,
         si_arr[0] if has_metric else None,
     )
@@ -511,12 +542,12 @@ def _advance_gaussian_arm_complex_jit(centers, arm, gates, charges, cap,
 
 
 def advance_gaussian_arm_complex(centers, arm, gates, charges, cap=16, *,
-                                 bundle=None, heads=None, exact='e0', bundle_scale=1.0, metric=None):
+                                 bundle=None, heads=None, exact='e0', metric=None):
     """Apply conditional mode gates along one static `(M, b, d, b)` complex arm via `lax.scan`."""
     mode, vec = _split_exact_arg(exact)
     s_arr, si_arr = _prep_arm_metric(metric, arm.shape[0])
     return _advance_gaussian_arm_complex_jit(
-        centers, arm, gates, charges, cap, bundle, heads, mode, vec, bundle_scale, s_arr, si_arr,
+        centers, arm, gates, charges, cap, bundle, heads, mode, vec, s_arr, si_arr,
     )
 
 

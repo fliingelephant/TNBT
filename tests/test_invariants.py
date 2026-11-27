@@ -26,10 +26,10 @@ jax.config.update('jax_enable_x64', True)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize('basis,degree', [
-    ('bargmann', 4), ('wh', 4), ('wh_anchored', 4), ('fock', 4),
+    ('bargmann', 4), ('wh', 4), ('fock', 4),
 ])
 def test_1step_exact_adjoint_duality_comb_1ex(basis, degree):
-    """Exact 1-step Strang adjoint duality `<O | E(dt) rho> == <E^H(dt) O | rho>` across all 4 bases."""
+    """Exact 1-step Strang adjoint duality `<O | E(dt) rho> == <E^H(dt) O | rho>` across all 3 bases."""
     h = np.array([[0.0, 65.0], [65.0, 110.0]], dtype=np.float64)
     b = [
         dict(freq=[150.0], rate=[35.0], hr=[0.08], temp=[120.0]),
@@ -52,7 +52,7 @@ def test_1step_exact_adjoint_duality_comb_1ex(basis, degree):
 
     # Forward: S(+dt/2) -> B(dt) -> S(+dt/2)
     rf = comb_1ex.canonicalize(comb_1ex.matrix_network(jnp.asarray(rho0)), exact='e0')
-    af = arm_ops.initial_arms(site_dims, 2)
+    af = [arm_ops.initial_arms((site_dims[s],), 1, init_vec=lms[s].init_vec)[0] for s in range(2)]
     rf = prop(rf, 0.5 * dt, 0, cap, exact='e0')
     log_taus_f = [jnp.asarray(0.0, dtype=jnp.float64)] * 2
     for s in range(2):
@@ -75,27 +75,23 @@ def test_1step_exact_adjoint_duality_comb_1ex(basis, degree):
         rb[s], ab[s], _, _ = comb_1ex.update_arm(rb[s], ab[s], gb_t[s], cap, exact=ex_b)
     rb = prop(rb, -0.5 * dt, 1, cap, exact='e0')
 
-    # Pair dual arm against primal vacuum: row_m = mode_scales[m] * (S_m e_0)
+    # Pair dual arm against primal initial state scaled by exp(log_scale)
     vac_rows = []
     for s in range(2):
         lm = lms[s]
         d_s = site_dims[s][0]
-        if lm.is_ortho:
-            vac_rows.append(jnp.zeros((d_s,), dtype=jnp.float64).at[0].set(float(lm.trace_norm)))
-        elif lm.to_ortho.ndim == 2:
-            vac_rows.append(float(lm.trace_norm) * lm.to_ortho[:, 0])
-        else:
-            vac_rows.append(lm.mode_scales[0] * lm.to_ortho[0, :, 0])
+        v0 = jnp.zeros((d_s,), dtype=jnp.float64).at[0].set(1.0) if lm.init_vec is None else lm.init_vec[0]
+        vac_rows.append(jnp.exp(lm.log_scale(1)) * v0)
     o_b = np.asarray(comb_1ex.contract_matrix(comb_1ex.output_frame(rb, ab, vac_rows)))
     rhs = float(np.real(np.trace(o_b.conj().T @ rho0)))
     assert abs(lhs - rhs) < 1e-13, f'{basis}: lhs={lhs}, rhs={rhs}, diff={abs(lhs - rhs):.3e}'
 
 
 @pytest.mark.parametrize('basis,degree', [
-    ('bargmann', 4), ('wh', 4), ('wh_anchored', 4), ('fock', 4),
+    ('bargmann', 4), ('wh', 4), ('fock', 4),
 ])
 def test_1step_exact_adjoint_duality_comb_multi(basis, degree):
-    """Exact 1-step & 2-step adjoint duality in `comb_multi` across all 4 bases."""
+    """Exact 1-step & 2-step adjoint duality in `comb_multi` across all 3 bases."""
     h = np.array([[0.0, 75.0], [75.0, 130.0]], dtype=np.float64)
     b = [
         dict(freq=[140.0], rate=[30.0], hr=[0.09], temp=[150.0]),
@@ -103,7 +99,10 @@ def test_1step_exact_adjoint_duality_comb_multi(basis, degree):
     ]
     prep = comb_multi.prepare_propagator(h, b, 3.0, degree=degree, basis=basis)
     vac_r = comb_multi.vacuum_network(2)
-    vac_a = comb_multi.initial_arms(prep['site_dims'])
+    vac_a = [
+        arm_ops.initial_arms((dims,), 1, init_vec=lm.init_vec, stacked=True)[0]
+        for dims, lm in zip(prep['site_dims'], prep['leg_metrics'])
+    ]
     vac_a_bwd = [
         arm_ops.initial_arms((dims,), 1, init_vec=lm.dual_init_vec, stacked=True)[0]
         for dims, lm in zip(prep['site_dims'], prep['leg_metrics'])
@@ -119,17 +118,17 @@ def test_1step_exact_adjoint_duality_comb_multi(basis, degree):
             o0, vac_a_bwd, h, b, n_steps, 3.0, degree=degree, arm_rank=32, back_rank=32,
             k_exp=16, krylov_dim=12, adjoint=True, prebuilt=prep, basis=basis,
         )
-        lhs = complex(comb_multi.comb_inner(o0, vac_a_bwd, rf, af, pair_mats=prep['pair_mats'], mode_scales=prep['mode_scales']))
-        rhs = complex(comb_multi.comb_inner(rb, ab, rho0, vac_a, pair_mats=prep['pair_mats'], mode_scales=prep['mode_scales']))
+        lhs = complex(comb_multi.comb_inner(o0, vac_a_bwd, rf, af, pair_mats=prep['pair_mats'], log_scales=prep['log_scales']))
+        rhs = complex(comb_multi.comb_inner(rb, ab, rho0, vac_a, pair_mats=prep['pair_mats'], log_scales=prep['log_scales']))
         assert abs(lhs - rhs) < 1e-12, f'{basis} n_steps={n_steps}: {lhs} vs {rhs} (diff={abs(lhs - rhs):.3e})'
 
 
 @pytest.mark.parametrize('basis,degree', [
-    ('bargmann', 4), ('wh', 4), ('wh_anchored', 4), ('fock', 4),
+    ('bargmann', 4), ('wh', 4), ('fock', 4),
 ])
 @pytest.mark.parametrize('n_substeps', [1, 2, 3])
 def test_1step_exact_adjoint_duality_comb_pauli_gaussian(basis, degree, n_substeps):
-    """Exact 1-step & staggered-boundary duality in `comb_pauli` across all 4 bases and `n_substeps=1,2,3`."""
+    """Exact 1-step & staggered-boundary duality in `comb_pauli` across all 3 bases and `n_substeps=1,2,3`."""
     sub_half, sub_full = comb_pauli.strang_substeps(n_substeps, has_bath=True)
     assert sub_full == 2 * sub_half
     n_sites, dt = 2, 2.0
@@ -147,7 +146,7 @@ def test_1step_exact_adjoint_duality_comb_pauli_gaussian(basis, degree, n_subste
 
     rho0 = comb_pauli.canonicalize(comb_pauli.all_excited_roots(n_sites), exact='e0')
     obs0 = comb_pauli.canonicalize(comb_pauli.collective_intensity_roots(n_sites), exact='e0')
-    af = arm_ops.initial_arms(site_dims, n_sites)
+    af = arm_ops.initial_arms(site_dims, n_sites, init_vec=lms[0].init_vec)
     ab = arm_ops.initial_arms(site_dims, n_sites, init_vec=lms[0].dual_init_vec)
     ex_f = 'e0' if lms[0].trace_vec is None else lms[0].trace_vec
     ex_b = 'e0' if lms[0].dual_trace_vec is None else lms[0].dual_trace_vec
@@ -155,7 +154,7 @@ def test_1step_exact_adjoint_duality_comb_pauli_gaussian(basis, degree, n_subste
     # Forward full step: S_{sub_half}(dt/2) -> B(dt) -> S_{sub_half}(dt/2)
     rf = comb_pauli.apply_tdvp(rho0, mpo_f, 0.5 * dt, 0, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
     rf_t, af_t, _, lts_f = comb_pauli._arm_sweep_trace(
-        tuple(rf), tuple(af), None, mpo_f, gf, None, cap, cap, 8, (ex_f,) * n_sites, 1.0, 'e0', False,
+        tuple(rf), tuple(af), None, mpo_f, gf, None, cap, cap, 8, (ex_f,) * n_sites, 'e0', False,
         alpha=alpha, leg_metrics=tuple(lms),
     )
     rf_end = comb_pauli.apply_tdvp(list(rf_t), mpo_f, 0.5 * dt, n_sites - 1, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
@@ -164,19 +163,15 @@ def test_1step_exact_adjoint_duality_comb_pauli_gaussian(basis, degree, n_subste
     # Backward full step: S^H_{sub_half}(dt/2) -> B^H(dt) -> S^H_{sub_half}(dt/2)
     rb = comb_pauli.apply_tdvp(obs0, mpo_a, 0.5 * dt, 0, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
     rb_t, ab_t, _, _ = comb_pauli._arm_sweep_trace(
-        tuple(rb), tuple(ab), None, mpo_a, gb, None, cap, cap, 8, (ex_b,) * n_sites, 1.0, 'e0', False, alpha=1.0,
+        tuple(rb), tuple(ab), None, mpo_a, gb, None, cap, cap, 8, (ex_b,) * n_sites, 'e0', False, alpha=1.0,
     )
     rb_end = comb_pauli.apply_tdvp(list(rb_t), mpo_a, 0.5 * dt, n_sites - 1, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
 
-    # Contract dual arm against primal vacuum row_m = mode_scales[m] * (S_m e_0)
+    # Contract dual arm against primal initial state scaled by exp(log_scale)
     lm = lms[0]
     d_loc = site_dims[0][0]
-    if lm.is_ortho:
-        row = jnp.zeros((d_loc,), dtype=jnp.float64).at[0].set(float(lm.trace_norm))
-    elif lm.to_ortho.ndim == 2:
-        row = float(lm.trace_norm) * lm.to_ortho[:, 0]
-    else:
-        row = lm.mode_scales[0] * lm.to_ortho[0, :, 0]
+    v0 = jnp.zeros((d_loc,), dtype=jnp.float64).at[0].set(1.0) if lm.init_vec is None else lm.init_vec[0]
+    row = jnp.exp(lm.log_scale(1)) * v0
     obs_frame_bwd = tuple(
         jnp.einsum('lpib,i->lpb', rb_end[s], arm_ops.contract_arm(ab_t[s], (row,)))
         for s in range(n_sites)
@@ -236,10 +231,10 @@ def test_1step_exact_adjoint_duality_comb_pauli_coupled(n_substeps):
 
 
 # ---------------------------------------------------------------------------
-# 2. Long-chain scale invariance (M=100 fock/wh_anchored di=0,1 & N=160 Pauli)
+# 2. Long-chain scale invariance (M=100 fock/wh di=0,1 & N=160 Pauli)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize('basis,degree', [('fock', 5), ('wh_anchored', 8)])
+@pytest.mark.parametrize('basis,degree', [('fock', 5), ('wh', 8)])
 def test_long_chain_m100_scale_invariance_di0_and_di1(basis, degree):
     """M=100 thermal bath modes stay O(1) at every bond for both di=0 and di=1 (no nb^M or ||c_th||^M drift)."""
     m_modes = 100
@@ -369,7 +364,9 @@ def test_2des_save_steps_invariance_and_wh_odd_degree_guard():
     with pytest.raises(ValueError, match='even degree'):
         linear_absorption(h, b, mu, 1, 2.0, degree=5, basis='wh')
     with pytest.raises(ValueError, match='even degree'):
-        solve_2des(h, b, mu, 1, 1, 1, 2.0, degree=5, basis='wh_anchored')
+        solve_2des(h, b, mu, 1, 1, 1, 2.0, degree=5, basis='wh')
+    with pytest.raises(ValueError, match='bargmann'):
+        solve_2des(h, b, mu, 1, 1, 1, 2.0, degree=4, basis='wh_anchored')
 
 
 def test_bath_design_near_vacuum_consistency_and_esprit_signature():
@@ -606,18 +603,22 @@ def test_unified_dual_anchor_no_skip_zero_and_direct_backbone_overlap():
     assert 'skip_zero' not in inspect.signature(bt.compress_chain).parameters
     assert 'preserve_vacuum' not in inspect.signature(comb_pauli.update_arm).parameters
 
-    # 1. #4: Uniform unit dual_trace_vec == unit(S e_0) across all 4 Gaussian bases (no ||t_wh|| blowup)
+    # 1. #4: Native orthonormal (S=I) metrics & unit dual_trace_vec across all 3 Gaussian bases
     b_two = dict(freq=[150.0, 420.0], rate=[30.0, 25.0], hr=[0.08, 0.05], temp=[100.0, 100.0])
     params = [bath.bath_parameters(bath.normalize_bath(b_two, 1)[0][0])]
-    assert bath.metric('bargmann', params, True, 4, n_sites=1)[0].dual_trace_vec is None
-    assert bath.metric('wh', params, True, 4, n_sites=1)[0].dual_trace_vec is None
-    lm_wha = bath.metric('wh_anchored', params, True, 4, n_sites=1)[0]
+    lm_bg = bath.metric('bargmann', params, True, 4, n_sites=1)[0]
+    assert lm_bg.is_ortho and lm_bg.init_vec is None and lm_bg.dual_init_vec is None and lm_bg.dual_trace_vec is None
+    lm_wh = bath.metric('wh', params, True, 4, n_sites=1)[0]
     t_wh = bath.wh_trace_vector(4)
-    assert float(jnp.linalg.norm(lm_wha.dual_trace_vec - t_wh / jnp.linalg.norm(t_wh))) < 1e-14
+    assert lm_wh.is_ortho and lm_wh.init_vec is None and lm_wh.dual_trace_vec is None
+    assert float(jnp.linalg.norm(lm_wh.dual_init_vec - t_wh / jnp.linalg.norm(t_wh))) < 1e-14
     lm_fk = bath.metric('fock', params, True, 4, n_sites=1)[0]
-    assert lm_fk.dual_trace_vec.shape == (2, 16)
+    assert lm_fk.is_ortho and lm_fk.dual_init_vec is None
+    assert lm_fk.init_vec.shape == (2, 16) and lm_fk.dual_trace_vec.shape == (2, 16)
     assert float(jnp.max(jnp.abs(jnp.linalg.norm(lm_fk.dual_trace_vec, axis=-1) - 1.0))) < 1e-14
-    assert float(jnp.max(jnp.abs(lm_fk.dual_trace_vec - lm_fk.to_ortho[:, :, 0]))) < 1e-14
+    assert float(jnp.max(jnp.abs(lm_fk.dual_trace_vec - lm_fk.init_vec))) < 1e-14
+    with pytest.raises(ValueError, match='bargmann'):
+        bath.metric('wh_anchored', params, True, 4, n_sites=1)
 
     # Nonzero arm_transfer[:, 0] is preserved verbatim in backbone_step_prep (no zeroing col 0)
     rng = np.random.default_rng(7)
@@ -865,10 +866,22 @@ def test_physical_metric_arm_truncation_and_custom_metric_interface():
     with pytest.raises(ValueError, match='trace_only'):
         solve_manybody(mpo_f, mpo_a, init_mb, 4.0, 4.0, bath=b2, degree=4, observability='trace')
 
-    # 2. Fixed-rank whole-comb multi-site coordinate invariance (`wh` == `wh_anchored` < 1e-12 across none / trace_only / full!)
+    # 2. Fixed-rank whole-comb multi-site coordinate invariance (literal `wh` == non-orthogonal custom `(S, S_inv)` < 1e-12 across none / trace_only / full!)
     b3 = dict(freq=[80.0, 180.0, 320.0], rate=[20.0, 30.0, 40.0], hr=[0.15, 0.12, 0.10], temp=[300.0] * 3)
     c_multi = dict(hamiltonian=h2, rho0=r2, bath=b3, dt_out=8.0, t_max=24.0)
     obs_2 = comb_1ex.shadow_observables(2, 2, seed=0)
+    t_wh4 = bath.wh_trace_vector(4)
+    d_wh4 = t_wh4.shape[0]
+    u_wh4 = t_wh4 / jnp.linalg.norm(t_wh4)
+    v_hh4 = u_wh4 + jnp.zeros(d_wh4, dtype=jnp.float64).at[0].set(1.0)
+    q_hh4 = -(jnp.eye(d_wh4, dtype=jnp.float64) - 2.0 * jnp.outer(v_hh4, v_hh4) / jnp.dot(v_hh4, v_hh4))
+    s_ta4 = jnp.eye(d_wh4, dtype=jnp.float64).at[0, 1:].set(-t_wh4[1:])
+    si_ta4 = jnp.eye(d_wh4, dtype=jnp.float64).at[0, 1:].set(t_wh4[1:])
+    s_wa, si_wa = q_hh4 @ s_ta4, si_ta4 @ q_hh4.T
+    lm_wa = bt.LocalMetric(to_ortho=s_wa, from_ortho=si_wa)
+    p_3m = bath.bath_parameters(bath.normalize_bath(b3, 2)[0][0])
+    g_wh3 = bath.wh_mode_gates(p_3m, jnp.asarray(8.0), degree=4, adjoint=False)
+    g_ta3 = jnp.einsum('ab,mqbc,cd->mqad', si_ta4, g_wh3, s_ta4)
     for obs_mode in ('none', 'trace_only', 'full'):
         kw_m = dict(
             step_fs=8.0, degree=4, arm_rank=3, back_rank=4, k_exp=0,
@@ -876,34 +889,36 @@ def test_physical_metric_arm_truncation_and_custom_metric_interface():
             max_lags=3, dual_arm_rank=4, dual_back_rank=4, bundle_rank=6, backbone_bundle_rank=6,
         )
         _, r_wh, _ = solve(c_multi, basis='wh', **kw_m)
-        _, r_wa, _ = solve(c_multi, basis='wh_anchored', **kw_m)
-        assert float(np.max(np.abs(r_wh - r_wa))) < 1e-12, f'obs={obs_mode}: |wh - wh_anchored|={float(np.max(np.abs(r_wh - r_wa))):.3e}'
+        _, r_wa, _ = solve(c_multi, custom_gates=(g_ta3, None), custom_metric=lm_wa, **kw_m)
+        assert float(np.max(np.abs(r_wh - r_wa))) < 1e-12, f'obs={obs_mode}: |wh - custom_nonortho|={float(np.max(np.abs(r_wh - r_wa))):.3e}'
         if obs_mode != 'none':
             assert float(np.max(np.abs(np.trace(r_wh, axis1=1, axis2=2) - 1.0))) < 1e-13
             assert float(np.max(np.abs(np.trace(r_wa, axis1=1, axis2=2) - 1.0))) < 1e-13
 
-    # 3. Exact algebraic identity (untruncated) & scale-invariant custom_metric across all 4 solvers on non-orthogonal bases
-    s_wa, si_wa = bath.wh_anchored_to_ortho(4)
+    # 3. Exact algebraic identity (untruncated) & scale-invariant custom_metric across all 4 solvers
+    p_2m = bath.bath_parameters(bath.normalize_bath(b2, 2)[0][0])
+    g_wh2 = bath.wh_mode_gates(p_2m, jnp.asarray(4.0), degree=4, adjoint=False)
+    g_ta2 = jnp.einsum('ab,mqbc,cd->mqad', si_ta4, g_wh2, s_ta4)
     for obs in ('none', 'trace_only'):
-        _, r_phys, _ = solve(c2, step_fs=4.0, degree=4, arm_rank=32, back_rank=16, observability=obs, basis='wh_anchored')
-        _, r_raw, _ = solve(
-            c2, step_fs=4.0, degree=4, arm_rank=32, back_rank=16, observability=obs, basis='wh_anchored',
-            custom_metric=bt.LocalMetric(),
-        )
-        _, r_scaled, _ = solve(
-            c2, step_fs=4.0, degree=4, arm_rank=32, back_rank=16, observability=obs, basis='wh_anchored',
-            custom_metric=(0.3 * s_wa, (1.0 / 0.3) * si_wa),
-        )
+        _, r_phys, _ = solve(c2, step_fs=4.0, degree=4, arm_rank=32, back_rank=16, observability=obs,
+                             custom_gates=(g_ta2, None), custom_metric=lm_wa)
+        _, r_raw, _ = solve(c2, step_fs=4.0, degree=4, arm_rank=32, back_rank=16, observability=obs,
+                            custom_gates=(g_ta2, None), custom_metric=bt.LocalMetric())
+        _, r_scaled, _ = solve(c2, step_fs=4.0, degree=4, arm_rank=32, back_rank=16, observability=obs,
+                               custom_gates=(g_ta2, None), custom_metric=(0.3 * s_wa, (1.0 / 0.3) * si_wa))
         assert float(np.max(np.abs(r_phys - r_raw))) < 1e-12
         assert float(np.max(np.abs(r_phys - r_scaled))) < 1e-13
 
-    for basis, deg in (('wh_anchored', 4), ('fock', 3)):
+    for basis, deg in (('wh', 4), ('fock', 3)):
+        lm_nat = bath.metric(basis, [p_2m], True, deg, n_sites=2)[0]
+        d_b = lm_nat.trace_vec.shape[-1]
+        s_sc = 0.4 * jnp.eye(d_b, dtype=jnp.float64)
+        si_sc = (1.0 / 0.4) * jnp.eye(d_b, dtype=jnp.float64)
+        lm_sc = bt.LocalMetric(to_ortho=s_sc, from_ortho=si_sc, trace_vec=lm_nat.trace_vec, init_vec=lm_nat.init_vec)
+
         _, c_phys, _ = linear_absorption(h2, b2, mu2, 2, 4.0, degree=deg, arm_rank=24, back_rank=16, observability='trace_only', basis=basis)
-        _, c_raw, _ = linear_absorption(
-            h2, b2, mu2, 2, 4.0, degree=deg, arm_rank=24, back_rank=16, observability='trace_only', basis=basis,
-            custom_metric=bt.LocalMetric(),
-        )
-        assert float(np.max(np.abs(c_phys - c_raw))) < 1e-12
+        _, c_sc, _ = linear_absorption(h2, b2, mu2, 2, 4.0, degree=deg, arm_rank=24, back_rank=16, observability='trace_only', basis=basis, custom_metric=lm_sc)
+        assert float(np.max(np.abs(c_phys - c_sc))) < 1e-12
 
         _, _, _, d_phys1, _ = solve_2des(
             h2, b2, mu2, 1, 1, 1, 4.0, degree=deg, arm_rank=24, back_rank=16,
@@ -913,26 +928,26 @@ def test_physical_metric_arm_truncation_and_custom_metric_interface():
             h2, b2, mu2, 1, 1, 1, 4.0, degree=deg, arm_rank=24, back_rank=16,
             observability='trace_only', basis=basis, pathways=('R1', 'R2'), t1_batch_size=4,
         )
-        _, _, _, d_raw4, _ = solve_2des(
+        _, _, _, d_sc4, _ = solve_2des(
             h2, b2, mu2, 1, 1, 1, 4.0, degree=deg, arm_rank=24, back_rank=16,
             observability='trace_only', basis=basis, pathways=('R1', 'R2'), t1_batch_size=4,
-            custom_metric=bt.LocalMetric(),
+            custom_metric=lm_sc,
         )
         for k in ('R1', 'R2'):
             assert float(np.max(np.abs(d_phys1[k] - d_phys4[k]))) < 1e-12
-            assert float(np.max(np.abs(d_phys4[k] - d_raw4[k]))) < 1e-12
+            assert float(np.max(np.abs(d_phys4[k] - d_sc4[k]))) < 1e-12
 
         _, (_, mb_phys), info_mb_p = solve_manybody(
             mpo_f, mpo_a, init_mb, 8.0, 4.0, bath=b2, observe=comb_pauli.observe_single_exciton,
             degree=deg, arm_rank=24, back_rank=64, observability='trace_only', basis=basis,
         )
-        _, (_, mb_raw), info_mb_r = solve_manybody(
+        _, (_, mb_sc), info_mb_s = solve_manybody(
             mpo_f, mpo_a, init_mb, 8.0, 4.0, bath=b2, observe=comb_pauli.observe_single_exciton,
             degree=deg, arm_rank=24, back_rank=64, observability='trace_only', basis=basis,
-            custom_metric=bt.LocalMetric(),
+            custom_metric=lm_sc,
         )
-        assert info_mb_p['max_tr_err'] < 1e-13 and info_mb_r['max_tr_err'] < 1e-13
-        assert float(np.max(np.abs(mb_phys - mb_raw))) < 1e-12
+        assert info_mb_p['max_tr_err'] < 1e-13 and info_mb_s['max_tr_err'] < 1e-13
+        assert float(np.max(np.abs(mb_phys - mb_sc))) < 1e-12
 
     # 4. `bt.cut_anchored` (M2): exact `MT=0` full-rank usage, weighted/complex optimality, `G==I`, `contract_arm==exp(log_tau)e_0`, and M=48 stability
     rng = np.random.default_rng(19)
@@ -953,14 +968,8 @@ def test_physical_metric_arm_truncation_and_custom_metric_interface():
     assert float(tau_z) == 0.0 and float(jnp.linalg.norm(q_z @ t_real)) < 1e-15
     assert abs(float(jnp.linalg.norm(m_zero_tr - l_z @ q_z)) - float(jnp.linalg.norm(m_zero_tr - l_u @ q_u))) < 1e-13
 
-    p_3m = bath.bath_parameters(jnp.asarray([
-        [80.0, 180.0, 320.0], [20.0, 30.0, 40.0], [0.15, 0.12, 0.10], [300.0, 300.0, 300.0],
-    ], dtype=jnp.float64))
-    g_wa = bath.wh_anchored_mode_gates(p_3m, jnp.asarray(6.0), degree=4, adjoint=False)
-    t_wh4 = bath.wh_trace_vector(4)
-    s_ta4 = jnp.eye(s_wa.shape[0]).at[0, 1:].set(-t_wh4[1:])
-    lm_wa = bt.LocalMetric(to_ortho=s_wa, from_ortho=si_wa)
-    arm0 = arm_ops.initial_arms((s_wa.shape[0],) * 3, 1, bond=1)[0]
+    g_wa = jnp.einsum('ab,mqbc,cd->mqad', si_ta4, bath.wh_mode_gates(p_3m, jnp.asarray(6.0), degree=4, adjoint=False), s_ta4)
+    arm0 = arm_ops.initial_arms((d_wh4,) * 3, 1, bond=1)[0]
     c_init = (jnp.asarray([[0.7]]), jnp.asarray([[0.3]]), jnp.asarray([[0.25 + 0.15j]]))
     gt_wa = tuple(g_wa[k] for k in range(3))
 
@@ -991,7 +1000,7 @@ def test_physical_metric_arm_truncation_and_custom_metric_interface():
 
     b48 = dict(freq=np.linspace(50.0, 1500.0, 48), rate=np.full(48, 80.0), hr=np.full(48, 0.005), temp=np.full(48, 300.0))
     c48 = dict(hamiltonian=h2, rho0=r2, bath=b48, dt_out=4.0, t_max=12.0)
-    _, r48_tr, _ = solve(c48, step_fs=4.0, degree=8, arm_rank=6, back_rank=6, observability='trace_only', basis='wh_anchored')
+    _, r48_tr, _ = solve(c48, step_fs=4.0, degree=8, arm_rank=6, back_rank=6, observability='trace_only', basis='wh')
     assert np.all(np.isfinite(r48_tr)) and float(np.max(np.abs(np.trace(r48_tr, axis1=1, axis2=2) - 1.0))) < 1e-13
     _, r48_fk, _ = solve(c48, step_fs=4.0, degree=3, arm_rank=6, back_rank=6, observability='trace_only', basis='fock')
     assert np.all(np.isfinite(r48_fk)) and float(np.max(np.abs(np.trace(r48_fk, axis1=1, axis2=2) - 1.0))) < 1e-13

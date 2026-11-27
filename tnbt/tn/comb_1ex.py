@@ -378,12 +378,12 @@ def leave_arm(root, factors, centers):
 
 
 def update_arm(root, arm, gates, cap=16, *, bundle=None, heads=None,
-               exact='e0', bundle_scale=1.0, pad_arm=False, metric=None):
+               exact='e0', pad_arm=False, metric=None):
     charges = tuple(sorted({right - left for left, right in root} - {2}))
     factors, centers = enter_arm(root, pad_arm=pad_arm)
     centers, updated, transfer, log_tau = arm_ops.advance_gaussian_arm(
         centers, arm, gates, charges, cap,
-        bundle=bundle, heads=heads, exact=exact, bundle_scale=bundle_scale, metric=metric,
+        bundle=bundle, heads=heads, exact=exact, metric=metric,
     )
     return leave_arm(root, factors, centers), updated, transfer, log_tau
 
@@ -411,8 +411,7 @@ def output_frame(roots, arms=None, trace_vec=None, log_taus=None):
     frame = []
     for s, (root, arm) in enumerate(zip(roots, arms)):
         tv = trace_vec[s] if per_site_tv else trace_vec
-        rows = (tv,) * len(arm) if (tv is not None and len(arm) > 0) else ()
-        t_arm = arm_ops.contract_arm(arm, rows)
+        t_arm = arm_ops.contract_arm(arm, tv)
         frame.append({key: bt.contract('aib,i->ab', value, t_arm) for key, value in root.items()})
     return frame
 
@@ -1360,8 +1359,7 @@ def build_future(
         basis, site_params if custom_gates is None else None, shared_bath, degree,
         n_sites=n_sites, custom_metric=custom_metric,
     )
-    t_norms = [lm.mode_scales for lm in leg_metrics]
-    init_vecs = [lm.dual_init_vec if adjoint else None for lm in leg_metrics]
+    init_vecs = [lm.dual_init_vec if adjoint else lm.init_vec for lm in leg_metrics]
     trace_vecs = [lm.dual_trace_vec if adjoint else lm.trace_vec for lm in leg_metrics]
     arm_exacts = ['e0' if tv is None else tv for tv in trace_vecs]
 
@@ -1371,6 +1369,16 @@ def build_future(
     )
     step_gates = [tuple(g[k] for k in range(g.shape[0])) for g in raw_gates]
     mode_counts = [int(g.shape[0]) for g in raw_gates]
+    vac_rows = []
+    for s in range(n_sites):
+        m_s, lm, iv = mode_counts[s], leg_metrics[s], init_vecs[s]
+        if m_s == 0 or adjoint or lm.is_ortho:
+            vac_rows.append(None if iv is None else iv.conj())
+        else:
+            s_arr, _ = arm_ops._prep_arm_metric(lm, m_s)
+            g0 = (s_arr[:, :, 0] if iv is None
+                  else jnp.einsum('mqp,mp->mq', s_arr, jnp.broadcast_to(jnp.asarray(iv, dtype=s_arr.dtype), (m_s, s_arr.shape[-1]))))
+            vac_rows.append(jnp.einsum('mqp,mq->mp', s_arr, g0.conj()))
 
     if propagator is None:
         propagator = make_tdvp_propagator(
@@ -1405,7 +1413,7 @@ def build_future(
         arm_transfers = (
             [arm_ops.bundle_overlap(
                 g_bundles[s][0] if (g_bundles is not None and g_bundles[s] is not None) else None,
-                arms[s], t_norms[s], a_dim=next(iter(roots[s].values())).shape[1],
+                arms[s], a_dim=next(iter(roots[s].values())).shape[1],
             ) for s in range(n_sites)]
             if g_back is not None else None
         )
@@ -1428,7 +1436,7 @@ def build_future(
                     b_s, h_s = g_bundles[site] if (g_bundles is not None and g_bundles[site] is not None) else (None, None)
                     roots[site], arms[site], tr, _ = update_arm(
                         roots[site], arms[site], step_gates[site], dual_arm_rank,
-                        bundle=b_s, heads=h_s, exact=arm_exacts[site], bundle_scale=t_norms[site],
+                        bundle=b_s, heads=h_s, exact=arm_exacts[site],
                         pad_arm=True, metric=(None if adjoint else leg_metrics[site]),
                     )
                     if arm_transfers is not None and b_s is not None:
@@ -1443,13 +1451,7 @@ def build_future(
                     if mode_counts[site] > 0:
                         padded = bt.pad_chain(arms[site], dual_arm_rank)
                         if stop_tol > 0.0:
-                            if (not adjoint) and (not leg_metrics[site].is_ortho):
-                                s_arr, _ = arm_ops._prep_arm_metric(leg_metrics[site], mode_counts[site])
-                                v_rows = tuple(jnp.einsum('qp,q->p', s_arr[m], s_arr[m, :, 0].conj()) for m in range(mode_counts[site]))
-                                v_u = arm_ops.contract_arm(arms[site], v_rows)
-                            else:
-                                iv = init_vecs[site]
-                                v_u = arm_ops.contract_arm(arms[site], () if iv is None else (iv,) * mode_counts[site])
+                            v_u = arm_ops.contract_arm(arms[site], vac_rows[site])
                             g_s = grams[site]
                             tot_n2 = float(jnp.sum(jnp.diagonal(g_s)))
                             u_n2 = float(jnp.vdot(v_u, g_s[:v_u.shape[0], :v_u.shape[0]] @ v_u).real)
@@ -1489,7 +1491,6 @@ def build_future(
                 jnp.stack(gram_list),
                 bundle_rank,
                 seed=seed + site,
-                scale=t_norms[site],
                 metric=leg_metrics[site],
                 adjoint_guide=not adjoint,
             )

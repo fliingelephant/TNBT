@@ -103,23 +103,9 @@ def svd_right(matrix, cap=math.inf):
     if jax.default_backend() != 'cpu':
         left, _, right = _svd_right_jw(matrix, rank)
         return left, right
-    alg = lax.linalg.SvdAlgorithm.QR
-    small, large = min(rows, columns), max(rows, columns)
-    complex_input = jnp.iscomplexobj(matrix)
-    decomp, prod, scale = (4, 8, 6) if complex_input else (1, 2, 1)
-    direct = decomp * (18 * large * small**2 + 60 * small**3) + 3 * scale * rows * rank
-    qr_cost = (decomp * (12 * large * small**2 + 74 * small**3)
-               + 3 * prod * rows * columns * rank + 3 * scale * small * rank)
-    if qr_cost < direct:
-        if rows < columns:
-            q, r = qr(matrix.T.conj())
-            u, s, vh = lax.linalg.svd(r.T.conj(), full_matrices=False, algorithm=alg)
-            return u[:, :rank] * s[:rank], vh[:rank] @ q.T.conj()
-        q, r = qr(matrix)
-        u, s, vh = lax.linalg.svd(r, full_matrices=False, algorithm=alg)
-        return q @ (u[:, :rank] * s[:rank]), vh[:rank]
-    u, s, vh = lax.linalg.svd(matrix, full_matrices=False, algorithm=alg)
-    return u[:, :rank] * s[:rank], vh[:rank]
+    right, _ = _thin_right_svd(matrix, rank)
+    # Project the source so an empty sector row stays exactly zero.
+    return matrix @ right.conj().T, right
 
 
 def leading_left(matrix, cap=math.inf):

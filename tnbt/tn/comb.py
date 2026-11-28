@@ -388,8 +388,9 @@ def fit_samples(samples, n_sites, arm_rank, fit_backbone, *, arm_bt, backbone_bt
                 metrics=(), primal=False, seed=0, strip=None, compress_arm=compress_gaussian_arm):
     """Fit a comb guide from a stream of (center tensors, isometric arms, arm Grams).
 
-    Every backbone sample uses the actual overlap with the common arm basis,
-    including experiments which request unweighted forward arm compression.
+    Centers carry the sample amplitudes and the marginals carry their squares.
+    The arm's projected trace scale belongs to readout. Every backbone sample
+    uses its overlap with the common arm basis, including unweighted arm cuts.
     """
     roots = [[] for _ in range(n_sites)] if backbone_bt and n_sites > 1 else None
     arms = [[] for _ in range(n_sites)]

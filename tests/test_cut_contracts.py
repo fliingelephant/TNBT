@@ -9,6 +9,20 @@ from tnbt.tn import comb_1ex, comb_multi, comb_pauli
 from tnbt.tn.arm import bundle_overlap
 
 
+@pytest.mark.parametrize('shape', [(16, 9), (64, 7), (7, 64)])
+def test_truncated_svd_preserves_empty_sector_rows(shape):
+    rng = np.random.default_rng(151)
+    matrix = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+    empty = [0, 2, 4]
+    matrix[empty] = 0.
+    left, right = bt.cut(jnp.asarray(matrix), cap=3, active=True)
+    np.testing.assert_array_equal(np.asarray(left)[empty], 0.)
+    singular = np.linalg.svd(matrix, compute_uv=False)
+    tol = max(shape) * np.finfo(matrix.dtype).eps
+    np.testing.assert_allclose(np.linalg.norm(matrix - left @ right), np.linalg.norm(singular[3:]), rtol=tol)
+    np.testing.assert_allclose(right @ right.conj().T, np.eye(3), atol=tol, rtol=0.)
+
+
 def test_pauli_primal_arm_marginal_uses_hilbert_schmidt_metric():
     a = comb_pauli.pauli_alpha(2)
     left = jnp.zeros((1, 4, 2, 2)).at[0, 0, 0, 0].set(1).at[0, 3, 1, 1].set(a)

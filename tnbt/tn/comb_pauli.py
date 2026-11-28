@@ -1,8 +1,8 @@
-"""General 2^N many-body spin-boson comb in trace-anchored Pauli basis B^(alpha).
+"""General 2^N many-body spin-boson comb in trace-anchored Pauli coordinates.
 
-Uses B^(alpha) = (I/2, sx/(2a), sy/(2a), sz/(2a)) with alpha = 1 / sqrt(max(2, N))
-for primal states (||t_sys|| == 1, ||rho|| <= sqrt(e), cond(S_rel) = sqrt(N), zero 2^{N/2}
-blowup at large N) paired with dual Sigma = (I, sx, sy, sz) via `pauli_metric(N)`.
+Public primal tensors store a**w times the moment of each weight-w Pauli
+string. The forward MPS evolves in gamma**w coordinates. Adjoint observables
+and pilot marginals use physical Pauli coordinates.
 Delegates all cuts to `bt.cut`, Krylov/CBE to `evolve.tdvp`, and bath arms to `tn.arm`.
 """
 from functools import partial
@@ -44,22 +44,31 @@ def _pauli_matrices(dtype=complex):
 
 
 def pauli_alpha(n_sites):
-    """Trace-anchored traceless scale `alpha = 1 / sqrt(max(2, N))`."""
+    """Storage scale of the public primal state, forward MPO and readout frame."""
     return 1.0 / math.sqrt(max(2, int(n_sites)))
 
 
-def pauli_metric(n_sites, dtype=float):
-    """Universal `LocalMetric` `S_rel = diag(1, 1/a, 1/a, 1/a)` pairing `B^(a)` and `Sigma`."""
-    alpha = pauli_alpha(n_sites)
+def evolution_gamma(n_sites, gamma):
+    """Per-traceless-site weight of the electronic MPS evolution norm."""
+    if gamma is None:
+        return 1.0 / math.sqrt(max(2, n_sites))
+    value = np.asarray(gamma)
+    if value.ndim != 0 or value.dtype.kind not in 'fiu' or not np.isfinite(value) or value <= 0:
+        raise ValueError('gamma must be a positive finite real scalar.')
+    return float(value)
+
+
+def pauli_metric(n_sites, dtype=float, *, scale=None):
+    """Map scaled primal coefficients to physical moments for HS guide fitting."""
+    alpha = pauli_alpha(n_sites) if scale is None else scale
     s_diag = jnp.asarray([1.0, 1.0 / alpha, 1.0 / alpha, 1.0 / alpha], dtype=dtype)
     si_diag = jnp.asarray([1.0, alpha, alpha, alpha], dtype=dtype)
     return LocalMetric(to_ortho=jnp.diag(s_diag), from_ortho=jnp.diag(si_diag), trace_vec=None)
 
 
 def _apply_pauli_scale(w, alpha):
-    s = np.array([1.0, 1.0 / alpha, 1.0 / alpha, 1.0 / alpha], dtype=w.dtype)
-    si = np.array([1.0, alpha, alpha, alpha], dtype=w.dtype)
-    return w * si[None, None, :, None] * s[None, None, None, :]
+    scale = np.asarray([1., alpha, alpha, alpha], dtype=w.dtype)
+    return w * (scale[:, None] / scale[None, :])
 
 
 def superop_matrix(fn, dtype=float):
@@ -384,12 +393,14 @@ def vacuum_frame(roots, log_taus=None):
     return tuple(r[:, :, 0, :] * jnp.exp(lt) for r, lt in zip(roots, log_taus))
 
 
-def reduced_frame(roots, arms, trace_vecs, log_taus=None):
-    """Contract the physical trace, or its aligned first arm coordinate at a protected cut."""
+def reduced_frame(roots, arms, trace_vecs, log_taus=None, *, to_storage=None):
+    """Contract the bath trace and return electronic cores in the readout coordinates."""
     if arms is None or log_taus is not None:
-        return vacuum_frame(roots, log_taus)
-    return tuple(jnp.einsum('lpib,i->lpb', r, arm_ops.contract_arm(a, row))
-                 for r, a, row in zip(roots, arms, evaluation_rows(trace_vecs)))
+        frame = vacuum_frame(roots, log_taus)
+    else:
+        frame = tuple(jnp.einsum('lpib,i->lpb', r, arm_ops.contract_arm(a, row))
+                      for r, a, row in zip(roots, arms, evaluation_rows(trace_vecs)))
+    return frame if to_storage is None else tuple(core * to_storage for core in frame)
 
 
 @jax.jit
@@ -720,8 +731,8 @@ def _tdvp_core(roots, mpo, duration, center, cap, k_exp, krylov_dim, n_substeps,
                back_tensors, back_heads, arm_transfers, exact, arm_support=None, right_trial=False):
     """Bind dense MPO contractions to the shared one-site sweep.
 
-    Online isometries use the Euclidean norm of the scaled Pauli coefficients.
-    For a product of weight w this weights its physical coefficient by alpha**w.
+    Online isometries use the Euclidean norm of the evolution coordinates.
+    For a string of weight w this weights its physical moment by gamma**w.
     Training marginals instead use the physical Hilbert–Schmidt inner product.
     right_trial certifies a previous return to site zero with the same MPO,
     arm coordinates and rank budget. Such a suffix is ready for the next step.
@@ -886,7 +897,7 @@ def _gaussian_arm_sweep(roots, arms, transfers, gates, bundles, arm_rank, modes,
 # ---------------------------------------------------------------------------
 
 @partial(jax.jit, static_argnames=('pad_bond', 'primal'))
-def root_grams(roots, pad_bond, *, primal=False):
+def root_grams(roots, pad_bond, *, primal=False, gamma=None):
     """Trace out the system in physical HS coordinates around each bath arm.
 
     An observable arrives in physical Pauli coordinates. A primal state uses
@@ -894,7 +905,7 @@ def root_grams(roots, pad_bond, *, primal=False):
     """
     n = len(roots)
     if primal:
-        scale = pauli_metric(n, roots[0].dtype).to_ortho.diagonal() / math.sqrt(2.)
+        scale = pauli_metric(n, roots[0].dtype, scale=gamma).to_ortho.diagonal() / math.sqrt(2.)
         cores = tuple(r * scale[None, :, None, None] for r in roots)
     else:
         cores = roots
@@ -991,7 +1002,7 @@ def compress_backbone(proj_roots, cap, seed=0, *, metric=None, adjoint_guide=Fal
 
 
 def _project_and_compress_backbone(
-    root_terms, arm_overlaps, backbone_bundle_rank, n_sites, seed, adjoint_guide,
+    root_terms, arm_overlaps, backbone_bundle_rank, n_sites, seed, adjoint_guide, gamma=None,
 ):
     bond_dims = [1] + [0] * (n_sites - 1) + [1]
     for s in range(n_sites - 1):
@@ -1005,7 +1016,7 @@ def _project_and_compress_backbone(
         proj_roots.append(jnp.stack(projected, axis=0))
     return compress_backbone(
         proj_roots, backbone_bundle_rank, seed=seed,
-        metric=pauli_metric(n_sites, proj_roots[0].dtype), adjoint_guide=adjoint_guide,
+        metric=pauli_metric(n_sites, proj_roots[0].dtype, scale=gamma), adjoint_guide=adjoint_guide,
     )
 
 
@@ -1024,10 +1035,10 @@ def normalized_ensemble(observables, adjoint):
 
 def _train_pauli(states, active_idx, advance, n_sites, *, arm_bt, backbone_bt, strip,
                  observables, max_lags, stop_tol, bundle_rank, backbone_bundle_rank,
-                 seed, adjoint, basis, metrics, compress_arm, frame):
+                 seed, adjoint, basis, metrics, compress_arm, frame, gamma):
     samples = trajectories(states, advance, max_lags=max_lags, stop_tol=stop_tol)
     fut = comb.fit_samples(samples, n_sites, bundle_rank, partial(_project_and_compress_backbone,
-        backbone_bundle_rank=backbone_bundle_rank, n_sites=n_sites, seed=seed, adjoint_guide=not adjoint),
+        backbone_bundle_rank=backbone_bundle_rank, n_sites=n_sites, seed=seed, adjoint_guide=not adjoint, gamma=gamma),
         arm_bt=arm_bt, backbone_bt=backbone_bt, strip=strip, metrics=metrics,
         primal=not adjoint, compress_arm=compress_arm, seed=seed)
     fut['frame'] = frame
@@ -1048,7 +1059,7 @@ def build_future(
     dual_arm_rank=6, dual_back_rank=12, bundle_rank=12,
     arm_bt=True, backbone_bt=True, backbone_bundle_rank=16,
     k_exp=4, krylov_dim=10, n_substeps=1, seed=0,
-    basis='bargmann', adjoint_bath=True, guide=None, custom_metric=None,
+    basis='bargmann', adjoint_bath=True, guide=None, custom_metric=None, gamma=None,
 ):
     dim = bath.local_dim(basis, degree)
     has_bath = site_params is not None and any(p.shape[0] > 0 for p in site_params)
@@ -1066,7 +1077,8 @@ def build_future(
     init_vecs = [(lm.dual_init_vec if adjoint_bath else lm.init_vec) if has_bath else None for lm in leg_metrics]
     adj_trace_vecs = [(lm.dual_trace_vec if adjoint_bath else lm.trace_vec) if has_bath else None for lm in leg_metrics]
     arm_exacts = tuple('e0' if tv is None else tv for tv in adj_trace_vecs)
-    alpha_pass = 1.0 if adjoint_bath else pauli_alpha(n_sites)
+    gamma = evolution_gamma(n_sites, gamma)
+    alpha_pass = 1.0 if adjoint_bath else gamma
     pass_metrics = None if adjoint_bath else tuple(leg_metrics)
     vac_frames = comb.vacuum_frames(leg_metrics, mode_counts, adjoint_bath)
     if has_bath:
@@ -1095,7 +1107,7 @@ def build_future(
             )
         roots = electronic(roots, duration=step_fs, center=n_sites - 1 if has_bath else 0,
                            n_substeps=sub_full, arm_transfers=transfers, arm_support=comb.arm_support(arms))
-        grams, vacs = root_grams(tuple(roots), dual_arm_rank if has_bath else 1, primal=not adjoint_bath)
+        grams, vacs = root_grams(tuple(roots), dual_arm_rank if has_bath else 1, primal=not adjoint_bath, gamma=gamma)
         weight = 0.
         if stop_tol > 0:
             weight = comb.memory_weight(arms, grams, vac_frames) if has_bath else sum(vacs)
@@ -1127,8 +1139,8 @@ def build_future(
                         strip=partial(strip_global_identity, id_vecs=init_vecs) if adjoint_bath else None, observables=observables,
                         max_lags=max_lags, stop_tol=stop_tol, bundle_rank=bundle_rank,
                         backbone_bundle_rank=backbone_bundle_rank, seed=seed, adjoint=adjoint_bath,
-                        basis=basis, metrics=leg_metrics, compress_arm=comb.compress_gaussian_arm,
-                        frame=('pauli', basis, site_dims or ((),) * n_sites, tuple(leg_metrics) if has_bath else ()))
+                        basis=basis, metrics=leg_metrics, compress_arm=comb.compress_gaussian_arm, gamma=gamma,
+                        frame=('pauli', basis, site_dims or ((),) * n_sites, tuple(leg_metrics) if has_bath else (), gamma))
 
 
 def sweep_coupled_arms(roots, arms, transfers, branch_step, trace_vecs, *, arm_rank,
@@ -1170,7 +1182,7 @@ def build_coupled_future(
     dual_arm_rank=8, dual_back_rank=12,
     bundle_rank=12, arm_bt=True, backbone_bt=True, backbone_bundle_rank=16,
     k_exp=4, krylov_dim=10, arm_krylov_dim=10, n_substeps=1,
-    seed=0, adjoint=True, guide=None,
+    seed=0, adjoint=True, guide=None, gamma=None,
 ):
     """Run one primal or dual observability pass for coupled-bosonic-MPO arms on `comb_pauli`."""
     if not observables:
@@ -1178,7 +1190,8 @@ def build_coupled_future(
     t_vecs = built['adj_t_vecs'] if adjoint else built['t_vecs']
     init_vecs = built['e_ids'] if adjoint else built['v_vac']
     vac_rows = tuple(v / jnp.linalg.norm(v) for v in init_vecs)
-    alpha_pass = 1.0 if adjoint else pauli_alpha(n_sites)
+    gamma = evolution_gamma(n_sites, gamma)
+    alpha_pass = 1.0 if adjoint else gamma
 
     sub_half, sub_full = strang_substeps(n_substeps, has_bath=True)
     with_back_bt = backbone_bt and n_sites > 1
@@ -1211,7 +1224,7 @@ def build_coupled_future(
             k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=sub_full,
             back_bundle=g_back, arm_transfers=at_b, exact='e0', arm_support=comb.arm_support(a_b),
         )
-        grams, _ = root_grams(tuple(r_b), dual_arm_rank, primal=not adjoint)
+        grams, _ = root_grams(tuple(r_b), dual_arm_rank, primal=not adjoint, gamma=gamma)
         signal = comb.memory_weight(a_b, grams, [(vac_rows, None)] * n_sites) if stop_tol > 0 else 0.
         return (r_b, a_b, at_b), grams, signal
 
@@ -1219,5 +1232,5 @@ def build_coupled_future(
                         strip=partial(strip_global_identity, id_vecs=[built['e_ids']] * n_sites) if adjoint else None, observables=observables,
                         max_lags=max_lags, stop_tol=stop_tol, bundle_rank=bundle_rank,
                         backbone_bundle_rank=backbone_bundle_rank, seed=seed, adjoint=adjoint,
-                        basis='coupled', metrics=(), compress_arm=comb.compress_coupled_arm,
-                        frame=('pauli', 'coupled', (built['dims'],) * n_sites, built['t_vecs']))
+                        basis='coupled', metrics=(), compress_arm=comb.compress_coupled_arm, gamma=gamma,
+                        frame=('pauli', 'coupled', (built['dims'],) * n_sites, built['t_vecs'], gamma))

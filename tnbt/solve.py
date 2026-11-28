@@ -33,8 +33,8 @@ def _guide(run_pass, mode, iterations, cached, targets, arms, backbone, frame):
         cached_frame = cached.get('frame')
         if cached_frame is None or cached_frame[:3] != frame[:3]:
             raise ValueError('Cached guide has a different topology, bath basis, or cut dimensions.')
-        a, tree_a = jax.tree.flatten(cached_frame[3])
-        b, tree_b = jax.tree.flatten(frame[3])
+        a, tree_a = jax.tree.flatten(cached_frame[3:])
+        b, tree_b = jax.tree.flatten(frame[3:])
         if tree_a != tree_b or any(not np.array_equal(x, y) for x, y in zip(a, b)):
             raise ValueError('Cached guide has different local coordinates.')
         if (cached['info']['arm_bt'], cached['info']['backbone_bt']) != (arms, backbone):
@@ -122,7 +122,11 @@ def solve(
     custom_metric=None,
     future_metric=None,
 ):
-    """Evolve a single-exciton open quantum system on `comb_1ex`."""
+    """Evolve a single-exciton open quantum system on `comb_1ex`.
+
+    `custom_metric` supplies the Gaussian bath norm and boundary coordinates
+    under the LocalMetric contract.
+    """
     back_exact = exact_constraint(observability)
     n_sites, hamiltonian, rho0, bath_spec, dt_out, t_max = _unpack_case(case)
     if custom_gates is not None:
@@ -272,14 +276,14 @@ def solve(
     static_argnames=(
         'has_bath', 'back_rank', 'arm_rank', 'k_exp', 'krylov_dim',
         'sub_half', 'n_substeps', 'back_exact', 'arm_exact_modes',
-        'alpha_sys', 'right_trial',
+        'right_trial',
     ),
 )
 def _manybody_step_jit(
     r_cur, a_cur, at_cur, mpo_fwd, half_step, full_step,
     gates, bundles, back_tensors, back_heads, back_arm_bases, arm_exact_vecs, trace_vecs, leg_metrics,
     *, has_bath, back_rank, arm_rank, k_exp, krylov_dim, sub_half, n_substeps,
-    back_exact, arm_exact_modes, alpha_sys, right_trial,
+    back_exact, arm_exact_modes, gamma, to_storage, right_trial,
 ):
     arm_exacts = tuple(
         None if m == 'none' else ('e0' if m == 'e0' else v)
@@ -293,7 +297,7 @@ def _manybody_step_jit(
         )
         r_cur, a_cur, at_cur, log_taus = comb_pauli._arm_sweep_trace(
             r_cur, a_cur, at_cur, gates, bundles, arm_rank,
-            arm_exacts, back_exact, alpha=alpha_sys,
+            arm_exacts, back_exact, alpha=gamma,
             leg_metrics=leg_metrics, back_arm_bases=back_arm_bases,
         )
         r_cur = comb_pauli._tdvp_core(
@@ -306,7 +310,8 @@ def _manybody_step_jit(
             back_tensors, back_heads, at_cur, back_exact, right_trial=right_trial,
         )
         log_taus = None
-    frame = comb_pauli.reduced_frame(r_cur, a_cur, trace_vecs, log_taus if back_exact is not None else None)
+    frame = comb_pauli.reduced_frame(r_cur, a_cur, trace_vecs, log_taus if back_exact is not None else None,
+                                     to_storage=to_storage)
     return r_cur, a_cur, at_cur, frame
 
 
@@ -324,6 +329,7 @@ def solve_manybody(
     arm_rank=8,
     arm_tdvp_rank=None,
     back_rank=16,
+    gamma=None,
     observability='full',
     dual_iters=0,
     arm_bt=True,
@@ -344,11 +350,25 @@ def solve_manybody(
     future_metric=None,
     emit=None,
 ):
-    """Evolve any `2^N` Pauli-comb Liouvillian MPO with no bath, Gaussian bath, or coupled bosonic bath."""
+    """Evolve a Pauli MPS with no bath, Gaussian arms or coupled-boson arms.
+
+    The squared electronic evolution norm weights each physical Pauli moment
+    of weight w by gamma**(2*w). The default is gamma = 1/sqrt(max(2, N)).
+    With gamma = 1 this is the Hilbert–Schmidt norm up to a common factor.
+    All three observability modes use the same base norm at fixed gamma.
+    Conditional arm cuts use the local bath geometry. For Gaussian arms,
+    custom_metric specifies that geometry independently of the electronic
+    gamma. Guide fitting uses physical Hilbert–Schmidt system marginals.
+
+    Supply init_roots and mpo_fwd in the public Pauli storage coordinates,
+    and observables and mpo_adj in physical dual coordinates. The observe
+    callback receives reduced cores in the same storage convention as init_roots.
+    """
     t_start = time.perf_counter()
     back_exact = exact_constraint(observability)
     n_sites = len(mpo_fwd)
-    alpha_sys = comb_pauli.pauli_alpha(n_sites)
+    gamma = comb_pauli.evolution_gamma(n_sites, gamma)
+    storage_scale = comb_pauli.pauli_alpha(n_sites)
     is_coupled = isinstance(bath, dict) and 'omega' in bath
 
     built = None
@@ -377,6 +397,14 @@ def solve_manybody(
     precision = _state_precision(init_roots, mpo_fwd, mpo_adj, observables, future_metric,
                                  built['mpos'] if is_coupled else site_params, custom_metric)
     init_roots = _promote(init_roots, precision)
+    to_storage = None
+    if gamma != storage_scale:
+        ratio = gamma / storage_scale
+        to_evolution = jnp.asarray([1., ratio, ratio, ratio], dtype=precision)
+        to_storage = jnp.reciprocal(to_evolution)[:, None]
+        init_roots = tuple(r * to_evolution[None, :, None, None] for r in init_roots)
+        similarity = to_evolution[:, None] / to_evolution[None, :]
+        mpo_fwd = tuple(w * similarity for w in mpo_fwd)
     t_bt_s = time.perf_counter()
     leg_metrics = (tuple(bath_mod.metric(basis, site_params, shared_bath, degree, n_sites=n_sites,
                                          custom_metric=custom_metric)) if has_bath and not is_coupled else ())
@@ -388,7 +416,7 @@ def solve_manybody(
     options = dict(max_lags=max_lags, stop_tol=stop_tol, dual_arm_rank=dual_arm_rank,
                    dual_back_rank=dual_back_rank, bundle_rank=bundle_rank, arm_bt=arm_cuts,
                    backbone_bt=backbone_cuts, backbone_bundle_rank=backbone_bundle_rank,
-                   k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=n_substeps, seed=seed)
+                   k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=n_substeps, seed=seed, gamma=gamma)
     def run_pass(adjoint, guide):
         mpo = mpo_adj if adjoint else mpo_fwd
         targets = _promote(observables, precision) if adjoint else (init_roots,)
@@ -400,11 +428,11 @@ def solve_manybody(
             observables=targets, basis=basis, adjoint_bath=adjoint, guide=guide, custom_metric=custom_metric, **options)
 
     if is_coupled:
-        frame = ('pauli', 'coupled', (built['dims'],) * n_sites, built['t_vecs'])
+        frame = ('pauli', 'coupled', (built['dims'],) * n_sites, built['t_vecs'], gamma)
     else:
         counts = ([len(site_params[0])] * n_sites if shared_bath else [len(p) for p in site_params]) if has_bath else [0] * n_sites
         dims = tuple((bath_mod.local_dim(basis, degree),) * m for m in counts)
-        frame = ('pauli', basis, dims, leg_metrics)
+        frame = ('pauli', basis, dims, leg_metrics, gamma)
     fut = _guide(run_pass, observability, dual_iters, future_metric, observables,
                  arm_cuts, backbone_cuts, frame)
 
@@ -433,7 +461,7 @@ def solve_manybody(
             )
             log_taus = comb_pauli.sweep_coupled_arms(
                 roots, arms, arm_transfers, coupled_forward, arm_t_vecs,
-                arm_rank=arm_rank, branch_rank=a_tcap, krylov_dim=arm_krylov_dim, alpha=alpha_sys,
+                arm_rank=arm_rank, branch_rank=a_tcap, krylov_dim=arm_krylov_dim, alpha=gamma,
                 guide=fut, exact=back_exact, global_trace=back_exact is not None)
             roots = comb_pauli.apply_tdvp(
                 roots, mpo_fwd, 0.5 * step, n_sites - 1, back_rank,
@@ -441,7 +469,8 @@ def solve_manybody(
                 back_bundle=back_bundle, arm_transfers=arm_transfers, exact=back_exact,
                 arm_support=comb.arm_support(arms),
             )
-            frame = comb_pauli.reduced_frame(roots, arms, trace_vecs, log_taus if back_exact is not None else None)
+            frame = comb_pauli.reduced_frame(roots, arms, trace_vecs, log_taus if back_exact is not None else None,
+                                             to_storage=to_storage)
             return roots, arms, arm_transfers, frame
     else:
         if has_bath:
@@ -477,10 +506,11 @@ def solve_manybody(
             back_arm_bases=back_arm_bases, arm_exact_vecs=arm_exact_vecs, trace_vecs=trace_vecs,
             leg_metrics=leg_metrics, has_bath=has_bath, back_rank=back_rank, arm_rank=arm_rank,
             k_exp=k_exp, krylov_dim=krylov_dim, sub_half=sub_half, n_substeps=sub_full,
-            back_exact=back_exact, arm_exact_modes=arm_exact_modes, alpha_sys=alpha_sys,
+            back_exact=back_exact, arm_exact_modes=arm_exact_modes, gamma=gamma, to_storage=to_storage,
         )
 
-    frame = comb_pauli.reduced_frame(roots, arms, trace_vecs, log_taus if back_exact is not None else None)
+    frame = comb_pauli.reduced_frame(roots, arms, trace_vecs, log_taus if back_exact is not None else None,
+                                     to_storage=to_storage)
     for index in range(n_steps + 1):
         if index:
             roots, arms, arm_transfers, frame = advance(roots, arms, arm_transfers, right_trial=index > 1)
@@ -498,7 +528,7 @@ def solve_manybody(
     wall_fwd = time.perf_counter() - t_fwd_s
     readouts = jax.tree_util.tree_map(lambda *xs: np.stack(xs), *obs_hist)
     info = {
-        'n_sites': n_sites, 'step': step, 'n_substeps': n_substeps,
+        'n_sites': n_sites, 'step': step, 'n_substeps': n_substeps, 'gamma': gamma,
         'degree': degree if (has_bath and not is_coupled) else None,
         'arm_rank': arm_rank if has_bath else None, 'back_rank': back_rank,
         'basis': ('coupled' if is_coupled else (basis if has_bath else None)),

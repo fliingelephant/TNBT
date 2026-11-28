@@ -46,7 +46,7 @@ def linear_absorption(
     dual_arm_rank=None, dual_back_rank=None, q_samples=24, basis='bargmann',
     custom_metric=None,
 ):
-    """Linear optical response `I(t)` via multi-sector `comb_multi`."""
+    """Linear optical response I(t) with the bath norm specified by basis or custom_metric."""
     exact_flag = None if exact_constraint(observability) is None else 'auto'
     d_arm = arm_rank if dual_arm_rank is None else dual_arm_rank
     d_back = back_rank if dual_back_rank is None else dual_back_rank
@@ -171,6 +171,8 @@ def solve_2des(
     For a primal–dual guide, t3_pilot_samples controls how many positive
     detection times to sample in addition to the pulse-3 boundary state.
     A zero budget uses only that boundary. Pulses are applied losslessly.
+
+    custom_metric supplies the bath norm and boundaries in LocalMetric coordinates.
 
     site_energy_shifts[draw, site] adds real diagonal disorder in cm⁻¹.
     Each draw has independent guides and returns its own (t1, t2, t3)

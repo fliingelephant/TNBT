@@ -39,9 +39,14 @@ def _unit(vector):
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True)
 class LocalMetric:
-    """Physical inner product SᴴS, trace covector and initial vector in storage coordinates.
+    """Base norm ‖S c‖, trace covector t and initial vector v in stored coordinates.
 
-    Missing maps specify an orthonormal frame. Missing boundary vectors specify e₀.
+    to_ortho is S and from_ortho is S⁻¹. For a passive re-encoding c' = R c,
+    use S' = S R⁻¹, t' = R⁻ᴴ t and
+    v' = R v, with gates A' = R A R⁻¹. This preserves the norm and tᴴc.
+    At fixed coefficients and gates, changing SᴴS changes the approximation
+    objective. Omitted maps specify an orthonormal frame. Each omitted
+    boundary vector denotes e₀.
     """
 
     to_ortho: object = None

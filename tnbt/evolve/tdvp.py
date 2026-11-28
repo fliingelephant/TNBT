@@ -8,6 +8,9 @@ Completely independent of TN topology and BT specifics:
     `F_R F_R^H == R R^H` to machine precision (eliminating the `sqrt(eps)` floor of `eigh(R R^H)`).
   - `orthogonal_expand`: randomized-sketch CBE tangent projection onto `Q_L^perp`.
 """
+from functools import partial
+from math import prod
+
 import jax
 import jax.numpy as jnp
 import jax.scipy.linalg as jsp_linalg
@@ -22,6 +25,7 @@ def _lanczos_expm(matvec, x0, dt, dim, *, skew):
     """Lanczos with full reorthogonalization in the real or complex inner product."""
     xs, tree = jax.tree.flatten(x0)
     norm = jnp.sqrt(sum(jnp.vdot(x, x).real for x in xs))
+    dt = jnp.asarray(dt, dtype=jnp.result_type(norm, 1j if jnp.iscomplexobj(dt) else 0.))
     tol = dim * jnp.finfo(norm.dtype).eps
     zero = jnp.zeros_like(norm)
     v0 = [x / jnp.where(norm > 0, norm, 1) for x in xs]
@@ -79,12 +83,15 @@ def lanczos_skew_expm(matvec, x0, dt, krylov_dim):
 
 def lanczos_hermitian_expm(h_matvec, x0, dt, krylov_dim):
     """Apply exp(-i dt H) in a complex frame where H is Hermitian."""
-    return _lanczos_expm(h_matvec, x0, dt, krylov_dim, skew=False)
+    dtype = jnp.result_type(*jax.tree.leaves(x0), 0j)
+    state = jax.tree.map(lambda x: jnp.asarray(x, dtype=dtype), x0)
+    return _lanczos_expm(h_matvec, state, dt, krylov_dim, skew=False)
 
 
 def arnoldi_expm(matvec, x0, dt, krylov_dim=10):
     """Non-Hermitian real/complex Arnoldi `exp(dt * L) x0` on an array."""
     norm0 = jnp.linalg.norm(x0)
+    dt = jnp.asarray(dt, dtype=jnp.result_type(norm0, 1j if jnp.iscomplexobj(dt) else 0.))
     safe_n0 = jnp.where(norm0 > 0.0, norm0, 1.0)
     v0 = jnp.where(norm0 > 0.0, x0 / safe_n0, jnp.zeros_like(x0))
     k_max = min(int(krylov_dim), int(x0.size))
@@ -129,7 +136,20 @@ def right_hop_factor(rmat):
     return r_tri.conj().T
 
 
-def orthogonal_expand(q_l, cand, k_add, key, *, cand_r=None):
+@partial(jax.jit, static_argnames=('columns', 'rank', 'dtype'))
+def gaussian_probes(seeds, columns, rank, dtype):
+    """Prepare one flat counter-based Gaussian test stream for each physical cut seed."""
+    words = columns * min(columns, rank + _CBE_OVERSAMPLE)
+    flat = jax.vmap(lambda seed: jax.random.normal(jax.random.key(seed), (words,), dtype))(seeds.ravel())
+    return flat.reshape(*seeds.shape, words)
+
+
+def sketch_from(stream, shape, dtype):
+    """Read a row-major sketch from its cut's Gaussian stream."""
+    return stream[:prod(shape)].reshape(shape).astype(dtype)
+
+
+def orthogonal_expand(q_l, cand, k_add, sample, *, cand_r=None):
     """Leading supported generator directions orthogonal to the physical trial frame.
 
     With factored candidates A B, sketch and project the factors directly. The
@@ -147,7 +167,7 @@ def orthogonal_expand(q_l, cand, k_add, key, *, cand_r=None):
         scale *= jnp.linalg.norm(cand_r)
     sketch_size = min(columns, k_add + _CBE_OVERSAMPLE)
     if columns > sketch_size:
-        probe = jax.random.normal(key, (columns, sketch_size), dtype=dtype)
+        probe = sample((columns, sketch_size), dtype)
         sketch = projected @ (probe if cand_r is None else cand_r @ probe)
         frame, _ = bt.qr(sketch)
         small = frame.conj().T @ projected
@@ -165,7 +185,7 @@ def orthogonal_expand(q_l, cand, k_add, key, *, cand_r=None):
     return jnp.pad(addition, ((0, 0), (0, k_add - count)))
 
 
-def expand_frame(q, bond, generator, capacity, key, *, batch_needs=None):
+def expand_frame(q, bond, generator, capacity, sample, *, batch_needs=None):
     """Fill free trial directions from the projected generator, up to capacity.
 
     A saturated cut returns immediately. Its candidate contractions are traced
@@ -185,11 +205,11 @@ def expand_frame(q, bond, generator, capacity, key, *, batch_needs=None):
     def enrich(_):
         candidates, right = generator()
         def append(_):
-            addition = orthogonal_expand(q, candidates, extra, key, cand_r=right)
+            addition = orthogonal_expand(q, candidates, extra, sample, cand_r=right)
             return jnp.concatenate((q, addition), axis=1)
         def fill(_):
             count = min(width, columns)
-            addition = orthogonal_expand(q, candidates, count, key, cand_r=right)
+            addition = orthogonal_expand(q, candidates, count, sample, cand_r=right)
             index = jnp.arange(width) - active
             selected = addition[:, jnp.clip(index, 0, count - 1)]
             valid = (index < count) & (index < capacity - active)
@@ -259,19 +279,19 @@ def sweep_1site(
     split_or_expand_right_fn,
     evolve_bond_fn,
     absorb_left_fn,
-    split_left_fn,
+    return_cut_fn,
     absorb_right_fn,
     init_back_carry_fn=None,
     prep_weight_fn=None,
     carry_back_fn=None,
     shift_right_fn=None,
     pre_expand_left_fn=None,
-    enrich_left_fn=None,
 ):
     """Symmetric projector-splitting TDVP. Enter at `center`, exit at site 0.
 
     Gauge moves are lossless. The forward split may expand the trial space.
-    The backward split applies the rank budget and the current cut weight.
+    The return cut applies the current weight and can fill free rank with
+    generator directions, using the MPO environments outside the two sites.
     The site records carry only data for the bound local operations. Dense
     records can be scanned. Index-addressed sector operations run directly.
     """
@@ -358,9 +378,7 @@ def sweep_1site(
             s, (prev, left), before = data
             current = evolve_site_fn(s, current, left, right, half_dt)
             reading, weight = prep_weight_fn(s, transfer) if prep_weight_fn else (None, None)
-            bond, iso = split_left_fn(s, current, weight)
-            if enrich_left_fn is not None:
-                bond, iso = enrich_left_fn(s, prev, current, bond, iso, before, right)
+            bond, iso = return_cut_fn(s, prev, current, weight, before, right)
             if reading is not None:
                 transfer = carry_back_fn(reading, iso)
             right = update_right_env_fn(s, right, iso)
@@ -368,8 +386,7 @@ def sweep_1site(
             return (absorb_right_fn(prev, bond), right, transfer), (iso, right)
 
         transfer = init_back_carry_fn() if init_back_carry_fn else None
-        before = ([edge, *(env for _, env in frames[:-1])] if enrich_left_fn is not None
-                  else [None] * len(frames))
+        before = [edge, *(env for _, env in frames[:-1])]
         data = zip(reversed(sites[1:]), reversed(frames), reversed(before))
         (current, right, _), frames = sweep_sites(backward, (current, edge, transfer), data, scan=scan)
         first = evolve_site_fn(sites[0], current, edge, right, half_dt)
@@ -395,13 +412,12 @@ def sweep_2site(
     split_rl_fn,
     init_lr_state=None,
     init_rl_state=None,
-    single_site_fn=None,
 ):
     """Topology-independent 2nd-order symmetric 2-site TDVP driver on a 1D chain."""
     m = len(cores)
     psi = list(cores)
     if m == 1:
-        return [single_site_fn(psi[0], duration)] if single_site_fn is not None else psi
+        return [evolve_one_site_fn(0, psi[0], init_left_env, init_right_env, duration)]
 
     half_dt = 0.5 * duration
     neg_half_dt = -half_dt

@@ -5,7 +5,7 @@ import numpy as np
 from scipy.linalg import expm
 
 from tnbt import bath, bath_design, bt, solve_manybody
-from tnbt.tn import comb_1ex, comb_pauli
+from tnbt.tn import arm as arm_ops, comb_1ex, comb_pauli
 
 jax.config.update('jax_enable_x64', True)
 
@@ -86,6 +86,7 @@ def test_unified_thermal_coupled_wh_exact():
 
     def run_1site(built, init_arm):
         dt = 0.15
+        forward, _ = arm_ops.coupled_steps(built, dt)
         u_h = jnp.asarray(expm(-1j * np.array([[0.0, 0.5], [0.5, 0.0]]) * (0.5 * dt)))
         root = {(0, 0): jnp.asarray([[[1.0]]]), (0, 3): jnp.asarray([[[0.0]]]),
                 (0, 1): jnp.asarray([[[0.0 + 0.0j]]]), (0, 2): jnp.asarray([[[0.0 + 0.0j]]])}
@@ -99,7 +100,7 @@ def test_unified_thermal_coupled_wh_exact():
                 root = {(0, 0): rot[0, 0].real[None, :, None], (0, 3): rot[1, 1].real[None, :, None],
                         (0, 1): rot[0, 1][None, :, None], (0, 2): rot[1, 0][None, :, None]}
                 if half == 0:
-                    root, arm, _, lt = comb_1ex.update_coupled_arm(root, arm, built['mpos'], built['t_vecs'], dt, cap=12, tdvp_cap=12)
+                    root, arm, _, lt = comb_1ex.update_coupled_arm(root, arm, forward, built['t_vecs'], cap=12, tdvp_cap=12)
             sc = float(jnp.exp(lt))
             r00, r11 = float(root[0, 0][0, 0, 0]) * sc, float(root[0, 3][0, 0, 0]) * sc
             szs.append(r00 - r11); trs.append(abs(r00 + r11 - 1.0))

@@ -74,7 +74,7 @@ def sweep_swap(
     n_sites = len(roots)
     roots = list(roots)
     if n_sites == 1:
-        phase = jnp.exp(-1j * jnp.asarray(diag_rad[0] * float(duration_fs), dtype=jnp.float64))
+        phase = jnp.exp(-1j * jnp.asarray(diag_rad[0]) * duration_fs)
         roots[0] = apply_onsite_fn(roots[0], phase)
         return roots
 
@@ -89,10 +89,9 @@ def sweep_swap(
 
     use_bt = prep_weight_fn is not None and carry_back_fn is not None and init_back_carry_fn is not None
     swap_cap = cap + slack
-    sub_dt = float(duration_fs) / float(n_substeps)
-    half_dt = 0.5 * sub_dt
+    half_dt = duration_fs / (2 * n_substeps)
     half_phases = [
-        jnp.exp(-1j * jnp.asarray(diag_rad[s] * half_dt, dtype=jnp.float64))
+        jnp.exp(-1j * jnp.asarray(diag_rad[s]) * half_dt)
         for s in range(n_sites)
     ]
 

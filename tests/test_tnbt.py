@@ -149,8 +149,14 @@ def test_bt_unified_cut_local_metric_and_qr_hop():
     q_test, _ = bt.qr(jnp.asarray(rng.standard_normal((32, 6))))
     cand_a = jnp.asarray(rng.standard_normal((32, 16)))
     cand_b = jnp.asarray(rng.standard_normal((16, 16)))
-    u_dense = evolve.tdvp.orthogonal_expand(q_test, cand_a @ cand_b, 3, jax.random.key(7))
-    u_fact = evolve.tdvp.orthogonal_expand(q_test, cand_a, 3, jax.random.key(7), cand_r=cand_b)
+    for dtype in (jnp.complex64, jnp.complex128, q_test.dtype):
+        bank = evolve.tdvp.gaussian_probes(jnp.asarray([7, 31]), 22, 5, dtype)
+        for stream, seed in zip(bank, (7, 31)):
+            np.testing.assert_array_equal(evolve.tdvp.sketch_from(stream, (16, 7), dtype),
+                                          jax.random.normal(jax.random.key(seed), (16, 7), dtype))
+    sample = lambda shape, dtype: evolve.tdvp.sketch_from(bank[0], shape, dtype)
+    u_dense = evolve.tdvp.orthogonal_expand(q_test, cand_a @ cand_b, 3, sample)
+    u_fact = evolve.tdvp.orthogonal_expand(q_test, cand_a, 3, sample, cand_r=cand_b)
     assert float(jnp.linalg.norm(u_dense @ u_dense.T - u_fact @ u_fact.T)) < 1e-12
 
     # Multi-constraint 2D `bt.cut`: rank-deficient, duplicate rows, and complex constraint on real M

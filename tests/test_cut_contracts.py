@@ -238,8 +238,14 @@ def test_fractional_readout_uses_the_same_trace_as_a_full_step():
     np.testing.assert_allclose(trajectory, np.broadcast_to(rho, trajectory.shape), rtol=0., atol=1e-14)
 
 
-def test_closed_optical_evolution_has_no_arm_support_buffer():
+def test_closed_optical_evolution_has_no_arm_support_buffer(monkeypatch):
     from tnbt import linear_absorption, solve_2des
+    from tnbt.evolve import tdvp
+
+    def unexpected_probes(*args):
+        raise AssertionError('The full electronic Hilbert space fits at every bond.')
+
+    monkeypatch.setattr(tdvp, 'gaussian_probes', unexpected_probes)
     h = np.array([[0., 50.], [50., 120.]])
     mu = np.array([1., .1])
     empty = dict(freq=[], rate=[], hr=[], temp=[])
@@ -252,3 +258,16 @@ def test_closed_optical_evolution_has_no_arm_support_buffer():
     b = solve_2des(h, None, mu, 1, 1, 1, 4., **options)[3]
     for path in a:
         np.testing.assert_allclose(a[path], b[path], atol=1e-14, rtol=0.)
+
+
+
+def test_gaussian_arm_preserves_a_small_component_of_the_constrained_action():
+    from tnbt.tn import comb_1ex
+
+    center = jnp.array([[1e-18, 1.], [1., 0.]])[:, :, None]
+    root = {(0, 0): center}
+    arm = (jnp.eye(2)[:, :, None],)
+    gates = (jnp.broadcast_to(jnp.eye(2), (4, 2, 2)),)
+    updated, _, _, log_scale = comb_1ex.update_arm(root, arm, gates, 2, exact='e0')
+    np.testing.assert_allclose(updated[0, 0][:, 0, :] * jnp.exp(log_scale),
+                               center[:, 0, :], rtol=8 * np.finfo(float).eps, atol=0)

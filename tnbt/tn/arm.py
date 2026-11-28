@@ -1,8 +1,7 @@
 """1D bath-arm TN operations (uncoupled Gaussian gates & coupled bosonic MPO TDVP2).
 
-Shared across 1-exciton, multi-exciton, and 2^N many-body combs. Every truncation
-delegates directly to `bt.cut(..., exact=..., weight=...)` and every coupled-arm
-exponential delegates to `evolve.tdvp.arnoldi_expm`.
+Shared across 1-exciton, multi-exciton, and many-body combs. Coupled modes
+use two-site TDVP. A single mode has a fixed local generator.
 """
 from functools import partial
 import math
@@ -29,11 +28,10 @@ def _align_root_covector(centers, arm0, t_root, transfer=None):
     return centers, arm0, transfer, jnp.log(norm)
 
 
-@partial(jax.jit, static_argnames=('dimensions', 'bond', 'stacked'))
-def product_arm(dimensions, init_vec=None, bond=1, *, stacked=False):
+@partial(jax.jit, static_argnames=('dimensions', 'bond', 'stacked', 'dtype'))
+def product_arm(dimensions, init_vec=None, bond=1, *, stacked=False, dtype=None):
     """Embed a product bath on its physical legs, with only the first virtual coordinate occupied."""
-    dtype = (jnp.result_type(jnp.complex128, init_vec) if stacked else
-             jnp.float64 if init_vec is None else init_vec.dtype)
+    dtype = jnp.result_type(0j if stacked else 0., *jax.tree.leaves((init_vec if dimensions else None, dtype)))
     cores = []
     right = 1
     for i in reversed(range(len(dimensions))):
@@ -49,25 +47,26 @@ def product_arm(dimensions, init_vec=None, bond=1, *, stacked=False):
     return tuple(reversed(cores))
 
 
-def initial_arms(dimensions, n_sites, *, init_vec=None, bond=1, stacked=False):
+def initial_arms(dimensions, n_sites, *, init_vec=None, bond=1, stacked=False, dtype=None):
     seed = None if init_vec is None else jnp.asarray(init_vec)
     if dimensions and isinstance(dimensions[0], int):
-        return [product_arm(tuple(dimensions), seed, bond, stacked=stacked)] * n_sites
-    return [product_arm(tuple(site), seed, bond, stacked=stacked) for site in dimensions]
+        return [product_arm(tuple(dimensions), seed, bond, stacked=stacked, dtype=dtype)] * n_sites
+    return [product_arm(tuple(site), seed, bond, stacked=stacked, dtype=dtype) for site in dimensions]
 
 
 def _local_rows(rows, length):
     if rows is None or len(rows) == 0:
         return (None,) * length
-    if getattr(rows, 'ndim', None) == 1:
-        return (rows,) * length
+    if hasattr(rows, 'ndim'):
+        return jnp.broadcast_to(rows, (length, rows.shape[-1]))
     return rows
 
 
+@jax.jit
 def contract_arm(arm, rows=()):
     """Contract a product of physical rows onto the arm root. The free tip is e₀."""
     if not len(arm):
-        return jnp.ones(1)
+        return jnp.asarray(1., dtype=getattr(arm, 'dtype', None)).reshape(1)
     rows = _local_rows(rows, len(arm))
     tip = jnp.zeros(arm[-1].shape[-1], dtype=jnp.result_type(arm[-1], *(r for r in rows if r is not None))).at[0].set(1)
 
@@ -82,8 +81,19 @@ def contract_arm(arm, rows=()):
 
 
 @jax.jit
+def transported_functional(arm, gates, covector):
+    """Evaluate the pulled-back product covector for each conditional gate branch."""
+    local = _local_rows(evaluation_rows(covector), len(arm))
+    rows = tuple(g[:, 0, :] if t is None else t @ g for t, g in zip(local, gates))
+    return jax.vmap(lambda branch_rows: contract_arm(arm, branch_rows))(rows)
+
+
+@jax.jit
 def project_product(arm, vectors, transforms=None):
     """Project a unit product state into an isometric arm and measure its omitted norm squared."""
+    if not len(arm):
+        unit = jnp.asarray(1., dtype=getattr(arm, 'dtype', None))
+        return unit.reshape(1), jnp.zeros_like(unit.real)
     vectors = _local_rows(vectors, len(arm))
     transforms = (None,) * len(arm) if transforms is None else transforms
     dtype = jnp.result_type(arm[-1], *(v for v in vectors if v is not None))
@@ -105,38 +115,48 @@ def project_product(arm, vectors, transforms=None):
     return result
 
 
-def arm_identity_coords(arms, b_arms, id_vecs=None, *, dtype=jnp.float64, tol=None):
+@jax.jit
+def _project_identity(chain, rows):
+    vectors = tuple(None if row is None else bt.unit_norm(row)[0] for row in _local_rows(rows, len(chain)))
+    return project_product(chain, vectors)
+
+
+def arm_identity_coords(arms, b_arms, id_vecs=None, *, dtype=None, tol=None):
     """Coordinates of the normalized physical identity in isometric arms.
 
     Sum orthogonal residuals along each arm. The product identity belongs to
     the comb frame only when the residual is within contraction roundoff.
     """
+    dtype = jnp.result_type(0., *jax.tree.leaves(arms)) if dtype is None else dtype
     directions = []
-    residual2 = 0.
+    errors = []
     dimension = 1
     for i, width in enumerate(b_arms):
         arm = None if arms is None else arms[i]
         if arm is None or not len(arm):
             directions.append(jnp.zeros(width, dtype=dtype).at[0].set(1))
             continue
-        rows = _local_rows(None if id_vecs is None else id_vecs[i], len(arm))
-        vectors = tuple(None if row is None else bt.unit_norm(row)[0] for row in rows)
-        tip, arm_error = project_product(arm, vectors)
+        tip, arm_error = _project_identity(arm, None if id_vecs is None else id_vecs[i])
         dimension += sum(a.shape[1] * a.shape[2] for a in arm)
-        residual2 += (1 - residual2) * float(arm_error)
+        errors.append(arm_error)
         directions.append(jnp.pad(tip, (0, width - tip.size)))
     threshold = dimension * jnp.finfo(dtype).eps if tol is None else tol
+    residual2 = 0.
+    for error in jax.device_get(errors):
+        residual2 += (1 - residual2) * float(error)
     if residual2 > threshold ** 2:
         return None
     return directions, [v.conj() for v in directions]
 
 
-def bundle_overlap(bundle, arm, *, a_dim=None, dtype=jnp.float64):
+@partial(jax.jit, static_argnames=('a_dim', 'dtype'))
+def bundle_overlap(bundle, arm, *, a_dim=None, dtype=None):
     """Coordinates of a physical arm in a shared bundle, up to a common scalar."""
     if arm is not None and len(arm):
         a_dim, dtype = arm[0].shape[0], arm[0].dtype
     if bundle is None:
-        return jnp.zeros((1, a_dim or 1), dtype=dtype).at[0, 0].set(1)
+        unit = jnp.asarray(1., dtype=getattr(arm, 'dtype', dtype)).reshape(1, 1)
+        return jnp.pad(unit, ((0, 0), (0, (a_dim or 1) - 1)))
     tip = jnp.zeros((bundle[-1].shape[-1], arm[-1].shape[-1]),
                     dtype=jnp.result_type(bundle[-1], arm[-1])).at[0, 0].set(1)
 
@@ -205,8 +225,10 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
     """
     packed = isinstance(arm, jax.Array)
     length = len(arm)
-    dtype = arm[0].dtype
-    norm_dtype = arm[0].real.dtype
+    tensors = jax.tree.leaves((centers, arm, gates, bundle, heads, trace_vec, s_arr, si_arr))
+    norm_dtype = jnp.finfo(jnp.result_type(*tensors)).dtype
+    dtype = jnp.result_type(arm[0], norm_dtype)
+    centers = tuple(c.astype(jnp.result_type(c, norm_dtype)) for c in centers)
 
     def forward(current, data):
         tensor, gate, transform = data
@@ -259,7 +281,7 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
                 trace = jnp.zeros((physical,), dtype=dtype).at[0].set(1)
             if inverse is not None:
                 trace = trace @ inverse
-            t = jnp.zeros((physical, right), dtype=dtype).at[:, 0].set(
+            t = jnp.zeros((physical, right), dtype=trace.dtype).at[:, 0].set(
                 jnp.where(jnp.isfinite(log_trace), trace, 0))
             left, q, tau = bt.cut_anchored(matrix, t.reshape(-1), cap, weight=weight, active=True)
             log_trace = log_trace + jnp.log(tau)
@@ -489,11 +511,29 @@ def _tdvp2_branch(psi, mpo, trace_rows, dt, cap=16, krylov_dim=10, *,
             jnp.ones((1,), dtype=dtype) if has_trace else None,
             jnp.ones((bundle[-1].shape[-1], 1), dtype=dtype) if weighted else None,
         ),
-        single_site_fn=lambda c0, d: bt.contract('apb,qp->aqb', c0, jax_expm(d * mpo[0][0, :, :, 0])),
     )
 
 
-def advance_coupled_arm(centers, arm, mpos, trace_vecs, charges, dt, cap=16,
+def coupled_steps(bath, duration):
+    """Bind forward and adjoint branch evolution for a fixed bath and time step."""
+    operators = bath['mpos']
+    duration = jnp.asarray(duration, dtype=operators[0][0].real.dtype)
+    if len(bath['dims']) == 1:
+        operators = {q: jax_expm(duration * cores[0][0, :, :, 0]) for q, cores in operators.items()}
+        adjoints = {q: gate.conj().T for q, gate in operators.items()}
+
+        def step(gates, charge, psi, trace_rows, **cut):
+            return [bt.contract('apb,qp->aqb', psi[0], gates[charge])]
+    else:
+        adjoints = bath['adj_mpos']
+
+        def step(mpos, charge, psi, trace_rows, **cut):
+            return _tdvp2_branch(psi, mpos[charge], trace_rows, duration, **cut)
+
+    return partial(step, operators), partial(step, adjoints)
+
+
+def advance_coupled_arm(centers, arm, branch_step, trace_vecs, charges, cap=16,
                         tdvp_cap=16, krylov_dim=10, bundle=None, heads=None,
                         root_t_lefts=None):
     """Coupled-arm 2-site Arnoldi TDVP + BT compression (`trace_vecs=None` runs unconstrained SVD)."""
@@ -519,8 +559,8 @@ def advance_coupled_arm(centers, arm, mpos, trace_vecs, charges, dt, cap=16,
         c0 = bt.contract('ra,apb->rpb', center, arm[0])
         psi_q = [c0] + [a.astype(c0.dtype) for a in arm[1:]]
         tl_init = None if (not has_trace or root_t_lefts is None) else root_t_lefts[idx]
-        psi_q = _tdvp2_branch(
-            psi_q, mpos[q], trace_rows, dt, cap=tdvp_cap, krylov_dim=krylov_dim,
+        psi_q = branch_step(
+            q, psi_q, trace_rows, cap=tdvp_cap, krylov_dim=krylov_dim,
             bundle=bundle, heads=heads, t_left_init=tl_init,
             t_rights=shared_t_rights, tr_rights=shared_tr_rights,
         )
@@ -530,8 +570,8 @@ def advance_coupled_arm(centers, arm, mpos, trace_vecs, charges, dt, cap=16,
 
     cur_centers = tuple(jnp.ones((psi[-1].shape[-1], 1), dtype=psi[-1].dtype) for psi in branch_mps)
     updated = [None] * m
-    t_right = jnp.ones((1,), dtype=jnp.float64) if has_trace else None
-    transfer = jnp.ones((bundle[-1].shape[-1], 1), dtype=jnp.float64) if weighted else None
+    t_right = jnp.ones((1,), dtype=arm[-1].dtype) if has_trace else None
+    transfer = jnp.ones((bundle[-1].shape[-1], 1), dtype=jnp.result_type(arm[-1], bundle[-1])) if weighted else None
 
     for j in range(m - 1, -1, -1):
         br_j = tuple(psi[j] for psi in branch_mps)
@@ -545,5 +585,5 @@ def advance_coupled_arm(centers, arm, mpos, trace_vecs, charges, dt, cap=16,
     if has_trace:
         cur_centers, updated[0], transfer, log_tau = _align_root_covector(cur_centers, updated[0], t_right, transfer)
     else:
-        log_tau = jnp.asarray(0.0, dtype=jnp.float64)
+        log_tau = jnp.zeros((), dtype=updated[0].real.dtype)
     return cur_centers, tuple(updated), transfer, log_tau

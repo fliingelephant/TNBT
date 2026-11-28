@@ -27,11 +27,19 @@ _INV_SQRT2 = 1.0 / math.sqrt(2.0)
 # 1. Trace-anchored Pauli B^(alpha) basis, LocalMetric, and MPO builders
 # ---------------------------------------------------------------------------
 
-def _pauli_matrices():
-    i2 = np.eye(2, dtype=np.complex128)
-    sx = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
-    sy = np.array([[0.0, -1j], [1j, 0.0]], dtype=np.complex128)
-    sz = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
+def _real_dtype(*values):
+    """Real Pauli coefficient precision of the supplied physical parameters."""
+    types = (np.asarray(x).dtype if isinstance(x, (list, tuple)) else x
+             for x in values if x is not None)
+    return np.empty((), dtype=jnp.result_type(*types, 0.)).real.dtype
+
+
+def _pauli_matrices(dtype=complex):
+    dtype = np.result_type(dtype, 1j)
+    i2 = np.eye(2, dtype=dtype)
+    sx = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=dtype)
+    sy = np.array([[0.0, -1j], [1j, 0.0]], dtype=dtype)
+    sz = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=dtype)
     return (i2, sx, sy, sz)
 
 
@@ -40,23 +48,23 @@ def pauli_alpha(n_sites):
     return 1.0 / math.sqrt(max(2, int(n_sites)))
 
 
-def pauli_metric(n_sites):
+def pauli_metric(n_sites, dtype=float):
     """Universal `LocalMetric` `S_rel = diag(1, 1/a, 1/a, 1/a)` pairing `B^(a)` and `Sigma`."""
     alpha = pauli_alpha(n_sites)
-    s_diag = jnp.asarray([1.0, 1.0 / alpha, 1.0 / alpha, 1.0 / alpha], dtype=jnp.float64)
-    si_diag = jnp.asarray([1.0, alpha, alpha, alpha], dtype=jnp.float64)
+    s_diag = jnp.asarray([1.0, 1.0 / alpha, 1.0 / alpha, 1.0 / alpha], dtype=dtype)
+    si_diag = jnp.asarray([1.0, alpha, alpha, alpha], dtype=dtype)
     return LocalMetric(to_ortho=jnp.diag(s_diag), from_ortho=jnp.diag(si_diag), trace_vec=None)
 
 
 def _apply_pauli_scale(w, alpha):
-    s = np.array([1.0, 1.0 / alpha, 1.0 / alpha, 1.0 / alpha], dtype=np.float64)
-    si = np.array([1.0, alpha, alpha, alpha], dtype=np.float64)
+    s = np.array([1.0, 1.0 / alpha, 1.0 / alpha, 1.0 / alpha], dtype=w.dtype)
+    si = np.array([1.0, alpha, alpha, alpha], dtype=w.dtype)
     return w * si[None, None, :, None] * s[None, None, None, :]
 
 
-def superop_matrix(fn):
-    basis = tuple(m * _INV_SQRT2 for m in _pauli_matrices())
-    mat = np.zeros((4, 4), dtype=np.float64)
+def superop_matrix(fn, dtype=float):
+    basis = tuple(m * _INV_SQRT2 for m in _pauli_matrices(dtype))
+    mat = np.zeros((4, 4), dtype=dtype)
     for b, eb in enumerate(basis):
         out = fn(eb)
         for a, ea in enumerate(basis):
@@ -88,43 +96,43 @@ _OPS = _single_site_building_blocks()
 
 def build_superradiance_mpo(n_sites, gamma_coll, *, detunings=None, gamma_loc=0.0,
                             gamma_deph=0.0, drive_x=None, j_coll=0.0, adjoint=False):
-    eye, px, py, pz, qx, qy = _OPS['eye'], _OPS['px'], _OPS['py'], _OPS['pz'], _OPS['qx'], _OPS['qy']
-    diss, deph = _OPS['diss'], _OPS['deph']
-    det = np.zeros(n_sites, dtype=np.float64) if detunings is None else np.asarray(detunings, dtype=np.float64)
-    g_loc = np.full(n_sites, float(gamma_loc), dtype=np.float64) if np.ndim(gamma_loc) == 0 else np.asarray(gamma_loc, dtype=np.float64)
-    g_dep = np.full(n_sites, float(gamma_deph), dtype=np.float64) if np.ndim(gamma_deph) == 0 else np.asarray(gamma_deph, dtype=np.float64)
-    drv = np.zeros(n_sites, dtype=np.float64) if drive_x is None else np.asarray(drive_x, dtype=np.float64)
-    g2, j2 = 0.5 * float(gamma_coll), float(j_coll)
+    dtype = _real_dtype(gamma_coll, detunings, gamma_loc, gamma_deph, drive_x, j_coll)
+    eye, px, py, pz, qx, qy, diss, deph = (
+        _OPS[k].astype(dtype, copy=False) for k in ('eye', 'px', 'py', 'pz', 'qx', 'qy', 'diss', 'deph'))
+    det, g_loc, g_dep, drv = (
+        np.broadcast_to(np.asarray(v, dtype=dtype), (n_sites,))
+        for v in (0. if detunings is None else detunings, gamma_loc, gamma_deph, 0. if drive_x is None else drive_x))
+    gamma_coll, j2 = (np.asarray(v, dtype=dtype) for v in (gamma_coll, j_coll))
+    g2 = 0.5 * gamma_coll
     r1, r2 = g2 * (qx + 2.0 * py) + j2 * qy, g2 * (-qy + 2.0 * px) + j2 * qx
     r3, r4 = g2 * py + j2 * px, -g2 * px + j2 * py
     alpha = pauli_alpha(n_sites)
     sites = []
     for s in range(n_sites):
-        m_loc = det[s] * pz + drv[s] * px + (float(gamma_coll) + g_loc[s]) * diss + g_dep[s] * deph
+        m_loc = det[s] * pz + drv[s] * px + (gamma_coll + g_loc[s]) * diss + g_dep[s] * deph
         if n_sites == 1:
             w = m_loc[None, None, :, :]
         elif s == 0:
-            w = np.zeros((1, 6, 4, 4), dtype=np.float64)
+            w = np.zeros((1, 6, 4, 4), dtype=dtype)
             w[0, 0], w[0, 1], w[0, 2], w[0, 3], w[0, 4], w[0, 5] = eye, py, px, qx, qy, m_loc
         elif s == n_sites - 1:
-            w = np.zeros((6, 1, 4, 4), dtype=np.float64)
+            w = np.zeros((6, 1, 4, 4), dtype=dtype)
             w[0, 0], w[1, 0], w[2, 0], w[3, 0], w[4, 0], w[5, 0] = m_loc, r1, r2, r3, r4, eye
         else:
-            w = np.zeros((6, 6, 4, 4), dtype=np.float64)
+            w = np.zeros((6, 6, 4, 4), dtype=dtype)
             w[0, 0], w[0, 1], w[0, 2], w[0, 3], w[0, 4], w[0, 5] = eye, py, px, qx, qy, m_loc
             w[1, 1] = w[2, 2] = w[3, 3] = w[4, 4] = w[5, 5] = eye
             w[1, 5], w[2, 5], w[3, 5], w[4, 5] = r1, r2, r3, r4
         w = np.swapaxes(w, 2, 3) if adjoint else _apply_pauli_scale(w, alpha)
-        sites.append(jnp.asarray(w, dtype=jnp.float64))
+        sites.append(jnp.asarray(w))
     return tuple(sites)
 
 
 def build_ising_mpo(n_sites, j_zz, delta_x, *, h_z=0.0, gamma_deph=0.0, adjoint=False):
-    eye, px, pz, qz, deph = _OPS['eye'], _OPS['px'], _OPS['pz'], _OPS['qz'], _OPS['deph']
-    js = np.full(max(n_sites - 1, 0), float(j_zz), dtype=np.float64) if np.ndim(j_zz) == 0 else np.asarray(j_zz, dtype=np.float64)
-    dx = np.full(n_sites, float(delta_x), dtype=np.float64) if np.ndim(delta_x) == 0 else np.asarray(delta_x, dtype=np.float64)
-    hz = np.full(n_sites, float(h_z), dtype=np.float64) if np.ndim(h_z) == 0 else np.asarray(h_z, dtype=np.float64)
-    gd = np.full(n_sites, float(gamma_deph), dtype=np.float64) if np.ndim(gamma_deph) == 0 else np.asarray(gamma_deph, dtype=np.float64)
+    dtype = _real_dtype(j_zz, delta_x, h_z, gamma_deph)
+    eye, px, pz, qz, deph = (_OPS[k].astype(dtype, copy=False) for k in ('eye', 'px', 'pz', 'qz', 'deph'))
+    js = np.broadcast_to(np.asarray(j_zz, dtype=dtype), (n_sites - 1,))
+    dx, hz, gd = (np.broadcast_to(np.asarray(v, dtype=dtype), (n_sites,)) for v in (delta_x, h_z, gamma_deph))
     alpha = pauli_alpha(n_sites)
     sites = []
     for s in range(n_sites):
@@ -132,26 +140,27 @@ def build_ising_mpo(n_sites, j_zz, delta_x, *, h_z=0.0, gamma_deph=0.0, adjoint=
         if n_sites == 1:
             w = m_loc[None, None, :, :]
         elif s == 0:
-            w = np.zeros((1, 4, 4, 4), dtype=np.float64)
+            w = np.zeros((1, 4, 4, 4), dtype=dtype)
             w[0, 0], w[0, 1], w[0, 2], w[0, 3] = eye, qz, pz, m_loc
         elif s == n_sites - 1:
-            w = np.zeros((4, 1, 4, 4), dtype=np.float64)
+            w = np.zeros((4, 1, 4, 4), dtype=dtype)
             w[0, 0], w[1, 0], w[2, 0], w[3, 0] = m_loc, -2.0 * js[s - 1] * pz, -2.0 * js[s - 1] * qz, eye
         else:
-            w = np.zeros((4, 4, 4, 4), dtype=np.float64)
+            w = np.zeros((4, 4, 4, 4), dtype=dtype)
             w[0, 0], w[0, 1], w[0, 2], w[0, 3] = eye, qz, pz, m_loc
             w[1, 3], w[2, 3], w[3, 3] = -2.0 * js[s - 1] * pz, -2.0 * js[s - 1] * qz, eye
         w = np.swapaxes(w, 2, 3) if adjoint else _apply_pauli_scale(w, alpha)
-        sites.append(jnp.asarray(w, dtype=jnp.float64))
+        sites.append(jnp.asarray(w))
     return tuple(sites)
 
 
 def build_exciton_mpo(hamiltonian, *, adjoint=False, tol=None):
     raw_h = np.asarray(hamiltonian)
     is_cplx = np.iscomplexobj(raw_h)
-    h = raw_h.astype(np.complex128 if is_cplx else np.float64) * bath.CM_TO_RAD_FS
+    dtype = _real_dtype(raw_h)
+    h = raw_h.astype(np.result_type(dtype, raw_h.dtype), copy=False) * bath.CM_TO_RAD_FS
     n = h.shape[0]
-    eye, px, py, pz, qx, qy = _OPS['eye'], _OPS['px'], _OPS['py'], _OPS['pz'], _OPS['qx'], _OPS['qy']
+    eye, px, py, pz, qx, qy = (_OPS[k].astype(dtype, copy=False) for k in ('eye', 'px', 'py', 'pz', 'qx', 'qy'))
     ch_ops = (px, py, qx, qy)
     comp_re = (qx, qy, px, py)
     comp_im = (qy, -qx, py, -px)
@@ -169,7 +178,7 @@ def build_exciton_mpo(hamiltonian, *, adjoint=False, tol=None):
         if n == 1:
             w = m_loc[None, None, :, :]
         elif s == 0:
-            w = np.zeros((1, 2 + rr_tot, 4, 4), dtype=np.float64)
+            w = np.zeros((1, 2 + rr_tot, 4, 4), dtype=dtype)
             w[0, 0], w[0, 1 + rr_tot] = eye, m_loc
             off_r = 1
             for factors, _ in parts:
@@ -179,7 +188,7 @@ def build_exciton_mpo(hamiltonian, *, adjoint=False, tol=None):
                         w[0, off_r + k] = start[0, k] * op
                     off_r += rr
         elif s == n - 1:
-            w = np.zeros((2 + rl_tot, 1, 4, 4), dtype=np.float64)
+            w = np.zeros((2 + rl_tot, 1, 4, 4), dtype=dtype)
             w[0, 0], w[1 + rl_tot, 0] = m_loc, eye
             off_l = 1
             for factors, comp_ops in parts:
@@ -189,7 +198,7 @@ def build_exciton_mpo(hamiltonian, *, adjoint=False, tol=None):
                         w[off_l + k, 0] = finish[k, 0] * op
                     off_l += rl
         else:
-            w = np.zeros((2 + rl_tot, 2 + rr_tot, 4, 4), dtype=np.float64)
+            w = np.zeros((2 + rl_tot, 2 + rr_tot, 4, 4), dtype=dtype)
             w[0, 0], w[0, 1 + rr_tot], w[1 + rl_tot, 1 + rr_tot] = eye, m_loc, eye
             off_l, off_r = 1, 1
             for factors, comp_ops in parts:
@@ -205,7 +214,7 @@ def build_exciton_mpo(hamiltonian, *, adjoint=False, tol=None):
                     off_l += rl
                     off_r += rr
         w = np.swapaxes(w, 2, 3) if adjoint else _apply_pauli_scale(w, alpha)
-        sites.append(jnp.asarray(w, dtype=jnp.float64))
+        sites.append(jnp.asarray(w))
     return tuple(sites)
 
 
@@ -215,14 +224,16 @@ def build_exciton_mpo(hamiltonian, *, adjoint=False, tol=None):
 
 def _single_exciton_automaton(mat, v_bg, v_e, v_x, v_y):
     n = mat.shape[0]
+    dtype = _real_dtype(mat)
+    v_bg, v_e, v_x, v_y = (np.asarray(v, dtype=dtype) for v in (v_bg, v_e, v_x, v_y))
     if n == 1:
-        return [jnp.asarray((mat[0, 0].real * v_e).reshape(1, 4, 1, 1), dtype=jnp.float64)]
+        return [jnp.asarray((mat[0, 0].real * v_e).reshape(1, 4, 1, 1))]
     roots = []
     for s in range(n):
         b_l = 1 if s == 0 else (2 + 2 * s)
         b_r = 1 if s == n - 1 else (2 + 2 * (s + 1))
         done_l, done_r = b_l - 1, b_r - 1
-        t = np.zeros((b_l, 4, 1, b_r), dtype=np.float64)
+        t = np.zeros((b_l, 4, 1, b_r), dtype=dtype)
         if s < n - 1:
             t[0, :, 0, 0] = v_bg
             t[0, :, 0, 1 + s] = v_x
@@ -237,12 +248,12 @@ def _single_exciton_automaton(mat, v_bg, v_e, v_x, v_y):
                 if s < n - 1:
                     t[1 + i, :, 0, 1 + i] = v_bg
                     t[1 + s + i, :, 0, 1 + (s + 1) + i] = v_bg
-        roots.append(jnp.asarray(t, dtype=jnp.float64))
+        roots.append(jnp.asarray(t))
     return canonicalize(roots, exact='e0')
 
 
 def single_exciton_roots(rho0):
-    rho = np.asarray(rho0, dtype=np.complex128)
+    rho = np.asarray(rho0)
     alpha = pauli_alpha(rho.shape[0])
     return _single_exciton_automaton(
         rho,
@@ -251,9 +262,10 @@ def single_exciton_roots(rho0):
     )
 
 
-def single_exciton_observable_roots(n_sites, seed=0):
+def single_exciton_observable_roots(n_sites, seed=0, *, dtype=float):
     rng = np.random.default_rng(int(seed))
-    a = rng.normal(size=(n_sites, n_sites)) + 1j * rng.normal(size=(n_sites, n_sites))
+    a = (rng.normal(size=(n_sites, n_sites)) + 1j * rng.normal(size=(n_sites, n_sites))).astype(
+        np.result_type(dtype, 1j), copy=False)
     o_mat = 0.5 * (a + a.conj().T)
     norm = np.linalg.norm(o_mat)
     if norm:
@@ -268,104 +280,100 @@ def single_exciton_observable_roots(n_sites, seed=0):
 def product_state_roots(local_rhos):
     n = len(local_rhos)
     alpha = pauli_alpha(n)
-    paulis = _pauli_matrices()
-    scales = np.array([1.0, alpha, alpha, alpha], dtype=np.float64)
+    dtype = _real_dtype(*local_rhos)
+    paulis = _pauli_matrices(dtype)
+    scales = np.array([1.0, alpha, alpha, alpha], dtype=dtype)
     roots = []
     for rho in local_rhos:
-        rho = np.asarray(rho, dtype=np.complex128)
-        vec = np.array([scales[a] * np.trace(paulis[a] @ rho).real for a in range(4)], dtype=np.float64)
-        roots.append(jnp.asarray(vec.reshape(1, 4, 1, 1), dtype=jnp.float64))
+        rho = np.asarray(rho)
+        vec = scales * np.asarray([np.trace(p @ rho).real for p in paulis], dtype=dtype)
+        roots.append(jnp.asarray(vec.reshape(1, 4, 1, 1)))
     return roots
 
 
-def all_excited_roots(n_sites):
-    return product_state_roots([np.array([[1.0, 0.0], [0.0, 0.0]], dtype=np.complex128)] * n_sites)
+def all_excited_roots(n_sites, *, dtype=float):
+    return all_polarized_roots(n_sites, dtype=dtype)
 
 
-def all_polarized_roots(n_sites, axis='z', sign=+1):
-    s = 1.0 if sign >= 0 else -1.0
-    if axis == 'z':
-        rho = np.array([[0.5 * (1.0 + s), 0.0], [0.0, 0.5 * (1.0 - s)]], dtype=np.complex128)
-    elif axis == 'x':
-        rho = 0.5 * np.array([[1.0, s], [s, 1.0]], dtype=np.complex128)
-    elif axis == 'y':
-        rho = 0.5 * np.array([[1.0, -1j * s], [1j * s, 1.0]], dtype=np.complex128)
-    else:
-        raise ValueError(f'Unknown polarization axis: {axis!r}')
-    return product_state_roots([rho] * n_sites)
+def all_polarized_roots(n_sites, axis='z', sign=+1, *, dtype=float):
+    component = ('x', 'y', 'z').index(axis) + 1
+    vec = np.zeros(4, dtype=dtype)
+    vec[0] = 1.
+    vec[component] = pauli_alpha(n_sites) * (1. if sign >= 0 else -1.)
+    return [jnp.asarray(vec).reshape(1, 4, 1, 1)] * n_sites
 
 
 def sum_local_observable_roots(n_sites, local_op, weights=None):
-    paulis = _pauli_matrices()
-    op = np.asarray(local_op, dtype=np.complex128)
-    v_op = np.array([0.5 * np.trace(sa @ op).real for sa in paulis], dtype=np.float64)
-    v_id = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
-    ws = np.ones(n_sites, dtype=np.float64) if weights is None else np.asarray(weights, dtype=np.float64)
+    dtype = _real_dtype(local_op, weights)
+    op = np.asarray(local_op)
+    v_op = np.array([0.5 * np.trace(sa @ op).real for sa in _pauli_matrices(dtype)], dtype=dtype)
+    v_id = np.array([1.0, 0.0, 0.0, 0.0], dtype=dtype)
+    ws = np.ones(n_sites, dtype=dtype) if weights is None else np.asarray(weights, dtype=dtype)
     if n_sites == 1:
-        return [jnp.asarray((ws[0] * v_op).reshape(1, 4, 1, 1), dtype=jnp.float64)]
+        return [jnp.asarray((ws[0] * v_op).reshape(1, 4, 1, 1))]
     roots = []
     for s in range(n_sites):
         if s == 0:
-            t = np.zeros((1, 4, 1, 2), dtype=np.float64)
+            t = np.zeros((1, 4, 1, 2), dtype=dtype)
             t[0, :, 0, 0], t[0, :, 0, 1] = v_id, ws[s] * v_op
         elif s == n_sites - 1:
-            t = np.zeros((2, 4, 1, 1), dtype=np.float64)
+            t = np.zeros((2, 4, 1, 1), dtype=dtype)
             t[0, :, 0, 0], t[1, :, 0, 0] = ws[s] * v_op, v_id
         else:
-            t = np.zeros((2, 4, 1, 2), dtype=np.float64)
+            t = np.zeros((2, 4, 1, 2), dtype=dtype)
             t[0, :, 0, 0], t[0, :, 0, 1], t[1, :, 0, 1] = v_id, ws[s] * v_op, v_id
-        roots.append(jnp.asarray(t, dtype=jnp.float64))
+        roots.append(jnp.asarray(t))
     return roots
 
 
 def excitation_number_roots(n_sites, weights=None):
-    return sum_local_observable_roots(n_sites, np.array([[1.0, 0.0], [0.0, 0.0]]), weights=weights)
+    return sum_local_observable_roots(n_sites, np.diag(np.array([1., 0.], dtype=_real_dtype(weights))), weights)
 
 
 def sum_sz_roots(n_sites, weights=None):
-    return sum_local_observable_roots(n_sites, np.array([[1.0, 0.0], [0.0, -1.0]]), weights=weights)
+    return sum_local_observable_roots(n_sites, np.diag(np.array([1., -1.], dtype=_real_dtype(weights))), weights)
 
 
-def collective_intensity_roots(n_sites):
-    v_id = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
-    v_ne = np.array([0.5, 0.0, 0.0, 0.5], dtype=np.float64)
-    v_sx = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float64)
-    v_sy = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float64)
+def collective_intensity_roots(n_sites, *, dtype=float):
+    v_id = np.array([1.0, 0.0, 0.0, 0.0], dtype=dtype)
+    v_ne = np.array([0.5, 0.0, 0.0, 0.5], dtype=dtype)
+    v_sx = np.array([0.0, 1.0, 0.0, 0.0], dtype=dtype)
+    v_sy = np.array([0.0, 0.0, 1.0, 0.0], dtype=dtype)
     if n_sites == 1:
-        return [jnp.asarray(v_ne.reshape(1, 4, 1, 1), dtype=jnp.float64)]
+        return [jnp.asarray(v_ne.reshape(1, 4, 1, 1))]
     roots = []
     for s in range(n_sites):
         if s == 0:
-            t = np.zeros((1, 4, 1, 4), dtype=np.float64)
+            t = np.zeros((1, 4, 1, 4), dtype=dtype)
             t[0, :, 0, 0], t[0, :, 0, 1], t[0, :, 0, 2], t[0, :, 0, 3] = v_id, v_sx, v_sy, v_ne
         elif s == n_sites - 1:
-            t = np.zeros((4, 4, 1, 1), dtype=np.float64)
+            t = np.zeros((4, 4, 1, 1), dtype=dtype)
             t[0, :, 0, 0], t[1, :, 0, 0], t[2, :, 0, 0], t[3, :, 0, 0] = v_ne, 0.5 * v_sx, 0.5 * v_sy, v_id
         else:
-            t = np.zeros((4, 4, 1, 4), dtype=np.float64)
+            t = np.zeros((4, 4, 1, 4), dtype=dtype)
             t[0, :, 0, 0], t[0, :, 0, 1], t[0, :, 0, 2], t[0, :, 0, 3] = v_id, v_sx, v_sy, v_ne
             t[1, :, 0, 1], t[2, :, 0, 2], t[3, :, 0, 3] = v_id, v_id, v_id
             t[1, :, 0, 3], t[2, :, 0, 3] = 0.5 * v_sx, 0.5 * v_sy
-        roots.append(jnp.asarray(t, dtype=jnp.float64))
+        roots.append(jnp.asarray(t))
     return roots
 
 
-def nn_sz_sz_roots(n_sites):
-    v_id, v_sz = np.array([1.0, 0.0, 0.0, 0.0]), np.array([0.0, 0.0, 0.0, 1.0])
+def nn_sz_sz_roots(n_sites, *, dtype=float):
+    v_id, v_sz = np.eye(4, dtype=dtype)[[0, 3]]
     if n_sites <= 1:
-        return [jnp.zeros((1, 4, 1, 1), dtype=jnp.float64)]
+        return [jnp.zeros((1, 4, 1, 1), dtype=dtype)]
     roots = []
     for s in range(n_sites):
         if s == 0:
-            t = np.zeros((1, 4, 1, 3), dtype=np.float64)
+            t = np.zeros((1, 4, 1, 3), dtype=dtype)
             t[0, :, 0, 0], t[0, :, 0, 1] = v_id, v_sz
         elif s == n_sites - 1:
-            t = np.zeros((3, 4, 1, 1), dtype=np.float64)
+            t = np.zeros((3, 4, 1, 1), dtype=dtype)
             t[1, :, 0, 0], t[2, :, 0, 0] = v_sz, v_id
         else:
-            t = np.zeros((3, 4, 1, 3), dtype=np.float64)
+            t = np.zeros((3, 4, 1, 3), dtype=dtype)
             t[0, :, 0, 0], t[0, :, 0, 1], t[1, :, 0, 2], t[2, :, 0, 2] = v_id, v_sz, v_sz, v_id
-        roots.append(jnp.asarray(t, dtype=jnp.float64))
+        roots.append(jnp.asarray(t))
     return roots
 
 
@@ -386,7 +394,7 @@ def reduced_frame(roots, arms, trace_vecs, log_taus=None):
 
 @jax.jit
 def trace_frame(frame):
-    v = jnp.ones((1,), dtype=jnp.float64)
+    v = jnp.ones((1,), dtype=frame[0].dtype)
     for c in frame:
         v = v @ c[:, 0, :]
     return v[0]
@@ -394,7 +402,7 @@ def trace_frame(frame):
 
 @jax.jit
 def _inner_product_weighted(frame_a, frame_b, weight):
-    env = jnp.ones((1, 1), dtype=jnp.float64)
+    env = jnp.ones((1, 1), dtype=weight.dtype)
     for ca, cb in zip(frame_a, frame_b):
         tmp = jnp.einsum('ab,bpq->apq', env, cb)
         env = jnp.einsum('apx,apq->xq', ca * weight[None, :, None], tmp)
@@ -402,99 +410,73 @@ def _inner_product_weighted(frame_a, frame_b, weight):
 
 
 def inner_product_frames(frame_a, frame_b, alpha=None):
-    a = pauli_alpha(len(frame_a)) if alpha is None else float(alpha)
-    return _inner_product_weighted(frame_a, frame_b, jnp.asarray([1.0, 1.0 / a, 1.0 / a, 1.0 / a]))
+    a = pauli_alpha(len(frame_a)) if alpha is None else alpha
+    weight = jnp.asarray([1., 1. / a, 1. / a, 1. / a], dtype=jnp.result_type(frame_a[0], frame_b[0]))
+    return _inner_product_weighted(frame_a, frame_b, weight)
+
+
+def _readout_channels(frame):
+    """Electronic Pauli transfer matrices and identity-channel environments at every cut."""
+    width = max(max(c.shape[0], c.shape[2]) for c in frame)
+    packed = jnp.stack([jnp.pad(c, ((0, width-c.shape[0]), (0, 0), (0, width-c.shape[2])))
+                        for c in frame])
+    identity, x, y, z = jnp.moveaxis(packed, 2, 0)
+    scale = 1.0 / pauli_alpha(len(frame))
+    left = comb.prefixes(identity)
+    right = comb.prefixes(identity.swapaxes(1, 2), reverse=True)
+    trace = left[-1] @ identity[-1, :, 0]
+    return identity, x * scale, y * scale, z * scale, left, right, trace
 
 
 @jax.jit
 def observe_single_exciton(frame):
-    n = len(frame)
-    inv_a = 1.0 / pauli_alpha(n)
-    m_id = [c[:, 0, :] for c in frame]
-    m_ne = [0.5 * (c[:, 0, :] + inv_a * c[:, 3, :]) for c in frame]
-    m_sm = [(0.5 * inv_a) * (c[:, 1, :] - 1j * c[:, 2, :]) for c in frame]
-    m_sp = [(0.5 * inv_a) * (c[:, 1, :] + 1j * c[:, 2, :]) for c in frame]
-    left = [jnp.ones((1,), dtype=jnp.float64)]
-    for s in range(n - 1):
-        left.append(left[-1] @ m_id[s])
-    right = [None] * n
-    right[-1] = jnp.ones((1,), dtype=jnp.float64)
-    for s in range(n - 1, 0, -1):
-        right[s - 1] = m_id[s] @ right[s]
-    tr = (left[-1] @ m_id[-1])[0]
-    rho = jnp.zeros((n, n), dtype=jnp.complex128)
-    for i in range(n):
-        rho = rho.at[i, i].set(left[i] @ m_ne[i] @ right[i])
-        v_sm = left[i].astype(jnp.complex128) @ m_sm[i]
-        for j in range(i + 1, n):
-            val = v_sm @ m_sp[j] @ right[j].astype(jnp.complex128)
-            rho = rho.at[i, j].set(val).at[j, i].set(val.conj())
-            if j < n - 1:
-                v_sm = v_sm @ m_id[j].astype(jnp.complex128)
-    return tr, rho
+    identity, x, y, z, left, right, trace = _readout_channels(frame)
+    pop = 0.5 * jnp.einsum('si,sij,sj->s', left, identity + z, right)
+    starts = jnp.einsum('si,sij->sj', left, 0.5 * (x - 1j * y))
+    ends = jnp.einsum('sij,sj->si', 0.5 * (x + 1j * y), right)
+    upper = comb.coherences(starts, identity, ends)
+    return trace, jnp.diag(pop) + upper + upper.conj().T
 
 
 @jax.jit
 def observe_superradiance(frame):
-    n = len(frame)
-    inv_a = 1.0 / pauli_alpha(n)
-    left_id = [jnp.ones((1,), dtype=jnp.float64)]
-    for s in range(n - 1):
-        left_id.append(left_id[-1] @ frame[s][:, 0, :])
-    right_id = [None] * n
-    right_id[-1] = jnp.ones((1,), dtype=jnp.float64)
-    for s in range(n - 1, 0, -1):
-        right_id[s - 1] = frame[s][:, 0, :] @ right_id[s]
-    tr_rho = (left_id[-1] @ frame[-1][:, 0, :])[0]
-    pops = jnp.stack([left_id[s] @ (0.5 * (frame[s][:, 0, :] + inv_a * frame[s][:, 3, :])) @ right_id[s] for s in range(n)])
-    n_ex = jnp.sum(pops)
-    acc_x = jnp.zeros((frame[0].shape[0],), dtype=jnp.float64)
-    acc_y = jnp.zeros((frame[0].shape[0],), dtype=jnp.float64)
-    pair_sum = jnp.asarray(0.0, dtype=jnp.float64)
-    for s in range(n):
-        c = frame[s]
-        if s > 0:
-            pair_sum = pair_sum + 0.5 * ((acc_x @ (inv_a * c[:, 1, :]) @ right_id[s]) + (acc_y @ (inv_a * c[:, 2, :]) @ right_id[s]))
-        if s < n - 1:
-            acc_x = (acc_x @ c[:, 0, :]) + (left_id[s] @ (inv_a * c[:, 1, :]))
-            acc_y = (acc_y @ c[:, 0, :]) + (left_id[s] @ (inv_a * c[:, 2, :]))
-    return tr_rho, pops, n_ex, n_ex + pair_sum
+    identity, x, y, z, left, right, trace = _readout_channels(frame)
+    pops = 0.5 * jnp.einsum('si,sij,sj->s', left, identity + z, right)
+    spin = jnp.stack((x, y), axis=1)
+
+    def pairs(acc, local):
+        transfer, ops, prefix, suffix = local
+        # Each row carries all earlier insertions of the same Pauli operator.
+        pair = jnp.einsum('pa,pab,b->', acc, ops, suffix)
+        return acc @ transfer + jnp.einsum('a,pab->pb', prefix, ops), pair
+
+    edge = jnp.zeros((2, left.shape[1]), dtype=left.dtype)
+    _, pair_terms = lax.scan(pairs, edge, (identity, spin, left, right))
+    n_ex = pops.sum()
+    return trace, pops, n_ex, n_ex + 0.5 * pair_terms.sum()
 
 
 @jax.jit
 def observe_ising(frame):
-    n = len(frame)
-    inv_a = 1.0 / pauli_alpha(n)
-    left_id = [jnp.ones((1,), dtype=jnp.float64)]
-    for s in range(n - 1):
-        left_id.append(left_id[-1] @ frame[s][:, 0, :])
-    right_id = [None] * n
-    right_id[-1] = jnp.ones((1,), dtype=jnp.float64)
-    for s in range(n - 1, 0, -1):
-        right_id[s - 1] = frame[s][:, 0, :] @ right_id[s]
-    tr_rho = (left_id[-1] @ frame[-1][:, 0, :])[0]
-    sz_sites = jnp.stack([left_id[s] @ (inv_a * frame[s][:, 3, :]) @ right_id[s] for s in range(n)])
-    sx_sites = jnp.stack([left_id[s] @ (inv_a * frame[s][:, 1, :]) @ right_id[s] for s in range(n)])
-    mz = jnp.mean(sz_sites)
-    if n > 1:
-        czz_nn = jnp.mean(jnp.stack([
-            left_id[s] @ (inv_a * frame[s][:, 3, :]) @ (inv_a * frame[s + 1][:, 3, :]) @ right_id[s + 1]
-            for s in range(n - 1)
-        ]))
-    else:
-        czz_nn = jnp.asarray(0.0, dtype=jnp.float64)
-    c = n // 2
-    corr = [None] * n
-    corr[c] = tr_rho
-    vec_r = left_id[c] @ (inv_a * frame[c][:, 3, :])
-    for j in range(c + 1, n):
-        corr[j] = vec_r @ (inv_a * frame[j][:, 3, :]) @ right_id[j]
-        vec_r = vec_r @ frame[j][:, 0, :]
-    vec_l = (inv_a * frame[c][:, 3, :]) @ right_id[c]
-    for j in range(c - 1, -1, -1):
-        corr[j] = left_id[j] @ (inv_a * frame[j][:, 3, :]) @ vec_l
-        vec_l = frame[j][:, 0, :] @ vec_l
-    return tr_rho, sz_sites, sx_sites, mz, czz_nn, jnp.stack(corr)
+    identity, x, _, z, left, right, trace = _readout_channels(frame)
+    z_left = jnp.einsum('si,sij->sj', left, z)
+    z_right = jnp.einsum('sij,sj->si', z, right)
+    sz = jnp.einsum('si,si->s', z_left, right)
+    sx = jnp.einsum('si,sij,sj->s', left, x, right)
+    zz_nn = jnp.einsum('si,si->', z_left[:-1], z_right[1:]) / max(1, len(frame) - 1)
+    c = len(frame) // 2
+
+    def after(v, data):
+        matrix, end = data
+        return v @ matrix, v @ end
+
+    def before(v, data):
+        matrix, start = data
+        return matrix @ v, start @ v
+
+    _, first = lax.scan(before, z_right[c], (identity[:c], z_left[:c]), reverse=True)
+    _, last = lax.scan(after, z_left[c], (identity[c + 1:], z_right[c + 1:]))
+    return trace, sz, sx, sz.mean(), zz_nn, jnp.concatenate((first, trace[None], last))
 
 
 # ---------------------------------------------------------------------------
@@ -621,7 +603,7 @@ def update_arm(root, arm, gates, cap=16, *, bundle=None, heads=None,
     return leave_arm((root.shape[0], root.shape[3]), factors, centers, alpha), updated, transfer, log_tau
 
 
-def update_coupled_arm(root, arm, mpos, trace_vecs, dt, cap=16, *, tdvp_cap=None,
+def update_coupled_arm(root, arm, branch_step, trace_vecs, cap=16, *, tdvp_cap=None,
                        krylov_dim=10, bundle=None, heads=None,
                        left_tr=None, right_tr=None, alpha=1.0):
     factors, centers = enter_arm(root, alpha)
@@ -631,7 +613,7 @@ def update_coupled_arm(root, arm, mpos, trace_vecs, dt, cap=16, *, tdvp_cap=None
         root_t_lefts = (factors[0].T @ lr_tr, factors[1].T @ lr_tr, None)
     t_cap = cap if tdvp_cap is None else tdvp_cap
     centers, updated, transfer, log_tau = arm_ops.advance_coupled_arm(
-        centers, arm, mpos, trace_vecs, (0, 3, 1), dt, cap=cap,
+        centers, arm, branch_step, trace_vecs, (0, 3, 1), cap=cap,
         tdvp_cap=t_cap, krylov_dim=krylov_dim, bundle=bundle, heads=heads,
         root_t_lefts=root_t_lefts,
     )
@@ -718,7 +700,8 @@ def expand_bond_cbe(root_l, root_r, w_l, w_r, env_l, env_r_next, cap, k_exp, sit
         left = jnp.einsum('xwpab,wvqp->xqavb', left, w_l)
         return left.reshape(q.shape[0], -1), right
 
-    q, center = tdvp.expand_frame(q, center, generator, cap + k_exp, jax.random.key(131 * site + 7))
+    sample = partial(jax.random.normal, jax.random.key(131 * site + 7))
+    q, center = tdvp.expand_frame(q, center, generator, cap + k_exp, sample)
     return q.reshape(b_l, 4, a_l, q.shape[-1]), center
 
 
@@ -743,6 +726,9 @@ def _tdvp_core(roots, mpo, duration, center, cap, k_exp, krylov_dim, n_substeps,
     right_trial certifies a previous return to site zero with the same MPO,
     arm coordinates and rank budget. Such a suffix is ready for the next step.
     """
+    dtype = jnp.result_type(*jax.tree.leaves((roots, mpo, back_tensors, back_heads, arm_transfers)), 0.)
+    roots = tuple(jnp.asarray(r, dtype=dtype) for r in roots)
+    duration = jnp.asarray(duration, dtype=dtype)
     n = len(roots)
     weighted = back_tensors is not None
     expand = use_cbe and k_exp > 0
@@ -758,32 +744,43 @@ def _tdvp_core(roots, mpo, duration, center, cap, k_exp, krylov_dim, n_substeps,
     )
     edge = jnp.ones((1, 1, 1), dtype=roots[0].dtype)
 
-    def split(site, left, right, env_left, env_right, extra, selected=None):
+    def split(site, left, right, env_left, env_right, extra, select=None):
         i, w, w_next, _, _, complete, _ = site
-        if complete is None:
-            return expand_bond_cbe(left, right, w, w_next, env_left, env_right, cap, extra, i, exact=exact, selected=selected)
-        if complete.certain:
-            return split_right(left, exact=exact, full=complete, budget=cap)
         shape = left.shape
-        def partial_cut():
-            q, c = expand_bond_cbe(left, right, w, w_next, env_left, env_right, cap, extra, i, exact=exact, selected=selected)
-            return c.T, q.reshape(-1,q.shape[-1]).T
-        mask = jnp.broadcast_to(
-            (jnp.arange(shape[0]) < complete.parents[()])[:,None,None] & complete.arm,
-            shape[:-1],
-        ).ravel()
-        c, q = comb.physical_frame(left.reshape(-1,shape[-1]).T, mask, complete, cap, partial_cut)
+
+        def truncate():
+            return expand_bond_cbe(left, right, w, w_next, env_left, env_right, cap, extra, i,
+                                   exact=exact, selected=select() if select is not None else None)
+
+        if complete is None:
+            return truncate()
+
+        def packed():
+            q, c = truncate()
+            return c.T, q.reshape(-1, q.shape[-1]).T
+
+        arm = True if complete.arm is None else complete.arm
+        parent = (jnp.arange(shape[0]) < complete.parents[()])[:, None, None]
+        mask = jnp.broadcast_to(parent & arm, shape[:-1]).ravel()
+        c, q = comb.physical_frame(left.reshape(-1, shape[-1]).T, mask, complete, cap, packed)
         return q.T.reshape(*shape[:-1], q.shape[0]), c.T
 
-    def expand_left(site, left, right, env_left, env_right, selected=None):
+    def expand_left(site, left, right, env_left, env_right, select=None):
         i, w, _, w_prev, _, _, full = site
         reflected = (n - i, w.swapaxes(0, 1), w_prev.swapaxes(0, 1), None, None, full, None)
         iso, bond = split(reflected, right.swapaxes(0, 3), left.swapaxes(0, 3),
-                          env_right, env_left, 0, selected)
+                          env_right, env_left, 0, select)
         return bond.T, iso.swapaxes(0, 3)
 
-    def enrich_left(site, left, right, bond, iso, env_left, env_right):
-        return expand_left(site, left, right, env_left, env_right, (iso.swapaxes(0, 3), bond.T))
+    def return_cut(site, left, right, weight, env_left, env_right):
+        if not expand:
+            return split_left(right, cap=cap, exact=exact, weight=weight)
+
+        def select():
+            # The BT rows act on the original suffix. Reflect only its selected factors.
+            bond, iso = split_left(right, cap=cap, exact=exact, weight=weight)
+            return iso.swapaxes(0, 3), bond.T
+        return expand_left(site, left, right, env_left, env_right, select)
 
     def transport_left(site, left, right):
         bond, iso = split_left(right, exact=exact, full=site[6], budget=cap)
@@ -802,14 +799,13 @@ def _tdvp_core(roots, mpo, duration, center, cap, k_exp, krylov_dim, n_substeps,
         evolve_bond_fn=lambda _, b, el, er, dt: evolve_bond(b, el, er, dt, krylov_dim),
         split_or_expand_right_fn=(partial(split, extra=k_exp) if expand
                                   else lambda _, l, r, el, er: split_right(l, exact=exact)),
-        split_left_fn=lambda s, r, w: split_left(r, cap=cap, exact=exact, weight=w, full=s[6], budget=cap),
+        return_cut_fn=return_cut,
         absorb_left_fn=absorb_left, absorb_right_fn=absorb_right,
         init_back_carry_fn=(lambda: edge[:, 0, :]) if weighted else None,
         prep_weight_fn=(lambda s, carry: _backbone_step_prep(*s[4], carry)) if weighted else None,
         carry_back_fn=_backbone_carry,
         shift_right_fn=transport_right,
         pre_expand_left_fn=expand_left if expand and not right_trial else None,
-        enrich_left_fn=enrich_left if expand else None,
     ))
 
 
@@ -823,7 +819,7 @@ def apply_tdvp(roots, mpo, duration, center, cap=16, *, k_exp=4, krylov_dim=10,
                n_substeps=1, use_cbe=True, back_bundle=None, arm_transfers=None, exact='e0', arm_support=None, right_trial=False):
     tensors, heads = back_bundle if back_bundle is not None else (None, None)
     return list(_apply_tdvp_jit(
-        tuple(roots), tuple(mpo), jnp.asarray(duration, dtype=roots[0].dtype),
+        tuple(roots), tuple(mpo), duration,
         center, cap, k_exp, krylov_dim, n_substeps, use_cbe,
         tensors, heads, arm_transfers, exact, arm_support, right_trial,
     ))
@@ -835,6 +831,14 @@ def _arm_sweep_trace(roots, arms, transfers, gates, bundles, arm_rank, arm_exact
     n = len(roots)
     exacts = arm_exacts if isinstance(arm_exacts, (list, tuple)) else (arm_exacts,) * n
     modes, vectors = zip(*(arm_ops._split_exact_arg(exact) for exact in exacts))
+    return _gaussian_arm_sweep(tuple(roots), arms, transfers, gates, bundles, arm_rank, modes, vectors,
+                               back_exact, alpha, leg_metrics, back_arm_bases)
+
+
+@partial(jax.jit, static_argnames=('arm_rank', 'modes', 'back_exact'))
+def _gaussian_arm_sweep(roots, arms, transfers, gates, bundles, arm_rank, modes, vectors,
+                        back_exact, alpha, leg_metrics, back_arm_bases):
+    n = len(roots)
     data = tuple(
         (arms[i], gates[i], bundles[i] if bundles is not None else None, vectors[i],
          leg_metrics[i] if leg_metrics is not None else None,
@@ -890,16 +894,17 @@ def root_grams(roots, pad_bond, *, primal=False):
     """
     n = len(roots)
     if primal:
-        scale = pauli_metric(n).to_ortho.diagonal() / math.sqrt(2.)
+        scale = pauli_metric(n, roots[0].dtype).to_ortho.diagonal() / math.sqrt(2.)
         cores = tuple(r * scale[None, :, None, None] for r in roots)
     else:
         cores = roots
-    left_env = [jnp.ones((1, 1), dtype=jnp.float64)]
+    edge = jnp.ones((1, 1), dtype=roots[0].dtype)
+    left_env = [edge]
     for s in range(n - 1):
         core = cores[s]
         left_env.append(jnp.einsum('apib,apid->bd', core, jnp.einsum('ac,cpid->apid', left_env[-1], core)))
     right_env = [None] * n
-    right_env[-1] = jnp.ones((1, 1), dtype=jnp.float64)
+    right_env[-1] = edge
     for s in range(n - 1, 0, -1):
         core = cores[s]
         right_env[s - 1] = jnp.einsum('apid,cpid->ac', jnp.einsum('apib,bd->apid', core, right_env[s]), core)
@@ -1000,7 +1005,7 @@ def _project_and_compress_backbone(
         proj_roots.append(jnp.stack(projected, axis=0))
     return compress_backbone(
         proj_roots, backbone_bundle_rank, seed=seed,
-        metric=pauli_metric(n_sites), adjoint_guide=adjoint_guide,
+        metric=pauli_metric(n_sites, proj_roots[0].dtype), adjoint_guide=adjoint_guide,
     )
 
 
@@ -1076,50 +1081,30 @@ def build_future(
 
     with_backbone = backbone_bt and n_sites > 1
 
-
     sub_half, sub_full = strang_substeps(n_substeps, has_bath=has_bath)
-    half_arr = jnp.asarray(0.5 * step_fs, dtype=jnp.float64)
-    step_arr = jnp.asarray(step_fs, dtype=jnp.float64)
     g_bundles = guide['bundles'] if guide is not None else None
     g_back = guide['back_bundle'] if guide is not None else None
     g_back_arm_bases = guide.get('back_arm_bases') if guide is not None else None
-    g_back_tensors, g_back_heads = g_back if g_back is not None else (None, None)
-
-    @jax.jit
-    def _open_half_fn(r_cur, a_cur, at_cur):
-        return _tdvp_core(
-            r_cur, mpo_adj, half_arr, 0, dual_back_rank,
-            k_exp, krylov_dim, sub_half, True, g_back_tensors, g_back_heads, at_cur, 'e0', comb.arm_support(a_cur),
-        )
-
-    @jax.jit
-    def _lag_step_fn(r_cur, a_cur, at_cur):
+    electronic = partial(apply_tdvp, mpo=mpo_adj, cap=dual_back_rank, k_exp=k_exp,
+                         krylov_dim=krylov_dim, back_bundle=g_back)
+    def advance(roots, arms, transfers):
         if has_bath:
-            r_cur, a_cur, at_cur, _ = _arm_sweep_trace(
-                r_cur, a_cur, at_cur, step_gates, g_bundles, dual_arm_rank,
-                arm_exacts, 'e0', alpha=alpha_pass,
-                leg_metrics=pass_metrics, back_arm_bases=g_back_arm_bases,
+            roots, arms, transfers, _ = _arm_sweep_trace(
+                roots, arms, transfers, step_gates, g_bundles, dual_arm_rank,
+                arm_exacts, 'e0', alpha=alpha_pass, leg_metrics=pass_metrics, back_arm_bases=g_back_arm_bases,
             )
-            center = n_sites - 1
-        else:
-            center = 0
-        r_cur = _tdvp_core(
-            r_cur, mpo_adj, step_arr, center, dual_back_rank,
-            k_exp, krylov_dim, sub_full, True, g_back_tensors, g_back_heads, at_cur, 'e0', comb.arm_support(a_cur),
-        )
-        grams, vacs = root_grams(r_cur, dual_arm_rank if has_bath else 1, primal=not adjoint_bath)
-        if stop_tol <= 0:
-            lag_w = 0.
-        elif has_bath:
-            lag_w = comb.memory_weight(a_cur, grams, vac_frames)
-        else:
-            lag_w = sum(vacs)
-        return (r_cur, a_cur, at_cur), grams, lag_w
+        roots = electronic(roots, duration=step_fs, center=n_sites - 1 if has_bath else 0,
+                           n_substeps=sub_full, arm_transfers=transfers, arm_support=comb.arm_support(arms))
+        grams, vacs = root_grams(tuple(roots), dual_arm_rank if has_bath else 1, primal=not adjoint_bath)
+        weight = 0.
+        if stop_tol > 0:
+            weight = comb.memory_weight(arms, grams, vac_frames) if has_bath else sum(vacs)
+        return (roots, arms, transfers), grams, weight
 
     states, active_idx = [], []
     for idx, obs_eff in normalized_ensemble(observables, adjoint_bath):
         arms = (
-            [arm_ops.product_arm(site_dims[s], init_vecs[s], dual_arm_rank)
+            [arm_ops.product_arm(site_dims[s], init_vecs[s], dual_arm_rank, dtype=obs_eff[s].dtype)
              for s in range(n_sites)]
             if has_bath else None
         )
@@ -1133,11 +1118,12 @@ def build_future(
         overlaps = comb.initial_overlaps(guide, arms_t)
         at_t = tuple(overlaps) if overlaps is not None else None
         if has_bath:
-            roots_t = _open_half_fn(roots_t, arms_t, at_t)
+            roots_t = electronic(roots_t, duration=0.5 * step_fs, center=0, n_substeps=sub_half,
+                                 arm_transfers=at_t, arm_support=comb.arm_support(arms_t))
         states.append([roots_t, arms_t, at_t])
         active_idx.append(idx)
 
-    return _train_pauli(states, active_idx, _lag_step_fn, n_sites, arm_bt=has_bath and arm_bt, backbone_bt=with_backbone,
+    return _train_pauli(states, active_idx, advance, n_sites, arm_bt=has_bath and arm_bt, backbone_bt=with_backbone,
                         strip=partial(strip_global_identity, id_vecs=init_vecs) if adjoint_bath else None, observables=observables,
                         max_lags=max_lags, stop_tol=stop_tol, bundle_rank=bundle_rank,
                         backbone_bundle_rank=backbone_bundle_rank, seed=seed, adjoint=adjoint_bath,
@@ -1145,7 +1131,7 @@ def build_future(
                         frame=('pauli', basis, site_dims or ((),) * n_sites, tuple(leg_metrics) if has_bath else ()))
 
 
-def sweep_coupled_arms(roots, arms, transfers, mpos, trace_vecs, duration, *, arm_rank,
+def sweep_coupled_arms(roots, arms, transfers, branch_step, trace_vecs, *, arm_rank,
                        branch_rank, krylov_dim, alpha, guide, exact, global_trace):
     """Sweep from root zero to the last site in the coupled MPO representation.
 
@@ -1168,7 +1154,7 @@ def sweep_coupled_arms(roots, arms, transfers, mpos, trace_vecs, duration, *, ar
                 left = left @ roots[s - 1][:, 0, 0, :]
         basis, head = bundles[s] if bundles is not None else (None, None)
         roots[s], arms[s], overlap, log_tau = update_coupled_arm(
-            roots[s], arms[s], mpos, trace_vecs, duration, cap=arm_rank, tdvp_cap=branch_rank,
+            roots[s], arms[s], branch_step, trace_vecs, cap=arm_rank, tdvp_cap=branch_rank,
             krylov_dim=krylov_dim, bundle=basis, heads=head, left_tr=left, right_tr=right[s], alpha=alpha,
         )
         if transfers is not None:
@@ -1179,7 +1165,7 @@ def sweep_coupled_arms(roots, arms, transfers, mpos, trace_vecs, duration, *, ar
 
 
 def build_coupled_future(
-    n_sites, mpo, built, dt, *,
+    n_sites, mpo, built, dt, *, branch_step,
     observables=None, max_lags=30, stop_tol=1e-2,
     dual_arm_rank=8, dual_back_rank=12,
     bundle_rank=12, arm_bt=True, backbone_bt=True, backbone_bundle_rank=16,
@@ -1189,7 +1175,6 @@ def build_coupled_future(
     """Run one primal or dual observability pass for coupled-bosonic-MPO arms on `comb_pauli`."""
     if not observables:
         raise ValueError("observability='full' requires explicit non-empty `observables` for comb_pauli.")
-    mpos = built['adj_mpos'] if adjoint else built['mpos']
     t_vecs = built['adj_t_vecs'] if adjoint else built['t_vecs']
     init_vecs = built['e_ids'] if adjoint else built['v_vac']
     vac_rows = tuple(v / jnp.linalg.norm(v) for v in init_vecs)
@@ -1218,7 +1203,7 @@ def build_coupled_future(
 
 
     def advance(r_b, a_b, at_b):
-        sweep_coupled_arms(r_b, a_b, at_b, mpos, t_vecs, dt, arm_rank=dual_arm_rank,
+        sweep_coupled_arms(r_b, a_b, at_b, branch_step, t_vecs, arm_rank=dual_arm_rank,
                            branch_rank=dual_arm_rank, krylov_dim=arm_krylov_dim, alpha=alpha_pass,
                            guide=guide, exact='e0', global_trace=not adjoint)
         r_b = apply_tdvp(

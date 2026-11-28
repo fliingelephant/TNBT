@@ -69,7 +69,7 @@ class LocalMetric:
         """Log norm of the physical product trace omitted by unit dual seeds."""
         trace = self._dual_trace_raw()
         if trace is None or n_modes == 0:
-            return jnp.asarray(0., dtype=jnp.float64)
+            return jnp.asarray(0.)
         norms = jnp.linalg.norm(trace, axis=-1)
         return jnp.broadcast_to(jnp.log(norms), (n_modes,)).sum()
 

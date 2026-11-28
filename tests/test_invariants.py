@@ -195,6 +195,7 @@ def test_1step_exact_adjoint_duality_comb_pauli_coupled(n_substeps):
     gamma = ell.conj().T @ ell
     c_vec = np.array([0.2, -0.1], dtype=np.complex128)
     built = bath.build_coupled_mpos(omega, gamma, c_vec, (2, 2), eig_vals=(-1.0, +1.0))
+    forward, adjoint = arm_ops.coupled_steps(built, dt)
 
     rho0 = comb_pauli.canonicalize(comb_pauli.all_polarized_roots(n_sites), exact='e0')
     obs0 = comb_pauli.canonicalize(comb_pauli.nn_sz_sz_roots(n_sites), exact='e0')
@@ -209,7 +210,7 @@ def test_1step_exact_adjoint_duality_comb_pauli_coupled(n_substeps):
         if s:
             rf[s - 1], rf[s] = comb_pauli.shift_right(rf[s - 1], rf[s], exact='e0')
         rf[s], af[s], _, lts_f[s] = comb_pauli.update_coupled_arm(
-            rf[s], af[s], built['mpos'], built['t_vecs'], dt, cap=cap, tdvp_cap=cap, krylov_dim=14, alpha=alpha,
+            rf[s], af[s], forward, built['t_vecs'], cap=cap, tdvp_cap=cap, krylov_dim=14, alpha=alpha,
         )
     rf = comb_pauli.apply_tdvp(rf, mpo_f, 0.5 * dt, n_sites - 1, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
     lhs = float(comb_pauli.inner_product_frames(comb_pauli.vacuum_frame(obs0), comb_pauli.vacuum_frame(rf, tuple(lts_f))))
@@ -221,7 +222,7 @@ def test_1step_exact_adjoint_duality_comb_pauli_coupled(n_substeps):
         if s:
             rb[s - 1], rb[s] = comb_pauli.shift_right(rb[s - 1], rb[s], exact='e0')
         rb[s], ab[s], _, _ = comb_pauli.update_coupled_arm(
-            rb[s], ab[s], built['adj_mpos'], built['adj_t_vecs'], dt, cap=cap, tdvp_cap=cap, krylov_dim=14, alpha=1.0,
+            rb[s], ab[s], adjoint, built['adj_t_vecs'], cap=cap, tdvp_cap=cap, krylov_dim=14, alpha=1.0,
         )
     rb = comb_pauli.apply_tdvp(rb, mpo_a, 0.5 * dt, n_sites - 1, cap=cap, k_exp=8, krylov_dim=12, n_substeps=sub_half)
     scale_prod = float(np.prod(built['scales']))
@@ -467,12 +468,12 @@ def test_2des_cross_peak_r2_r3_complex_dipoles_and_so3_rotation():
     if np.linalg.det(q_rot) < 0:
         q_rot[:, 0] *= -1.0
     vecs_rot = vecs @ q_rot.T
-    kw_iso = dict(degree=4, arm_rank=8, back_rank=8, observability='trace_only', pathways=('R1', 'R2', 'R3'))
+    kw_iso = dict(degree=4, arm_rank=8, back_rank=8, observability='trace_only')
     for pol in ('parallel', 'magic_angle', 'cross'):
         _, _, _, r_re, _ = isotropic_2des(h, b, vecs, 1, 1, 1, 2.0, polarization=pol, **kw_iso)
         _, _, _, r_im, _ = isotropic_2des(h, b, 1j * vecs, 1, 1, 1, 2.0, polarization=pol, **kw_iso)
         _, _, _, r_rt, _ = isotropic_2des(h, b, vecs_rot, 1, 1, 1, 2.0, polarization=pol, **kw_iso)
-        for k in ('R1', 'R2', 'R3'):
+        for k in r_re:
             assert float(np.max(np.abs(r_re[k] - r_im[k]))) < 1e-11, f'complex dipole mismatch {pol} {k}'
             assert float(np.max(np.abs(r_re[k] - r_rt[k]))) < 1e-11, f'SO(3) mismatch {pol} {k}'
 
@@ -1116,21 +1117,22 @@ def test_half_window_stop_tol_coupled_lags_and_canonical_truncation():
     mpo_f = comb_pauli.build_ising_mpo(2, 0.3, 0.4, adjoint=False)
     mpo_a = comb_pauli.build_ising_mpo(2, 0.3, 0.4, adjoint=True)
     built = bath.build_coupled_mpos([[1.0]], [[2.5]], [0.5], [3], eig_vals=(-1.0, +1.0), gamma_up=[[0.5]], basis='fock', n_bars=[0.25])
+    forward, adjoint = arm_ops.coupled_steps(built, 0.5)
     obs_c = [comb_pauli.sum_sz_roots(2)]
     init_c = [comb_pauli.all_polarized_roots(2)]
     f_fix = comb_pauli.build_coupled_future(
-        2, mpo_a, built, 0.5, observables=obs_c,
+        2, mpo_a, built, 0.5, branch_step=adjoint, observables=obs_c,
         max_lags=20, stop_tol=0.0, dual_arm_rank=4, dual_back_rank=6, bundle_rank=6, adjoint=True,
     )
     f_adp = comb_pauli.build_coupled_future(
-        2, mpo_a, built, 0.5, observables=obs_c,
+        2, mpo_a, built, 0.5, branch_step=adjoint, observables=obs_c,
         max_lags=20, stop_tol=1e-2, dual_arm_rank=4, dual_back_rank=6, bundle_rank=6, adjoint=True,
     )
     assert f_fix['info']['lags_used'] == [20]
     assert 2 <= f_adp['info']['lags_used'][0] < 20
     # Primal finite-T Fock relaxes to dressed polaron equilibrium (constant non-vacuum weight -> no false early stop)
     f_primal = comb_pauli.build_coupled_future(
-        2, mpo_f, built, 0.5, observables=init_c,
+        2, mpo_f, built, 0.5, branch_step=forward, observables=init_c,
         max_lags=8, stop_tol=1e-2, dual_arm_rank=4, dual_back_rank=6, bundle_rank=6, adjoint=False,
     )
     assert f_primal['info']['lags_used'] == [8]

@@ -28,14 +28,15 @@ def _local_charge(l, r):
 # 1. Sector state builders, dipole kicks, and canonicalization
 # ---------------------------------------------------------------------------
 
-def vacuum_network(n_sites, value=1.0):
-    one = jnp.ones((1, 1, 1), dtype=jnp.complex128)
-    val = jnp.asarray([[[value]]], dtype=jnp.complex128)
+def vacuum_network(n_sites, value=1.0, *, dtype=None):
+    dtype = jnp.result_type(value, 0j) if dtype is None else dtype
+    one = jnp.ones((1, 1, 1), dtype=dtype)
+    val = jnp.asarray(value, dtype=dtype).reshape(1, 1, 1)
     return [{((0, 0), (0, 0)): (val if s == 0 else one)} for s in range(n_sites)]
 
 
-def identity_network(n_sites, n_ex=1):
-    one = jnp.ones((1, 1, 1), dtype=jnp.complex128)
+def identity_network(n_sites, n_ex=1, *, dtype=complex):
+    one = jnp.ones((1, 1, 1), dtype=dtype)
     roots = []
     for s in range(n_sites):
         root = {}
@@ -66,7 +67,7 @@ def _kick_site(root, amplitude, *, layout):
     result = {}
     for key, shape, entries in layout:
         source = root[entries[0][0]]
-        block = jnp.zeros(source.shape[:-3] + shape, dtype=source.dtype)
+        block = jnp.zeros(source.shape[:-3] + shape, dtype=jnp.result_type(source, amplitude))
         for old, left, right, acted in entries:
             value = root[old]
             if acted:
@@ -128,7 +129,7 @@ kick_ket = partial(_kick, leg=0)
 kick_bra = partial(_kick, leg=1)
 
 
-def _sector_split(root, weights=None, spaces=None, *, right, cap=math.inf, compact=False,
+def _sector_split(root, weights=None, spaces=None, *, right, cap=math.inf,
                   budget=0, expand=None, selected=None):
     """Resolve each cut in the physical basis of its ket/bra excitation sector."""
     frames, bond = {}, {}
@@ -148,9 +149,8 @@ def _sector_split(root, weights=None, spaces=None, *, right, cap=math.inf, compa
         matrix = jnp.concatenate(pieces, axis=1)
         def factor():
             weight = None if weights is None else weights.get(charge)
-            tol = max(matrix.shape) * jnp.finfo(matrix.dtype).eps if compact else 0.0
             if selected is None:
-                coefficient, frame = bt.cut(matrix, cap, weight=weight, active=True, trim_tol=tol)
+                coefficient, frame = bt.cut(matrix, cap, weight=weight, active=True)
             else:
                 old, bonds = selected
                 coefficient = bonds[charge].conj().T
@@ -235,15 +235,16 @@ def _physical_plan(widths, sector, budget, batched):
     """Compute shared cut geometry from the active rows of the current bath isometries."""
     def plan(arms):
         masks = tuple(mask[:w] for w, mask in zip(widths, comb.arm_support(arms)))
-        return comb.physical_sides(widths, masks, sector, budget)
+        ambient = tuple(min(w, a.shape[-2] ** len(a)) for w, a in zip(widths, arms))
+        return comb.physical_sides(ambient, masks, sector, budget)
     return jax.jit(jax.vmap(plan) if batched else plan)
 
 
 def canonicalize(roots, cap=math.inf):
-    """Admit a pulse losslessly with its supported center at site zero."""
+    """Admit a pulse losslessly at site zero. Unoccupied static slots are zero."""
     return comb.canonicalize(
-        roots, lambda _, x: _sector_split(x, right=True, compact=True),
-        lambda _, x: _sector_split(x, right=False, cap=cap, compact=True),
+        roots, lambda _, x: split_right(x),
+        lambda _, x: split_left(x, cap=cap),
         absorb_left, absorb_right,
     )
 
@@ -297,12 +298,22 @@ def update_arm(root, arm, gates, cap=16, *, bundle=None, heads=None,
 # 2. Complex MPO & 1-site TDVP + square-root CBE (delegated to `evolve.tdvp`)
 # ---------------------------------------------------------------------------
 
-def build_mpo(hamiltonian, tol=None):
+def build_mpo(hamiltonian, tol=None, *, site_energy_shifts=None):
+    """Share the hopping automaton across draws with distinct onsite coefficients."""
     h = np.asarray(hamiltonian)
-    h = (h.astype(np.complex128) if np.iscomplexobj(h) else h.astype(np.float64)) * bath_mod.CM_TO_RAD_FS
+    shifts = None if site_energy_shifts is None else jnp.asarray(site_energy_shifts)
+    energy_dtype = np.result_type(h, 1.) if shifts is None else np.result_type(h, shifts.dtype, 1.)
+    h = h.astype(energy_dtype, copy=False)
     n = h.shape[0]
-    one = jnp.ones((1, 1), dtype=jnp.complex128)
-    factors = comb.hopping_mpo_factors(h, tol=tol)
+    onsite = jnp.asarray(h.diagonal())
+    if shifts is not None:
+        onsite = onsite + shifts
+    onsite = onsite * bath_mod.CM_TO_RAD_FS
+    dtype = jnp.result_type(onsite, 0j)
+    onsite = onsite.astype(dtype)
+    one = jnp.ones((1, 1), dtype=dtype)
+    factors = comb.hopping_mpo_factors(h * bath_mod.CM_TO_RAD_FS, tol=tol)
+    width = max(right for _, right, *_ in factors)
     sites = []
     for s, (r_prev, r_next, start, passed, finish) in enumerate(factors):
         w = {}
@@ -310,27 +321,17 @@ def build_mpo(hamiltonian, tol=None):
             w[0, 0] = one
         if s > 0:
             w[3, 3] = one
-        w[0, 3] = jnp.asarray([[h[s, s]]], dtype=jnp.complex128)
+        w[0, 3] = onsite[..., s, None, None]
         if r_prev > 0:
-            w[2, 3] = jnp.asarray(finish, dtype=jnp.complex128)
-            w[1, 3] = jnp.asarray(finish.conj(), dtype=jnp.complex128)
+            end = jnp.asarray(np.pad(finish, ((0, width - r_prev), (0, 0))), dtype=dtype)
+            w[2, 3], w[1, 3] = end, end.conj()
         if r_next > 0:
-            w[0, 2] = jnp.asarray(start, dtype=jnp.complex128)
-            w[0, 1] = jnp.asarray(start.conj(), dtype=jnp.complex128)
+            begin = jnp.asarray(np.pad(start, ((0, 0), (0, width - r_next))), dtype=dtype)
+            w[0, 2], w[0, 1] = begin, begin.conj()
             if r_prev > 0:
-                w[2, 2] = jnp.asarray(passed, dtype=jnp.complex128)
-                w[1, 1] = jnp.asarray(passed.conj(), dtype=jnp.complex128)
+                middle = jnp.asarray(np.pad(passed, ((0, width - r_prev), (0, width - r_next))), dtype=dtype)
+                w[2, 2], w[1, 1] = middle, middle.conj()
         sites.append(w)
-    w_max = max((max(v.shape) for w in sites for v in w.values()), default=1)
-    if w_max > 1:
-        sites = [
-            {
-                (ml, mr): jnp.pad(arr, ((0, (w_max if ml in (1, 2) else arr.shape[0]) - arr.shape[0]),
-                                        (0, (w_max if mr in (1, 2) else arr.shape[1]) - arr.shape[1])))
-                for (ml, mr), arr in w.items()
-            }
-            for w in sites
-        ]
     return tuple(sites)
 
 
@@ -605,7 +606,7 @@ def _leg_left_candidates(root_l, w_l, env_l, root_r, w_r, env_r_next, q_out, row
 
 
 @partial(jax.jit, static_argnames=('cap', 'k_exp', 'use_ket', 'use_bra', 'reverse_sector', 'batch_axis'))
-def expand_bond_cbe(root_l, root_r, w_l, w_r, lk, lb, rk_next, rb_next, seed, spaces, selected=None, *,
+def expand_bond_cbe(root_l, root_r, w_l, w_r, lk, lb, rk_next, rb_next, probes, spaces, selected=None, *,
                     cap, k_exp, use_ket, use_bra, reverse_sector=None, batch_axis=None):
     if reverse_sector is not None:
         # Under path reversal, a prefix charge becomes its complementary suffix charge.
@@ -621,7 +622,7 @@ def expand_bond_cbe(root_l, root_r, w_l, w_r, lk, lb, rk_next, rb_next, seed, sp
                                                  v.arm, v.certain, v.static_size) for q, v in spaces.items()}
         iso, bond = expand_bond_cbe(
             reverse_root(root_r), reverse_root(root_l), reverse_mpo(w_r), reverse_mpo(w_l),
-            reverse_env(rk_next), reverse_env(rb_next), reverse_env(lk), reverse_env(lb), seed, mirrored,
+            reverse_env(rk_next), reverse_env(rb_next), reverse_env(lk), reverse_env(lb), probes, mirrored,
             (None if selected is None else
              (reverse_root(selected[1]), {charge(q): v.T for q, v in selected[0].items()})),
             cap=cap, k_exp=k_exp, use_ket=use_ket, use_bra=use_bra, batch_axis=batch_axis,
@@ -647,7 +648,7 @@ def expand_bond_cbe(root_l, root_r, w_l, w_r, lk, lb, rk_next, rb_next, seed, sp
             return lax.pmax(truncated, batch_axis)
 
         iso, bond = tdvp.expand_frame(iso, coeff.conj().T, generator, cap + k_exp,
-                                      jax.random.key(seed + 17 * q[0] + 3 * q[1]),
+                                      partial(tdvp.sketch_from, probes[q]),
                                       batch_needs=batch_needs if batch_axis is not None else None)
         return bond.conj().T, iso.conj().T
 
@@ -685,17 +686,47 @@ def _backbone_carry(reading, root_site):
 def _kernel(fn, batched, axes, **options):
     """Lift one local contraction over independent states. Operator tensors stay shared."""
     operation = partial(fn, **options)
-    return jax.jit(jax.vmap(operation, in_axes=axes, axis_name=options.get('batch_axis'))) if batched else operation
+    return jax.jit(jax.vmap(operation, in_axes=axes, axis_name='trajectory')) if batched else operation
 
 
-def apply_tdvp(roots, mpo, duration_fs, center, cap=16, *, k_exp=2, krylov_dim=6,
-               back_bundle=None, arm_transfers=None, batched=False, spaces=None):
+def _bond_probes(roots, arms, mpo, cap, extra):
+    """Prepare Gaussian streams only on potentially truncated oriented sectors."""
+    sector = next(iter(roots[-1]))[1]
+    widths = tuple(max(a.shape[-3], w) for a, w in zip(arms, arm_widths(roots)))
+    ambient = tuple(min(w, a.shape[-2] ** a.shape[-4]) for w, a in zip(widths, arms))
+    full = comb.physical_sides(ambient, None, sector, cap)
+    requests = []
+    for i, root in enumerate(roots[:-1]):
+        charges = sorted({r for _, r in root})
+        forward = [q for q in charges if q not in full[i][0]]
+        reverse = [tuple(m - k for m, k in zip(sector, q)) for q in charges if q not in full[i + 1][1]]
+        requests.append((forward, reverse))
+
+    addresses = [(i, q) for i, (left, right) in enumerate(requests) for q in sorted(set(left) | set(right))]
+    bank = {}
+    if addresses:
+        rank = max(cap + extra, *(max(v.shape[-3], v.shape[-1]) for site in roots for v in site.values()))
+        # One intermediate bond per active leg, plus each allowed ±1 hopping
+        # channel. QR on the opposite root caps a hopping factor by its physical
+        # columns (at most two occupations per active leg and one arm index).
+        orbitals = 2 ** sum(bool(k) for k in sector)
+        width = min(max(max(w.shape[-2:]) for site in mpo for w in site.values()), orbitals * max(widths))
+        channels = sum(1 + min(2, k) * width for k in sector if k)
+        seeds = jnp.asarray([101 * i + 17 * q[0] + 3 * q[1] for i, q in addresses], dtype=jnp.uint32)
+        values = tdvp.gaussian_probes(seeds, rank * channels, rank, next(iter(roots[-1].values())).dtype)
+        bank = dict(zip(addresses, values))
+    return tuple(tuple({q: bank[i, q] for q in side} for side in sides) for i, sides in enumerate(requests))
+
+
+def apply_tdvp(roots, mpo, duration_fs, center, cap=16, *, probes, k_exp=2, krylov_dim=6,
+               back_bundle=None, arm_transfers=None, batched=False, spaces=None, outer_axes=()):
     """Advance in the occupied excitation sectors; return the center to site zero."""
     n = len(roots)
     sector = next(iter(roots[-1]))[1]
     use_ket, use_bra = map(bool, sector)
     spaces = spaces if spaces is not None else (({}, {}),) * n
     options = dict(use_ket=use_ket, use_bra=use_bra)
+    batch_axes = outer_axes + (('trajectory',) if batched else ())
     kernel = partial(_kernel, batched=batched)
     evol_site = kernel(_evolve_site, axes=(0, 0, 0, None, 0, 0, None), krylov_dim=krylov_dim, **options)
     evol_bond = kernel(_evolve_bond, axes=(0, 0, 0, 0, 0, None), krylov_dim=krylov_dim, **options)
@@ -710,11 +741,14 @@ def apply_tdvp(roots, mpo, duration_fs, center, cap=16, *, k_exp=2, krylov_dim=6
         lower = s - int(reverse)
         op = kernel(expand_bond_cbe, axes=(0, 0, None, None, 0, 0, 0, 0, None, 0, 0),
                     cap=cap, k_exp=extra, reverse_sector=sector if reverse else None,
-                    batch_axis='trajectory' if batched else None, **options)
-        return op(left, right, mpo[lower], mpo[lower + 1], *env_l, *env_r, jnp.asarray(101 * lower, dtype=jnp.int32), spaces[s][1 if reverse else 0], selected)
+                    batch_axis=batch_axes or None, **options)
+        return op(left, right, mpo[lower], mpo[lower + 1], *env_l, *env_r, probes[lower][int(reverse)], spaces[s][1 if reverse else 0], selected)
 
-    def enrich_left(s, left, right, bond, iso, el, er):
-        return expand(s, left, right, el, er, extra=0, reverse=True, selected=(bond, iso))
+    def return_cut(s, left, right, weight, el, er):
+        selected = kernel(split_left, axes=(0, 0, 0), cap=cap, budget=cap)(right, weight, spaces[s][1])
+        if k_exp:
+            return expand(s, left, right, el, er, extra=0, reverse=True, selected=selected)
+        return selected
 
     def prepare_weight(s, carry):
         tensors, heads = back_bundle
@@ -735,14 +769,13 @@ def apply_tdvp(roots, mpo, duration_fs, center, cap=16, *, k_exp=2, krylov_dim=6
                                   lambda s, l, r, el, er: kernel(split_right, axes=(0,))(l)),
         evolve_bond_fn=lambda s, c, el, er, dt: evol_bond(c, *el, *er, dt),
         absorb_left_fn=kernel(absorb_left, axes=(0, 0)),
-        split_left_fn=lambda s, r, w: kernel(split_left, axes=(0, 0, 0), cap=cap, budget=cap)(r, w, spaces[s][1]),
+        return_cut_fn=return_cut,
         absorb_right_fn=kernel(absorb_right, axes=(0, 0)),
         init_back_carry_fn=(lambda: {sector: jnp.ones(terminal_shape, dtype=local.dtype)}) if back_bundle else None,
         prep_weight_fn=prepare_weight if back_bundle else None,
         carry_back_fn=kernel(_backbone_carry, axes=(0, 0)) if back_bundle else None,
         shift_right_fn=lambda s, left, right: kernel(shift_right, axes=(0, 0, 0), budget=cap)(left, right, spaces[s][0]),
         pre_expand_left_fn=partial(expand, extra=0, reverse=True) if k_exp else None,
-        enrich_left_fn=enrich_left if k_exp else None,
     )
 
 
@@ -864,7 +897,7 @@ def _backbone_left_factor_step_complex(left_factors, site_blocks):
         moved = jnp.einsum('tab,tbpc->tapc', left_factors[l], core).reshape(terms, -1, core.shape[3])
         pieces.setdefault(r, []).append(moved)
     nxt = {}
-    sq_sum = jnp.asarray(0.0, dtype=jnp.float64)
+    sq_sum = jnp.zeros((), dtype=next(iter(site_blocks.values())).real.dtype)
     for r, plist in pieces.items():
         stacked = plist[0] if len(plist) == 1 else jnp.concatenate(plist, axis=1)
         _, c_r = jax.vmap(bt.qr)(stacked)
@@ -987,23 +1020,26 @@ def build_observability_from_states(
 
 
 def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann', *,
-                       custom_metric=None):
+                       custom_metric=None, site_energy_shifts=None, dtype=None):
     n_sites = hamiltonian.shape[0]
     raw_baths, shared = bath_mod.normalize_bath(bath, n_sites)
     site_params = [bath_mod.bath_parameters(raw) for raw in raw_baths]
     mode_counts = [site_params[0].shape[0]] * n_sites if shared else [p.shape[0] for p in site_params]
     dim = bath_mod.local_dim(basis, degree)
     site_dims = tuple(tuple(dim for _ in range(m)) for m in mode_counts)
-    mpo = build_mpo(hamiltonian)
+    mpo = build_mpo(hamiltonian, site_energy_shifts=site_energy_shifts)
     leg_metrics = bath_mod.metric(
         basis, site_params, shared, degree, n_sites=n_sites, custom_metric=custom_metric,
     )
+    active_metrics = [m for m, count in zip(leg_metrics, mode_counts) if count]
+    dtype = jnp.result_type(mpo[0][0, 3], *(p for p in site_params if p.size),
+                            *jax.tree.leaves(active_metrics), 0j if dtype is None else dtype)
     gf = bath_mod.step_gates(basis, site_params, shared, step_fs, degree, n_sites=n_sites, adjoint=False, metrics=leg_metrics)
     gb = [dual_map(g, lm) for g, lm in zip(gf, leg_metrics)]
     pair_mats = None if all(lm.is_ortho for lm in leg_metrics) else [lm.to_ortho for lm in leg_metrics]
     log_scales = tuple(lm.log_scale(m) for lm, m in zip(leg_metrics, mode_counts))
     boundaries = tuple(
-        tuple(arm_ops.product_arm(dims, v, stacked=True)
+        tuple(arm_ops.product_arm(dims, v, stacked=True, dtype=dtype)
               for dims, v in zip(site_dims, vectors))
         for vectors in ([m.init_vec for m in leg_metrics], [m.dual_init_vec for m in leg_metrics])
     )
@@ -1012,7 +1048,8 @@ def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann', *
         for traces in ([m.trace_vec for m in leg_metrics], [m.dual_trace_vec for m in leg_metrics])
     )
     return dict(
-        boundaries=boundaries, constraints=constraints, mpo=mpo, gates_fwd=gf, gates_bwd=gb, mode_counts=mode_counts,
+        boundaries=boundaries, constraints=constraints, mpo=mpo,
+        mpo_axes=jax.tree.map(lambda block: 0 if block.ndim == 3 else None, mpo), gates_fwd=gf, gates_bwd=gb, mode_counts=mode_counts,
         site_dims=site_dims, site_params=site_params, shared=shared,
         basis=basis, degree=degree, leg_metrics=leg_metrics,
         pair_mats=pair_mats, log_scales=log_scales,
@@ -1022,7 +1059,7 @@ def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann', *
 def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
                  degree=6, arm_rank=16, back_rank=16, k_exp=2, krylov_dim=6,
                  adjoint=False, fut=None, save_steps=None, on_save=None, prebuilt=None,
-                 basis='bargmann', exact='auto', custom_metric=None, batched=False):
+                 basis='bargmann', exact='auto', custom_metric=None, batched=False, outer_axes=()):
     """Propagate exact pulse seeds on a staggered Strang grid.
 
     The center starts at the first root. Each bath sweep ends at the last root.
@@ -1048,8 +1085,10 @@ def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
         bundles = [pair or (basis, None) for pair, basis in zip(bundles, bases)]
         overlap = _kernel(arm_ops.bundle_overlap, batched, (None, 0))
         transfers = [overlap(b, a)[..., :width] for b, a, width in zip(bases, arms, arm_widths(roots))]
-    electronic = partial(apply_tdvp, mpo=prep['mpo'], cap=back_rank, k_exp=k_exp, krylov_dim=krylov_dim,
-                         back_bundle=back_bundle, arm_transfers=transfers, batched=batched)
+    probes = (_bond_probes(roots, arms, prep['mpo'], back_rank, k_exp)
+              if n_steps and k_exp and len(roots) > 1 else None)
+    electronic = partial(apply_tdvp, mpo=prep['mpo'], cap=back_rank, probes=probes, k_exp=k_exp, krylov_dim=krylov_dim,
+                         back_bundle=back_bundle, arm_transfers=transfers, batched=batched, outer_axes=outer_axes)
     shift = _kernel(shift_right, batched, (0, 0))
     dt = -step_fs if adjoint else step_fs
     saves = {n_steps} if save_steps is None else set(save_steps)

@@ -4,7 +4,8 @@ Every bath representation produces local mode operators plus a `LocalMetric`
 so BT handles Bargmann, orthonormal IdTr Fock, Wigner-Hermite, paired Brownian,
 and coupled bosonic MPOs identically.
 """
-from functools import partial
+from functools import lru_cache, partial
+import math
 
 import jax
 import jax.numpy as jnp
@@ -22,20 +23,17 @@ _BATH_KEYS = ('freq', 'rate', 'hr', 'temp')
 def normalize_bath(bath, n_sites):
     """Normalize a bath declaration. An absent bath has zero modes at every site."""
     if bath is None:
-        return [jnp.empty((len(_BATH_KEYS), 0), dtype=jnp.float64)], True
+        return [jnp.empty((len(_BATH_KEYS), 0))], True
     if isinstance(bath, dict):
-        arrays = [np.asarray(bath[key], dtype=np.float64) for key in _BATH_KEYS]
+        arrays = [jnp.asarray(bath[key]) for key in _BATH_KEYS]
         if arrays[0].ndim == 1:
-            return [jnp.asarray(np.stack(arrays, axis=0))], True
+            return [jnp.stack(arrays)], True
         if arrays[0].ndim == 2 and arrays[0].shape[0] == n_sites:
-            return [jnp.asarray(np.stack([a[s] for a in arrays], axis=0))
-                    for s in range(n_sites)], False
+            return list(jnp.stack(arrays, axis=1)), False
         raise ValueError(f'Bath arrays must be 1D or ({n_sites}, M), got {arrays[0].shape}.')
     if len(bath) != n_sites:
         raise ValueError(f'Expected {n_sites} per-site baths, got {len(bath)}.')
-    return [jnp.asarray(np.stack([np.asarray(site_bath[k], dtype=np.float64)
-                                  for k in _BATH_KEYS], axis=0))
-            for site_bath in bath], False
+    return [jnp.stack([jnp.asarray(site[k]) for k in _BATH_KEYS]) for site in bath], False
 
 
 @jax.jit
@@ -72,8 +70,9 @@ def _exp_phi12(lam, dt):
 @jax.jit
 def integrals(frequency, damping, duration):
     """Exact 2x2 real transport matrix and first/second exponential integrals."""
-    pole = lax.complex(-0.5 * damping, frequency)
-    ez, first, second = _exp_phi12(pole, duration)
+    dtype = jnp.result_type(frequency, damping, 0.)
+    pole = lax.complex(-0.5 * jnp.asarray(damping, dtype), jnp.asarray(frequency, dtype))
+    ez, first, second = _exp_phi12(pole, jnp.asarray(duration, dtype))
     values = jnp.stack((ez, first, second))
     return jnp.stack((jnp.stack((values.real, -values.imag), axis=-1),
                       jnp.stack((values.imag, values.real), axis=-1)), axis=-2)
@@ -89,7 +88,7 @@ def coherent_coefficients(displacement, scalar, degree=6):
             value = value * displacement / divisor
             return value, value
 
-        _, following = lax.scan(advance, powers[0], jnp.sqrt(jnp.arange(1, degree + 1, dtype=jnp.float64)))
+        _, following = lax.scan(advance, powers[0], jnp.sqrt(jnp.arange(1, degree + 1, dtype=powers.real.dtype)))
         powers = jnp.concatenate((powers, following))
     x, y = zip(*states)
     return scalar * powers[jnp.asarray(x), 0] * powers[jnp.asarray(y), 1]
@@ -102,11 +101,11 @@ def polynomial_map(transport, displacement, query, scalar_exponent, degree=6):
     positions = {state: index for index, state in enumerate(states)}
     dimension = len(states)
     first = coherent_coefficients(displacement, jnp.exp(scalar_exponent), degree)
-    matrix = jnp.zeros((dimension, dimension), dtype=first.dtype).at[:, 0].set(first)
+    matrix = jnp.zeros((dimension, dimension), dtype=jnp.result_type(first, transport, query)).at[:, 0].set(first)
     if degree:
         predecessors = jnp.asarray([[positions.get((x - 1, y), 0) for x, y in states],
                                     [positions.get((x, y - 1), 0) for x, y in states]])
-        weights = jnp.sqrt(jnp.asarray(states, dtype=jnp.float64).T)
+        weights = jnp.sqrt(jnp.asarray(states, dtype=matrix.real.dtype).T)
         parents, axes, occupations = [], [], []
         for x, y in states[1:]:
             axis = 0 if x else 1
@@ -125,7 +124,7 @@ def polynomial_map(transport, displacement, query, scalar_exponent, degree=6):
         matrix, _ = lax.scan(
             advance, matrix,
             (jnp.arange(1, dimension), jnp.asarray(parents), jnp.asarray(axes),
-             jnp.sqrt(jnp.asarray(occupations, dtype=jnp.float64))),
+             jnp.sqrt(jnp.asarray(occupations, dtype=matrix.real.dtype))),
         )
     return matrix
 
@@ -133,13 +132,13 @@ def polynomial_map(transport, displacement, query, scalar_exponent, degree=6):
 @partial(jax.jit, static_argnames=('degree', 'adjoint'))
 def mode_gates(parameters, duration_fs, degree=6, adjoint=False):
     """Conditional Gaussian mode maps `(M, 4, d, d)` in thermal Bargmann coordinates."""
-    sqrt2 = jnp.sqrt(jnp.asarray(2.0, dtype=jnp.float64))
+    sqrt2 = math.sqrt(2)
 
     def one_mode(values):
         freq, rate, coupling, width = values[0], values[1], values[2], values[3]
         ints = integrals(freq, rate, duration_fs * CM_TO_RAD_FS)
         transport, first, second = ints[0], ints[1], ints[2]
-        zero = jnp.zeros(2, dtype=jnp.float64)
+        zero = jnp.zeros(2, dtype=values.dtype)
         alpha = jnp.asarray([1j * sqrt2 * coupling * width, 0.0])
         beta = jnp.asarray([1j * coupling * width / sqrt2, coupling / (sqrt2 * width)])
         pop_beta = jnp.asarray([0.0, sqrt2 * coupling / width])
@@ -161,7 +160,7 @@ def mode_gates(parameters, duration_fs, degree=6, adjoint=False):
 @partial(jax.jit, static_argnames=('degree',))
 def coherence_rows(parameters, durations_fs, degree=6):
     """Exact coherence readout rows `G_1(dt)[0, :]`, shape `(len(durations), M, d)`."""
-    sqrt2 = jnp.sqrt(jnp.asarray(2.0, dtype=jnp.float64))
+    sqrt2 = math.sqrt(2)
 
     def one_duration(duration_fs):
         def one_mode(values):
@@ -181,52 +180,52 @@ def coherence_rows(parameters, durations_fs, degree=6):
 # 2. Unified thermal Hilbert-Schmidt Wigner-Hermite basis
 # ---------------------------------------------------------------------------
 
-def _wh_operators(degree):
+@lru_cache
+def _wh_ladders(degree, dtype):
+    """Static ladder matrices and trace shared by Gaussian and coupled WH modes."""
     states = tuple((m, total - m) for total in range(degree + 1) for m in range(total + 1))
     pos = {s: i for i, s in enumerate(states)}
     dim = len(states)
-    au = np.zeros((dim, dim), dtype=np.float64)
-    av = np.zeros((dim, dim), dtype=np.float64)
+    au = np.zeros((dim, dim), dtype=dtype)
+    av = np.zeros_like(au)
     for i, (m, n) in enumerate(states):
         if m > 0:
             au[pos[(m - 1, n)], i] = np.sqrt(m)
         if n > 0:
             av[pos[(m, n - 1)], i] = np.sqrt(n)
-    adu, adv = au.T, av.T
-    u_op = 0.5 * (au + adu)
-    dv_op = av - adv
-    rot_op = adu @ av - adv @ au
-    diss_op = 0.5 * ((au @ au - adu @ au) + (av @ av - adv @ av))
-    t1 = np.zeros(degree + 1, dtype=np.float64)
+    t1 = np.zeros(degree + 1, dtype=dtype)
     t1[0] = 1.0
     for k in range(2, degree + 1, 2):
         t1[k] = np.sqrt((k - 1.0) / k) * t1[k - 2]
-    trace_vec = np.array([t1[m] * t1[n] for m, n in states], dtype=np.float64)
-    return (
-        jnp.asarray(rot_op), jnp.asarray(diss_op),
-        jnp.asarray(u_op), jnp.asarray(dv_op), jnp.asarray(trace_vec),
-    )
+    return au, av, np.array([t1[m] * t1[n] for m, n in states], dtype=dtype)
 
 
-def wh_trace_vector(degree=6):
+def _wh_operators(degree, dtype):
+    au, av, trace_vec = _wh_ladders(degree, dtype)
+    rot_op = au.T @ av - av.T @ au
+    diss_op = 0.5 * ((au @ au - au.T @ au) + (av @ av - av.T @ av))
+    return rot_op, diss_op, 0.5 * (au + au.T), av - av.T, trace_vec
+
+
+def wh_trace_vector(degree=6, dtype=float):
     """Exact trace covector `t` in the Hilbert-Schmidt Wigner-Hermite basis."""
-    return _wh_operators(degree)[4]
+    return jnp.asarray(_wh_ladders(degree, np.dtype(dtype))[2])
 
 
 @partial(jax.jit, static_argnames=('degree', 'adjoint'))
 def wh_mode_gates(parameters, duration_fs, degree=6, adjoint=False):
     """Conditional mode maps `(M, 4, d, d)` in the Hilbert-Schmidt Wigner-Hermite basis."""
-    rot_op, diss_op, u_op, dv_op, _ = _wh_operators(degree)
-    sqrt2 = jnp.sqrt(jnp.asarray(2.0, dtype=jnp.float64))
-    dt = duration_fs * CM_TO_RAD_FS
+    rot_op, diss_op, u_op, dv_op, _ = _wh_operators(degree, parameters.dtype)
+    sqrt2 = math.sqrt(2)
+    dt = jnp.asarray(duration_fs, parameters.dtype) * CM_TO_RAD_FS
 
     def one_mode(values):
         freq, rate, coupling, width = values[0], values[1], values[2], values[3]
         l0 = freq * rot_op + rate * diss_op
         l3 = l0 + (sqrt2 * coupling / width) * dv_op
         l1 = l0 + 1j * (sqrt2 * coupling * width) * u_op + (coupling / (sqrt2 * width)) * dv_op
-        g0 = expm(dt * l0).astype(jnp.complex128)
-        g3 = expm(dt * l3).astype(jnp.complex128)
+        g0 = expm(dt * l0)
+        g3 = expm(dt * l3)
         g1 = expm(dt * l1)
         g2 = g1.conj()
         if adjoint:
@@ -239,19 +238,18 @@ def wh_mode_gates(parameters, duration_fs, degree=6, adjoint=False):
 @partial(jax.jit, static_argnames=('degree',))
 def wh_coherence_rows(parameters, durations_fs, degree=6):
     """Exact coherence readout rows `t^T G_1(dt)` in the Wigner-Hermite basis."""
-    rot_op, diss_op, u_op, dv_op, trace_vec = _wh_operators(degree)
-    sqrt2 = jnp.sqrt(jnp.asarray(2.0, dtype=jnp.float64))
-    t_c = trace_vec.astype(jnp.complex128)
+    rot_op, diss_op, u_op, dv_op, trace_vec = _wh_operators(degree, parameters.dtype)
+    sqrt2 = math.sqrt(2)
 
     def one_duration(duration_fs):
-        dt = duration_fs * CM_TO_RAD_FS
+        dt = jnp.asarray(duration_fs, parameters.dtype) * CM_TO_RAD_FS
 
         def one_mode(values):
             freq, rate, coupling, width = values[0], values[1], values[2], values[3]
             l1 = (freq * rot_op + rate * diss_op
                   + 1j * (sqrt2 * coupling * width) * u_op
                   + (coupling / (sqrt2 * width)) * dv_op)
-            return t_c @ expm(dt * l1)
+            return trace_vec @ expm(dt * l1)
 
         return lax.map(one_mode, parameters)
 
@@ -262,23 +260,24 @@ def wh_coherence_rows(parameters, durations_fs, degree=6):
 # 3. Orthonormal Hermitian IdTr Fock basis
 # ---------------------------------------------------------------------------
 
-def fock_hermitian_basis(nb):
+def fock_hermitian_basis(nb, dtype=complex):
     """Unitary `U (nb^2, nb^2)` mapping real orthonormal Hermitian IdTr basis to row-major `|i><j|`."""
     d = nb * nb
-    cols = [np.eye(nb, dtype=np.complex128).reshape(d) / np.sqrt(nb)]
+    dtype = np.result_type(dtype, 1j)
+    cols = [np.eye(nb, dtype=dtype).reshape(d) / math.sqrt(nb)]
     for k in range(1, nb):
-        diag = np.zeros(nb, dtype=np.float64)
+        diag = np.zeros(nb, dtype=dtype)
         diag[:k] = 1.0
         diag[k] = -float(k)
         diag /= np.sqrt(k * (k + 1.0))
-        cols.append(np.diag(diag).astype(np.complex128).reshape(d))
-    s2 = 1.0 / np.sqrt(2.0)
+        cols.append(np.diag(diag).reshape(d))
+    s2 = 1.0 / math.sqrt(2)
     for i in range(nb):
         for j in range(i + 1, nb):
-            sym = np.zeros((nb, nb), dtype=np.complex128)
+            sym = np.zeros((nb, nb), dtype=dtype)
             sym[i, j] = sym[j, i] = s2
             cols.append(sym.reshape(d))
-            anti = np.zeros((nb, nb), dtype=np.complex128)
+            anti = np.zeros((nb, nb), dtype=dtype)
             anti[i, j] = -1j * s2
             anti[j, i] = 1j * s2
             cols.append(anti.reshape(d))
@@ -290,12 +289,11 @@ def _fock_thermal_vecs(parameters, degree=5):
     """Per-mode unit thermal states `unit(c_th)` and trace covectors `(sqrt(nb) * ||c_th||) e_0`."""
     nb = degree
     d = nb * nb
-    u_dag = jnp.asarray(fock_hermitian_basis(nb)).conj().T
-    diag_idx = jnp.arange(nb) * nb + jnp.arange(nb)
-    diag_to_idtr = u_dag[:, diag_idx].real
-    sqrt_nb = jnp.sqrt(jnp.asarray(float(nb), dtype=jnp.float64))
-    e0 = jnp.zeros((d,), dtype=jnp.float64).at[0].set(1.0)
-    ns = jnp.arange(nb, dtype=jnp.float64)
+    u = fock_hermitian_basis(nb, parameters.dtype)
+    diag_to_idtr = jnp.asarray(u[::nb + 1, :].real.T)
+    sqrt_nb = math.sqrt(nb)
+    e0 = jnp.zeros((d,), dtype=parameters.dtype).at[0].set(1.0)
+    ns = jnp.arange(nb, dtype=parameters.dtype)
 
     def one_mode(values):
         width = values[3]
@@ -313,38 +311,19 @@ def _fock_thermal_vecs(parameters, degree=5):
 @partial(jax.jit, static_argnames=('degree', 'adjoint'))
 def fock_mode_gates(parameters, duration_fs, degree=5, adjoint=False):
     """Conditional mode maps `(M, 4, nb^2, nb^2)` in the orthonormal Hermitian IdTr Fock basis."""
-    nb = degree
-    u_mat = jnp.asarray(fock_hermitian_basis(nb))
-    u_dag = u_mat.conj().T
-    a_np = np.diag(np.sqrt(np.arange(1.0, nb)), k=1)
-    ad_np = a_np.T
-    eye_np = np.eye(nb, dtype=np.float64)
-    nop_np = ad_np @ a_np
-    aad_np = a_np @ ad_np
-    x_np = a_np + ad_np
-
-    def _to_idtr(op):
-        return u_dag @ jnp.asarray(op, dtype=jnp.complex128) @ u_mat
-
-    rot_idtr = _to_idtr(-1j * (np.kron(nop_np, eye_np) - np.kron(eye_np, nop_np))).real
-    d_down_idtr = _to_idtr(
-        np.kron(a_np, a_np) - 0.5 * (np.kron(nop_np, eye_np) + np.kron(eye_np, nop_np))
-    ).real
-    d_up_idtr = _to_idtr(
-        np.kron(ad_np, ad_np) - 0.5 * (np.kron(aad_np, eye_np) + np.kron(eye_np, aad_np))
-    ).real
-    x_bra_idtr = _to_idtr(1j * np.kron(eye_np, x_np))
-    x_comm_idtr = _to_idtr(-1j * (np.kron(x_np, eye_np) - np.kron(eye_np, x_np))).real
-    dt = duration_fs * CM_TO_RAD_FS
+    ops = _fock_operators(degree, parameters.dtype)
+    x_bra = 1j * (ops['b_r'] + ops['bd_r'])
+    x_comm = (-1j * (ops['b_l'] + ops['bd_l']) + x_bra).real
+    dt = jnp.asarray(duration_fs, parameters.dtype) * CM_TO_RAD_FS
 
     def one_mode(values):
         freq, rate, coupling, width = values[0], values[1], values[2], values[3]
         nbar = 0.5 * jnp.maximum(width * width - 1.0, 0.0)
-        l0 = freq * rot_idtr + rate * ((nbar + 1.0) * d_down_idtr + nbar * d_up_idtr)
-        l3 = l0 + coupling * x_comm_idtr
-        l1 = l0.astype(jnp.complex128) + coupling * x_bra_idtr
-        g0 = expm(dt * l0).astype(jnp.complex128)
-        g3 = expm(dt * l3).astype(jnp.complex128)
+        l0 = freq * ops['k_num'] + rate * ((nbar + 1.0) * ops['d_dn'] + nbar * ops['d_up'])
+        l3 = l0 + coupling * x_comm
+        l1 = l0 + coupling * x_bra
+        g0 = expm(dt * l0)
+        g3 = expm(dt * l3)
         g1 = expm(dt * l1)
         g2 = g1.conj()
         if adjoint:
@@ -401,7 +380,7 @@ def local_dim(basis, degree):
     return degree * degree if basis == 'fock' else (degree + 1) * (degree + 2) // 2
 
 
-def metric(basis, site_params, shared_bath, degree, *, n_sites=None, custom_metric=None):
+def metric(basis, site_params, shared_bath, degree, *, n_sites=None, custom_metric=None, dtype=float):
     """Return per-site `LocalMetric` list for any Gaussian bath basis or custom transform."""
     if n_sites is None:
         n_sites = len(site_params)
@@ -420,7 +399,10 @@ def metric(basis, site_params, shared_bath, degree, *, n_sites=None, custom_metr
     if basis == 'wh':
         if degree % 2 != 0:
             raise ValueError(f"basis='wh' requires an even degree for exact trace preservation, got {degree}.")
-        return [LocalMetric(trace_vec=wh_trace_vector(degree))] * n_sites
+        if site_params is None or shared_bath:
+            precision = dtype if site_params is None else site_params[0].dtype
+            return [LocalMetric(trace_vec=wh_trace_vector(degree, precision))] * n_sites
+        return [LocalMetric(trace_vec=wh_trace_vector(degree, p.dtype)) for p in site_params]
     if basis == 'fock':
         if site_params is None:
             raise ValueError("Custom Fock gates require initial and trace vectors in custom_metric "
@@ -517,7 +499,7 @@ def step_gates(
             for s in range(n_sites)
         ]
     gate_fn, _ = gate_fn_for(basis)
-    step_arr = jnp.asarray(step_fs, dtype=jnp.float64)
+    step_arr = jnp.asarray(step_fs)
 
     def _one(params, lm):
         if adjoint:
@@ -541,53 +523,47 @@ def step_gates(
 # 5. Paired Brownian / rational Bargmann-HEOM local gates
 # ---------------------------------------------------------------------------
 
+@partial(jax.jit, static_argnames=('degree', 'adjoint', 'hyperbolic'))
 def brownian_pair_gate(freq, damp, a, b, c, d_cos, dt, degree=6,
                        eig_vals=(0.0, 1.0), adjoint=False, hyperbolic=False):
     """Exact 1-mode 2D Bargmann-HEOM gate `(4, d, d)` for conjugate/overdamped/real poles."""
-    s0, s1 = float(eig_vals[0]), float(eig_vals[1])
-    freq_f, damp_f, dt_f = float(freq), float(damp), float(dt)
+    dtype = jnp.result_type(freq, damp, a, b, c, d_cos, 0.)
+    freq, damp, dt = jnp.asarray(freq, dtype), jnp.asarray(damp, dtype), jnp.asarray(dt, dtype)
+    s0, s1 = eig_vals
     if hyperbolic:
-        # A = [[-g/2, w], [w, -g/2]] has exact orthonormal eigenbasis (1/sqrt(2))[[1,1],[1,-1]] with lam = -g/2 +- w.
-        lam_p, lam_m = -0.5 * damp_f + freq_f, -0.5 * damp_f - freq_f
-        ep, i1p, i2p = (float(x) for x in _exp_phi12(jnp.asarray(lam_p, dtype=jnp.float64), dt_f))
-        em, i1m, i2m = (float(x) for x in _exp_phi12(jnp.asarray(lam_m, dtype=jnp.float64), dt_f))
-        t_m = 0.5 * np.array([[ep + em, ep - em], [ep - em, ep + em]], dtype=np.float64)
-        i1_m = 0.5 * np.array([[i1p + i1m, i1p - i1m], [i1p - i1m, i1p + i1m]], dtype=np.float64)
-        i2_m = 0.5 * np.array([[i2p + i2m, i2p - i2m], [i2p - i2m, i2p + i2m]], dtype=np.float64)
-        s_a = float(np.sqrt(2.0 * max(abs(a), abs(b), abs(c), abs(d_cos))))
+        # The two eigenvectors are (1, ±1)/sqrt(2).
+        poles = jnp.stack((-0.5 * damp + freq, -0.5 * damp - freq))
+        values = jnp.stack(_exp_phi12(poles, dt))
+        diag, off = 0.5 * (values[:, 0] + values[:, 1]), 0.5 * (values[:, 0] - values[:, 1])
+        transport, first, second = jnp.stack((jnp.stack((diag, off), -1), jnp.stack((off, diag), -1)), -2)
+        amplitude = jnp.maximum(jnp.abs(a), jnp.abs(b))
     else:
-        ints = np.asarray(integrals(jnp.asarray(freq_f), jnp.asarray(damp_f), jnp.asarray(dt_f)))
-        t_m, i1_m, i2_m = ints[0], ints[1], ints[2]
-        s_a = float(np.sqrt(2.0 * max(np.hypot(a, b), abs(c), abs(d_cos))))
-    inv_scale = 1.0 / s_a if s_a else 0.0
-    t_j = jnp.asarray(t_m, dtype=jnp.float64)
-    sign_h = -1.0 if hyperbolic else 1.0
-    gates = {}
+        transport, first, second = integrals(freq, damp, dt)
+        amplitude = jnp.hypot(a, b)
+    scale = jnp.sqrt(2. * jnp.maximum(amplitude, jnp.maximum(jnp.abs(c), jnp.abs(d_cos))))
+    divisor = jnp.where(scale > 0, scale, 1.)
+    sign = -1. if hyperbolic else 1.
+    gates = []
     for q, (sk, sb) in [(0, (s0, s0)), (1, (s0, s1)), (2, (s1, s0)), (3, (s1, s1))]:
-        ar = np.array([1j * s_a * (sb - sk), 0.0], dtype=np.complex128)
-        br = np.array([(-1j * a * (sk - sb) + d_cos * (sk + sb)) * inv_scale,
-                       sign_h * (1j * b * (sk - sb) + c * (sk + sb)) * inv_scale], dtype=np.complex128)
+        ar = jnp.array([1j * scale * (sb - sk), 0.])
+        br = jnp.array([-1j * a * (sk - sb) + d_cos * (sk + sb),
+                        sign * (1j * b * (sk - sb) + c * (sk + sb))]) / divisor
         if q in (0, 3):
             br, ar = br.real, ar.real
-        disp = i1_m @ br
-        query = i1_m.T @ ar
-        scalar = float(np.real(ar @ (i2_m @ br))) if q in (0, 3) else complex(ar @ (i2_m @ br))
+        disp = first @ br
+        query = first.T @ ar
+        scalar = ar @ (second @ br)
         if adjoint:
-            gates[q] = polynomial_map(
-                t_j.T, jnp.asarray(query.conj()), jnp.asarray(disp.conj()),
-                jnp.asarray(np.conj(scalar)), degree=degree,
-            )
+            gate = polynomial_map(transport.T, query.conj(), disp.conj(), scalar.conj(), degree)
         else:
-            gates[q] = polynomial_map(
-                t_j, jnp.asarray(disp), jnp.asarray(query), jnp.asarray(scalar), degree=degree,
-            )
-    return jnp.stack([gates[0].astype(jnp.complex128), gates[1], gates[2], gates[3].astype(jnp.complex128)], axis=0)
+            gate = polynomial_map(transport, disp, query, scalar, degree)
+        gates.append(gate)
+    return jnp.stack(gates)
 
 
 def pair_complex_poles(lams, weights, tol=1e-2):
     """Pair complex-conjugate poles `(lam, lam^*)` into physical real 2D modes."""
-    lams = np.asarray(lams, dtype=np.complex128)
-    weights = np.asarray(weights, dtype=np.complex128)
+    lams, weights = np.asarray(lams), np.asarray(weights)
     used = [False] * len(lams)
     modes = []
     for i in range(len(lams)):
@@ -601,20 +577,17 @@ def pair_complex_poles(lams, weights, tol=1e-2):
         if best_j >= 0:
             used[i] = used[best_j] = True
             p_neg, p_pos = (i, best_j) if lams[i].imag <= 0 else (best_j, i)
-            freq = float(-0.5 * (lams[p_neg].imag - lams[p_pos].imag))
-            damp = float(-(lams[p_neg].real + lams[p_pos].real))
+            freq = -0.5 * (lams[p_neg].imag - lams[p_pos].imag)
+            damp = -(lams[p_neg].real + lams[p_pos].real)
             wp, wm = weights[p_neg], weights[p_pos]
-            modes.append((freq, damp, float((wp + wm).real), float((wp - wm).imag),
-                          float((wp - wm).real), float((wp + wm).imag)))
+            modes.append((freq, damp, (wp + wm).real, (wp - wm).imag, (wp - wm).real, (wp + wm).imag))
         else:
             used[i] = True
             if abs(lams[i].imag) < tol * max(abs(lams[i].real), 1e-3):
-                modes.append((0.0, float(-2.0 * lams[i].real),
-                              float(weights[i].real), 0.0, 0.0, float(weights[i].imag)))
+                modes.append((0.0, -2.0 * lams[i].real, weights[i].real, 0.0, 0.0, weights[i].imag))
             else:
-                modes.append((float(-lams[i].imag), float(-2.0 * lams[i].real),
-                              float(weights[i].real), float(weights[i].imag),
-                              float(weights[i].real), float(weights[i].imag)))
+                modes.append((-lams[i].imag, -2.0 * lams[i].real, weights[i].real, weights[i].imag,
+                              weights[i].real, weights[i].imag))
     return modes
 
 
@@ -631,12 +604,14 @@ def paired_rational_gates(lams, weights, dt, degrees, eig_vals=(0.0, 1.0), adjoi
 # 6. Coupled bosonic bath Liouville MPOs (`fock` and thermal `wh`)
 # ---------------------------------------------------------------------------
 
-def _fock_mode_ops(nf, n_bar=0.0):
-    u = fock_hermitian_basis(nf)
+@lru_cache
+def _fock_operators(nf, dtype):
+    """Static creation, annihilation, rotation and damping in the IdTr basis."""
+    u = fock_hermitian_basis(nf, dtype)
     uh = u.conj().T
-    b = np.diag(np.sqrt(np.arange(1, nf, dtype=np.float64)), 1).astype(np.complex128)
+    b = np.diag(np.sqrt(np.arange(1, nf, dtype=dtype)), 1)
     bd = b.T
-    eye = np.eye(nf, dtype=np.complex128)
+    eye = np.eye(nf, dtype=dtype)
     b_l = uh @ np.kron(b, eye) @ u
     bd_l = uh @ np.kron(bd, eye) @ u
     b_r = uh @ np.kron(eye, b.T) @ u
@@ -648,62 +623,54 @@ def _fock_mode_ops(nf, n_bar=0.0):
     num_up_r = uh @ np.kron(eye, (b @ bd).T) @ u
     d_up = (bd_l @ b_r - 0.5 * (num_up_l + num_up_r)).real
     k_num = (-1j * (num_l - num_r)).real
-    nb = float(n_bar)
-    if nb > 0.0:
-        r = nb / (nb + 1.0)
-        pops = r ** np.arange(nf, dtype=np.float64)
-        pops /= np.sum(pops)
-        rho0 = np.diag(pops.astype(np.complex128))
-    else:
-        rho0 = np.zeros((nf, nf), dtype=np.complex128)
-        rho0[0, 0] = 1.0
-    v_vac = (uh @ rho0.reshape(-1)).real
-    t_vec = np.zeros(nf * nf, dtype=np.float64)
-    t_vec[0] = np.sqrt(nf)
-    e_id = np.zeros(nf * nf, dtype=np.float64)
+    return dict(b_l=b_l, bd_l=bd_l, b_r=b_r, bd_r=bd_r, k_num=k_num,
+                d_dn=d_dn, d_up=d_up, diagonal=uh[:, ::nf + 1].real)
+
+
+def _fock_mode_ops(nf, n_bar):
+    dtype = n_bar.dtype
+    ops = _fock_operators(nf, dtype)
+    populations = (n_bar / (n_bar + 1.)) ** np.arange(nf, dtype=dtype)
+    v_vac = ops['diagonal'] @ (populations / populations.sum())
+    e_id = np.zeros(nf * nf, dtype=dtype)
     e_id[0] = 1.0
-    site_ops = np.stack([b_l.real, b_l.imag, bd_l.real, bd_l.imag], axis=0)
+    scale = math.sqrt(nf)
+    b_l, bd_l = ops['b_l'], ops['bd_l']
+    site_ops = np.stack([b_l.real, b_l.imag, bd_l.real, bd_l.imag])
+    cdtype = b_l.dtype
     coeffs = dict(
-        bl=np.array([1.0, 1j, 0.0, 0.0], dtype=np.complex128),
-        bdr=np.array([1.0, -1j, 0.0, 0.0], dtype=np.complex128),
-        bdl=np.array([0.0, 0.0, 1.0, 1j], dtype=np.complex128),
-        br=np.array([0.0, 0.0, 1.0, -1j], dtype=np.complex128),
+        bl=np.array([1.0, 1j, 0.0, 0.0], dtype=cdtype),
+        bdr=np.array([1.0, -1j, 0.0, 0.0], dtype=cdtype),
+        bdl=np.array([0.0, 0.0, 1.0, 1j], dtype=cdtype),
+        br=np.array([0.0, 0.0, 1.0, -1j], dtype=cdtype),
     )
     return dict(
-        nf=nf, d=nf * nf, eye=np.eye(nf * nf, dtype=np.float64),
-        b_l=b_l, bd_l=bd_l, b_r=b_r, bd_r=bd_r,
-        k_num=k_num, d_dn=d_dn, d_up=d_up,
+        **ops, nf=nf, d=nf * nf, eye=np.eye(nf * nf, dtype=dtype),
         site_ops=site_ops, coeffs=coeffs,
-        v_vac=v_vac, t_vec=t_vec, e_id=e_id,
-        adj_t_vec=np.sqrt(nf) * v_vac, scale=float(np.sqrt(nf)),
+        v_vac=v_vac, t_vec=scale * e_id, e_id=e_id,
+        adj_t_vec=scale * v_vac, scale=scale,
     )
 
 
-def _wh_mode_ops(degree, n_bar=0.0):
+def _wh_mode_ops(degree, n_bar):
     deg = int(degree)
     if deg % 2 != 0:
         raise ValueError(f'Wigner-Hermite coupled basis requires even degree; got {deg}.')
-    states = tuple((m, tot - m) for tot in range(deg + 1) for m in range(tot + 1))
-    pos = {s: i for i, s in enumerate(states)}
-    d = len(states)
-    au = np.zeros((d, d), dtype=np.float64)
-    av = np.zeros((d, d), dtype=np.float64)
-    for i, (m_idx, n_idx) in enumerate(states):
-        if m_idx > 0:
-            au[pos[(m_idx - 1, n_idx)], i] = np.sqrt(m_idx)
-        if n_idx > 0:
-            av[pos[(m_idx, n_idx - 1)], i] = np.sqrt(n_idx)
+    dtype = n_bar.dtype
+    cdtype = np.result_type(dtype, 1j)
+    au, av, t_vec = _wh_ladders(deg, dtype)
+    d = len(t_vec)
     adu, adv = au.T, av.T
-    s2 = np.sqrt(2.0)
+    s2 = math.sqrt(2)
     u_op, v_op = (au + adu) / s2, (av + adv) / s2
     du_op, dv_op = (au - adu) / s2, (av - adv) / s2
     sig = float(np.sqrt(max(float(n_bar), 0.0) + 0.5))
     c_pos, c_der = sig / s2, 0.5 / (sig * s2)
     coeffs = dict(
-        bl=np.array([c_pos, 1j * c_pos, c_der, 1j * c_der], dtype=np.complex128),
-        br=np.array([c_pos, 1j * c_pos, -c_der, -1j * c_der], dtype=np.complex128),
-        bdl=np.array([c_pos, -1j * c_pos, -c_der, 1j * c_der], dtype=np.complex128),
-        bdr=np.array([c_pos, -1j * c_pos, c_der, -1j * c_der], dtype=np.complex128),
+        bl=np.array([c_pos, 1j * c_pos, c_der, 1j * c_der], dtype=cdtype),
+        br=np.array([c_pos, 1j * c_pos, -c_der, -1j * c_der], dtype=cdtype),
+        bdl=np.array([c_pos, -1j * c_pos, -c_der, 1j * c_der], dtype=cdtype),
+        bdr=np.array([c_pos, -1j * c_pos, c_der, -1j * c_der], dtype=cdtype),
     )
     site_ops = np.stack([u_op, v_op, du_op, dv_op], axis=0)
     b_l = np.tensordot(coeffs['bl'], site_ops, axes=1)
@@ -714,17 +681,12 @@ def _wh_mode_ops(degree, n_bar=0.0):
     d_dn = (0.5 * (b_l - b_r) @ bd_r + 0.5 * (bd_r - bd_l) @ b_l).real
     d_up = (0.5 * (bd_l - bd_r) @ b_r + 0.5 * (b_r - b_l) @ bd_l).real
 
-    t1 = np.zeros(deg + 1, dtype=np.float64)
-    t1[0] = 1.0
-    for k in range(2, deg + 1, 2):
-        t1[k] = np.sqrt((k - 1.0) / k) * t1[k - 2]
-    t_vec = np.array([t1[m_idx] * t1[n_idx] for m_idx, n_idx in states], dtype=np.float64)
     scale = float(np.linalg.norm(t_vec))
     e_id = t_vec / scale
-    v_vac = np.zeros(d, dtype=np.float64)
+    v_vac = np.zeros(d, dtype=dtype)
     v_vac[0] = 1.0
     return dict(
-        nf=deg, d=d, eye=np.eye(d, dtype=np.float64),
+        nf=deg, d=d, eye=np.eye(d, dtype=dtype),
         b_l=b_l, bd_l=bd_l, b_r=b_r, bd_r=bd_r,
         k_num=k_num, d_dn=d_dn, d_up=d_up,
         site_ops=site_ops, coeffs=coeffs,
@@ -736,13 +698,16 @@ def _wh_mode_ops(degree, n_bar=0.0):
 def build_coupled_mpos(omega, gamma, c, nfs, eig_vals=(0.0, 1.0), tol=None,
                        gamma_up=None, basis='fock', n_bars=None):
     """Build exact SVD-compressed conditional Liouville MPOs for coupled CPTP bosonic baths."""
-    omega = np.asarray(omega, dtype=np.complex128)
-    gamma = np.asarray(gamma, dtype=np.complex128)
-    gamma_up = np.zeros_like(gamma) if gamma_up is None else np.asarray(gamma_up, dtype=np.complex128)
-    c = np.asarray(c, dtype=np.complex128).reshape(-1)
+    numerics = (omega, gamma, c, gamma_up, n_bars)
+    cdtype = np.result_type(1j, *(np.asarray(x) for x in numerics if x is not None))
+    real_dtype = np.empty((), dtype=cdtype).real.dtype
+    omega = np.asarray(omega, dtype=cdtype)
+    gamma = np.asarray(gamma, dtype=cdtype)
+    gamma_up = np.zeros_like(gamma) if gamma_up is None else np.asarray(gamma_up, dtype=cdtype)
+    c = np.asarray(c, dtype=cdtype).reshape(-1)
     m = len(c)
     nfs = [int(nfs)] * m if isinstance(nfs, (int, np.integer)) else [int(x) for x in nfs]
-    nb_arr = np.zeros(m, dtype=np.float64) if n_bars is None else np.asarray(n_bars, dtype=np.float64)
+    nb_arr = np.zeros(m, dtype=real_dtype) if n_bars is None else np.asarray(n_bars, dtype=real_dtype)
     if basis == 'fock':
         ops = [_fock_mode_ops(nf, nb) for nf, nb in zip(nfs, nb_arr)]
     elif basis == 'wh':
@@ -752,7 +717,7 @@ def build_coupled_mpos(omega, gamma, c, nfs, eig_vals=(0.0, 1.0), tol=None,
     s0, s1 = float(eig_vals[0]), float(eig_vals[1])
 
     site_basis = [op['site_ops'] for op in ops]
-    c_blocks = np.zeros((m, m, 4, 4), dtype=np.float64)
+    c_blocks = np.zeros((m, m, 4, 4), dtype=real_dtype)
     for j in range(m):
         cj = ops[j]['coeffs']
         j_diff_bd, j_sum_bd = cj['bdl'] - cj['bdr'], cj['bdl'] + cj['bdr']
@@ -788,11 +753,11 @@ def build_coupled_mpos(omega, gamma, c, nfs, eig_vals=(0.0, 1.0), tol=None,
 
     relative = 4 * m * np.finfo(c_blocks.dtype).eps if tol is None else tol
     cutoff = relative * np.linalg.norm(c_blocks)
-    tail = np.zeros((0, 4 * m), dtype=np.float64)
+    tail = np.zeros((0, 4 * m), dtype=real_dtype)
     transitions = []
     for j in range(m):
         r_prev = tail.shape[0]
-        finish = tail[:, :4] if r_prev > 0 else np.zeros((0, 4), dtype=np.float64)
+        finish = tail[:, :4]
         if j < m - 1:
             row_j = c_blocks[j, j + 1:, :, :].transpose(1, 0, 2).reshape(4, 4 * (m - j - 1))
             block = np.vstack((tail[:, 4:], row_j)) if r_prev > 0 else row_j
@@ -800,23 +765,23 @@ def build_coupled_mpos(omega, gamma, c, nfs, eig_vals=(0.0, 1.0), tol=None,
             keep = int(np.sum(sv > cutoff))
             if keep > 0:
                 u, sv, vh = u[:, :keep], sv[:keep], vh[:keep, :]
-                passed = u[:r_prev, :] if r_prev > 0 else np.zeros((0, keep), dtype=np.float64)
+                passed = u[:r_prev, :]
                 start = u[r_prev:, :]
                 tail = sv[:, None] * vh
             else:
-                passed = np.zeros((r_prev, 0), dtype=np.float64)
-                start = np.zeros((4, 0), dtype=np.float64)
-                tail = np.zeros((0, 4 * (m - j - 1)), dtype=np.float64)
+                passed = np.zeros((r_prev, 0), dtype=real_dtype)
+                start = np.zeros((4, 0), dtype=real_dtype)
+                tail = np.zeros((0, 4 * (m - j - 1)), dtype=real_dtype)
             r_next = tail.shape[0]
         else:
-            passed = np.zeros((r_prev, 0), dtype=np.float64)
-            start = np.zeros((4, 0), dtype=np.float64)
+            passed = np.zeros((r_prev, 0), dtype=real_dtype)
+            start = np.zeros((4, 0), dtype=real_dtype)
             r_next = 0
         transitions.append((r_prev, r_next, start, passed, finish))
 
     mpos, adj_mpos = {}, {}
     for q in (0, 1, 2, 3):
-        dtype = np.float64 if q in (0, 3) else np.complex128
+        dtype = real_dtype if q in (0, 3) else cdtype
         cores, adj_cores = [], []
         for j in range(m):
             r_prev, r_next, start, passed, finish = transitions[j]

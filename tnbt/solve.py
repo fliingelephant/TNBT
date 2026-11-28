@@ -12,6 +12,17 @@ from tnbt.observability import build_observability, exact_constraint
 from tnbt.tn import arm as arm_ops, comb, comb_1ex, comb_pauli
 
 
+def _state_precision(*tensors):
+    """Common real precision of the occupied model, state and observable coordinates."""
+    dtypes = (x.dtype for x in jax.tree.leaves(tensors) if hasattr(x, 'dtype') and x.size)
+    return np.empty((), dtype=jnp.result_type(0., *dtypes)).real.dtype
+
+
+def _promote(tree, precision):
+    """Promote numerical leaves while preserving real Hermitian sectors."""
+    return jax.tree.map(lambda a: jnp.asarray(a, dtype=jnp.result_type(a, precision)), tree)
+
+
 def _guide(run_pass, mode, iterations, cached, targets, arms, backbone, frame):
     """Resolve one source of cut weights before allocating pilot trajectories."""
     if cached is not None:
@@ -64,18 +75,15 @@ def output_schedule(t_max, dt_out, step_fs):
 
 def _unpack_case(case):
     if isinstance(case, dict):
-        raw_h = np.asarray(case['hamiltonian'])
-        hamiltonian = jnp.asarray(raw_h, dtype=jnp.complex128 if np.iscomplexobj(raw_h) else jnp.float64)
-        rho0 = jnp.asarray(case['rho0'], dtype=jnp.complex128)
+        hamiltonian, rho0 = case['hamiltonian'], case['rho0']
         bath_spec = case['bath']
         times = case.get('times', case)
         dt_out, t_max = float(times['dt_out']), float(times['t_max'])
     else:
-        raw_h = np.asarray(case.hamiltonian)
-        hamiltonian = jnp.asarray(raw_h, dtype=jnp.complex128 if np.iscomplexobj(raw_h) else jnp.float64)
-        rho0 = jnp.asarray(case.rho0, dtype=jnp.complex128)
+        hamiltonian, rho0 = case.hamiltonian, case.rho0
         bath_spec = case.bath
         dt_out, t_max = float(case.dt_out), float(case.t_max)
+    hamiltonian, rho0 = jnp.asarray(hamiltonian), jnp.asarray(rho0)
     n_sites = hamiltonian.shape[0]
     if hamiltonian.shape != (n_sites, n_sites) or rho0.shape != (n_sites, n_sites):
         raise ValueError(f'Incompatible shapes: H {hamiltonian.shape}, rho0 {rho0.shape}.')
@@ -136,8 +144,13 @@ def solve(
         raw_baths, shared_bath = bath_mod.normalize_bath(bath_spec, n_sites)
         site_params = [bath_mod.bath_parameters(raw) for raw in raw_baths]
 
+    precision = _state_precision(hamiltonian, rho0, site_params, custom_gates,
+                                 custom_metric, observables, future_metric)
+    hamiltonian = _promote(hamiltonian, precision)
+    rho0 = rho0.astype(jnp.result_type(precision, 0j))
     leg_metrics = bath_mod.metric(
         basis, site_params, shared_bath, degree, n_sites=n_sites, custom_metric=custom_metric,
+        dtype=hamiltonian.real.dtype,
     )
     custom_gates, leg_metrics = bath_mod.prepare_hermitian_gates(custom_gates, leg_metrics, n_sites)
     trace_vecs = [lm.trace_vec for lm in leg_metrics]
@@ -159,7 +172,7 @@ def solve(
         lags = max_lags if adjoint else min(max_lags, max(1, int(round(t_max / step_fs))))
         return comb_1ex.build_future(
             gates_for(adjoint=True) if adjoint else raw_gates_list, leg_metrics, step_backbone, step_fs,
-            observables=observables if adjoint else (rho0,), max_lags=lags, stop_tol=stop_tol,
+            observables=_promote(observables, precision) if adjoint else (rho0,), max_lags=lags, stop_tol=stop_tol,
             dual_arm_rank=dual_arm_rank, dual_back_rank=dual_back_rank, bundle_rank=bundle_rank,
             backbone_bt=backbone_bt, backbone_bundle_rank=backbone_bundle_rank,
             seed=seed, adjoint=adjoint, guide=guide, basis=basis,
@@ -177,7 +190,7 @@ def solve(
     if custom_gates is not None and offsets:
         raise ValueError('custom_gates requires dt_out to be an integer multiple of step_fs.')
     if offsets:
-        offsets_arr = jnp.asarray(offsets)
+        offsets_arr = jnp.asarray(offsets, dtype=hamiltonian.real.dtype)
         if shared_bath and custom_metric is None:
             raw_rows_list = [bath_mod.readout_rows(basis, site_params[0], offsets_arr, degree)] * n_sites
         else:
@@ -198,16 +211,16 @@ def solve(
         | {round(offset / 2, 12) for offset in offsets}
         | {round((step_fs + offset) / 2, 12) for offset in offsets}
     ))
-    rotations = dict(zip(durations, spectral_maps(hamiltonian, jnp.asarray(durations, dtype=jnp.float64))))
+    rotations = dict(zip(durations, spectral_maps(hamiltonian, jnp.asarray(durations, dtype=hamiltonian.real.dtype))))
 
     arms = [
-        arm_ops.product_arm(site_dims[s], leg_metrics[s].init_vec, arm_rank)
+        arm_ops.product_arm(site_dims[s], leg_metrics[s].init_vec, arm_rank, dtype=raw_gates_list[s].real.dtype)
         for s in range(n_sites)
     ]
     arm_dims = [a[0].shape[0] if len(a) > 0 else 1 for a in arms]
     roots = comb_1ex.canonicalize(comb_1ex.matrix_network(rho0), cap=back_rank, exact=back_exact, arm_dims=arm_dims)
     arm_transfers = comb.initial_overlaps(fut, arms)
-    log_taus = [jnp.asarray(0.0, dtype=jnp.float64) for _ in range(n_sites)]
+    log_taus = (0.,) * n_sites
     frame = (comb_1ex.output_frame(roots, log_taus=log_taus) if back_exact is not None
              else comb_1ex.output_frame(roots, arms, trace_vecs))
 
@@ -247,7 +260,7 @@ def solve(
         'shared_bath': shared_bath, 'basis': basis,
         **fut['info'],
     }
-    return info if emit is not None else (np.asarray(times, dtype=np.float64), np.stack(rhos), info)
+    return info if emit is not None else (np.asarray(times), np.stack(rhos), info)
 
 
 # ---------------------------------------------------------------------------
@@ -352,6 +365,7 @@ def solve_manybody(
             basis=bath.get('basis', 'fock'),
             n_bars=bath.get('n_bars'),
         )
+        coupled_forward, coupled_adjoint = arm_ops.coupled_steps(built, step)
         has_bath = True
     elif bath is not None:
         raw_baths, shared_bath = bath_mod.normalize_bath(bath, n_sites)
@@ -360,6 +374,9 @@ def solve_manybody(
     else:
         has_bath = False
 
+    precision = _state_precision(init_roots, mpo_fwd, mpo_adj, observables, future_metric,
+                                 built['mpos'] if is_coupled else site_params, custom_metric)
+    init_roots = _promote(init_roots, precision)
     t_bt_s = time.perf_counter()
     leg_metrics = (tuple(bath_mod.metric(basis, site_params, shared_bath, degree, n_sites=n_sites,
                                          custom_metric=custom_metric)) if has_bath and not is_coupled else ())
@@ -374,10 +391,11 @@ def solve_manybody(
                    k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=n_substeps, seed=seed)
     def run_pass(adjoint, guide):
         mpo = mpo_adj if adjoint else mpo_fwd
-        targets = observables if adjoint else (init_roots,)
+        targets = _promote(observables, precision) if adjoint else (init_roots,)
         if is_coupled:
             return comb_pauli.build_coupled_future(n_sites, mpo, built, step, observables=targets,
-                adjoint=adjoint, guide=guide, arm_krylov_dim=arm_krylov_dim, **options)
+                adjoint=adjoint, guide=guide, arm_krylov_dim=arm_krylov_dim,
+                branch_step=coupled_adjoint if adjoint else coupled_forward, **options)
         return comb_pauli.build_future(n_sites, mpo, site_params, shared_bath, step, degree=degree,
             observables=targets, basis=basis, adjoint_bath=adjoint, guide=guide, custom_metric=custom_metric, **options)
 
@@ -414,7 +432,7 @@ def solve_manybody(
                 arm_support=comb.arm_support(arms), right_trial=right_trial,
             )
             log_taus = comb_pauli.sweep_coupled_arms(
-                roots, arms, arm_transfers, built['mpos'], arm_t_vecs, step,
+                roots, arms, arm_transfers, coupled_forward, arm_t_vecs,
                 arm_rank=arm_rank, branch_rank=a_tcap, krylov_dim=arm_krylov_dim, alpha=alpha_sys,
                 guide=fut, exact=back_exact, global_trace=back_exact is not None)
             roots = comb_pauli.apply_tdvp(
@@ -434,7 +452,7 @@ def solve_manybody(
             gates = tuple(tuple(sg[k] for k in range(sg.shape[0])) for sg in raw_gates_list)
             site_dims = tuple(tuple(g.shape[-1] for g in sg) for sg in gates)
             arms = [
-                arm_ops.product_arm(site_dims[s], leg_metrics[s].init_vec, arm_rank)
+                arm_ops.product_arm(site_dims[s], leg_metrics[s].init_vec, arm_rank, dtype=raw_gates_list[s].real.dtype)
                 for s in range(n_sites)
             ]
         else:
@@ -445,8 +463,8 @@ def solve_manybody(
         overlaps = comb.initial_overlaps(fut, arms)
         arm_transfers = tuple(overlaps) if overlaps is not None else None
         back_tensors, back_heads = back_bundle if back_bundle is not None else (None, None)
-        half_step = jnp.asarray(0.5 * step, dtype=jnp.float64)
-        full_step = jnp.asarray(step, dtype=jnp.float64)
+        half_step = jnp.asarray(0.5 * step, dtype=roots[0].real.dtype)
+        full_step = jnp.asarray(step, dtype=roots[0].real.dtype)
         arm_splits = [arm_ops._split_exact_arg(ex) for ex in arm_exacts]
         arm_exact_modes = tuple(m for m, _ in arm_splits)
         arm_exact_vecs = tuple(v for _, v in arm_splits)
@@ -467,8 +485,8 @@ def solve_manybody(
         if index:
             roots, arms, arm_transfers, frame = advance(roots, arms, arm_transfers, right_trial=index > 1)
         t = index * step
-        tr = float(comb_pauli.trace_frame(frame))
-        values = jax.tree.map(np.asarray, observe(frame))
+        tr, values = jax.device_get((comb_pauli.trace_frame(frame), observe(frame)))
+        tr = float(tr)
         width = max(r.shape[-1] for r in roots)
         times.append(t)
         traces.append(tr)
@@ -492,4 +510,4 @@ def solve_manybody(
     if is_coupled:
         info['mpo_bonds'] = built['mpo_bonds']
         info['dims'] = built['dims']
-    return np.asarray(times, dtype=np.float64), readouts, info
+    return np.asarray(times, dtype=float), readouts, info

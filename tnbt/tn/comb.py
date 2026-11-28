@@ -1,7 +1,7 @@
 """Canonical comb geometry and physical sample marginals."""
 
 from dataclasses import dataclass, field
-from functools import partial
+from functools import lru_cache, partial
 import itertools
 import math
 
@@ -25,36 +25,6 @@ def arm_support(arms):
     )
 
 
-def sector_dimensions(arm_widths, total, cap):
-    """Physical cut dimensions from local widths and excitation multiplicities.
-
-    prefix[i] and suffix[i] have the same keys, the charge accumulated before
-    site i. Dimensions larger than the budget saturate at cap+1.
-    """
-    charges = tuple(itertools.product(*(range(k + 1) for k in total)))
-    limit = cap + 1
-
-    def sides(widths):
-        product = 1
-        result = []
-        for length, width in enumerate((1, *widths)):
-            raw = product * width
-            product = min(limit, raw) if isinstance(raw, int) else jnp.minimum(limit, raw)
-            sizes = {}
-            for q in charges:
-                multiplicity = min(limit, math.prod(math.comb(length, k) for k in q))
-                raw = multiplicity * product
-                sizes[q] = min(limit, raw) if isinstance(raw, int) else jnp.minimum(limit, raw)
-            result.append(sizes)
-        return result
-
-    prefix = sides(arm_widths)
-    reverse = sides(tuple(reversed(arm_widths)))
-    suffix = [{q: cut[tuple(m-k for m, k in zip(total, q))] for q in charges}
-              for cut in reversed(reverse)]
-    return prefix, suffix
-
-
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True)
 class PhysicalSide:
@@ -66,32 +36,66 @@ class PhysicalSide:
     static_size: int = field(default=0, metadata={'static': True})
 
 
-@partial(jax.jit, static_argnames=('widths', 'total', 'cap', 'local_dim'))
+@lru_cache(maxsize=128)
+def _side_layout(widths, total, cap, local_dim, masked, reverse):
+    """Combinatorial dimensions and the cuts whose size depends on the bath support."""
+    charges = tuple(itertools.product(*(range(m + 1) for m in total)))
+    measured = [tuple(m - k for m, k in zip(total, q)) if reverse else q for q in charges]
+    limit = cap + 1
+    lower = upper = 1
+    cuts, fixed, variable = [], [], []
+    for depth, width in enumerate((1, *widths)):
+        if depth:
+            upper = min(limit, upper * local_dim * width)
+            lower = min(limit, lower * local_dim) if masked else upper
+        multiplicities = [min(limit, math.prod(math.comb(depth, k) for k in q)) for q in measured]
+        possible = {q: min(limit, upper * mult) for q, mult in zip(charges, multiplicities)
+                    if 0 < lower * mult <= cap}
+        cuts.append(possible)
+        # Every candidate cut needs its own count and the size of its parent sectors.
+        fixed.append({q: np.int64(min(limit, upper * mult)) for q, mult in zip(charges, multiplicities)})
+        for q, mult in zip(charges, multiplicities):
+            if min(limit, lower * mult) != min(limit, upper * mult):
+                variable.append((depth, q, mult))
+    return tuple(cuts), tuple(fixed), tuple(variable)
+
+
+@partial(jax.jit, static_argnames=('requests', 'cap', 'local_dim'))
+def _support_counts(masks, requests, cap, local_dim):
+    """Sizes of all variable cut sectors from one saturated prefix product."""
+    widths = jnp.stack([local_dim * jnp.count_nonzero(mask) if mask.size > 1 else local_dim
+                        for mask in masks])
+    def extend(product, width):
+        product = jnp.minimum(cap + 1, product * width)
+        return product, product
+
+    _, products = jax.lax.scan(extend, jnp.asarray(1, dtype=widths.dtype), widths)
+    depths, multiplicities = zip(*requests)
+    counts = jnp.minimum(cap + 1, products[np.asarray(depths) - 1] * np.asarray(multiplicities))
+    return tuple(counts)
+
+
 def physical_sides(widths, masks, total, cap, local_dim=1):
-    """Bind physical prefix and suffix frames which can fit the requested budget."""
-    upper = tuple(local_dim * width for width in widths)
-    lower = tuple(local_dim if masks is not None else val for val in upper)
-    actual = (upper if masks is None else tuple(
-        local_dim if width == 1 else local_dim * jnp.count_nonzero(mask)
-        for width, mask in zip(widths, masks)))
-    bounds = [sector_dimensions(ws, total, cap) for ws in (lower, upper, actual)]
-    sites = []
-    for i in range(len(widths)):
-        orders = []
-        for side, end, start in ((0, i+1, i), (1, i, i+1)):
-            least, most, count = (bound[side][end] for bound in bounds)
-            previous = bounds[2][side][start]
-            groups = {}
-            for q, size in least.items():
-                if 0 < size <= cap:
-                    groups[q] = PhysicalSide(
-                        jnp.asarray(count[q]), jax.tree.map(jnp.asarray, previous),
-                        None if masks is None else masks[i], most[q] <= cap,
-                        most[q] if masks is None and most[q] <= cap else 0,
-                    )
-            orders.append(groups)
-        sites.append(tuple(orders))
-    return tuple(sites)
+    """Bind both physical cut frames from shared prefix and suffix dimensions."""
+    orders = []
+    for reverse in (False, True):
+        sizes = widths[::-1] if reverse else widths
+        cuts, fixed, variable = _side_layout(sizes, total, cap, local_dim, masks is not None, reverse)
+        dimensions = [row.copy() for row in fixed]
+        if variable:
+            supports = masks[::-1] if reverse else masks
+            requests = tuple((depth, mult) for depth, q, mult in variable)
+            counts = _support_counts(supports[:variable[-1][0]], requests, cap, local_dim)
+            for (depth, q, _), count in zip(variable, counts):
+                dimensions[depth][q] = count
+        groups = []
+        for i, eligible in enumerate(cuts[1:]):
+            mask = None if masks is None else masks[len(widths) - i - 1 if reverse else i]
+            groups.append({q: PhysicalSide(dimensions[i + 1][q], dimensions[i], mask, maximum <= cap,
+                                           maximum if masks is None and maximum <= cap else 0)
+                           for q, maximum in eligible.items()})
+        orders.append(groups[::-1] if reverse else groups)
+    return tuple(zip(*orders))
 
 
 def physical_frame(matrix, mask, space, cap, factor):
@@ -107,8 +111,10 @@ def physical_frame(matrix, mask, space, cap, factor):
     def complete():
         if space.static_size == matrix.shape[1]:
             return matrix, jnp.eye(matrix.shape[1], dtype=matrix.dtype)
-        indices = jnp.nonzero(mask, size=size, fill_value=0)[0]
-        live = jnp.arange(size) < jnp.count_nonzero(mask)
+        # Positive priorities enumerate supported coordinates in their original order.
+        priority = jnp.where(mask, mask.size - jnp.arange(mask.size, dtype=jnp.int32), 0)
+        values, indices = jax.lax.top_k(priority, size)
+        live = values > 0
         return matrix[:, indices] * live, jax.nn.one_hot(indices, matrix.shape[1], dtype=matrix.dtype) * live[:, None]
 
     if space.certain:
@@ -130,7 +136,7 @@ def hopping_mpo_factors(h, tol=None):
     """Exact SVD-compressed upper-triangular hopping factors `(r_prev, r_next, start, passed, finish)`."""
     n = h.shape[0]
     rtol = n * np.finfo(h.dtype).eps if tol is None else tol
-    cutoff = rtol * np.linalg.norm(h)
+    cutoff = rtol * np.linalg.norm(np.triu(h, 1))
     tail = np.zeros((0, n), dtype=h.dtype)
     factors = []
     for s in range(n):
@@ -157,6 +163,38 @@ def hopping_mpo_factors(h, tol=None):
             r_next = 0
         factors.append((r_prev, r_next, start, passed, finish))
     return factors
+
+
+def prefixes(matrices, reverse=False):
+    """Boundary vectors before each ordered local transfer."""
+    boundary = jnp.eye(1, matrices.shape[1], dtype=matrices.dtype)[0]
+    _, envs = jax.lax.scan(lambda v, a: (v @ a, v), boundary, matrices, reverse=reverse)
+    return envs
+
+
+def coherences(start, transfer, end):
+    """Strict upper triangle with entries start[i] T[i+1] ... T[j-1] end[j].
+
+    Adjacent intervals contribute one rectangular block for pairs crossing
+    their common bond. Each output pair is formed exactly once.
+    """
+    n = start.shape[0]
+    starts, ends = start[:, None, :], end[:, :, None]
+    blocks = jnp.zeros((n, 1, 1), start.dtype)
+    while blocks.shape[0] > 1:
+        if blocks.shape[0] % 2:
+            # The final interval has no sites to its right.
+            transfer, starts, ends, blocks = (
+                jnp.pad(a, ((0, 1), (0, 0), (0, 0))) for a in (transfer, starts, ends, blocks))
+        left, right = slice(None, None, 2), slice(1, None, 2)
+        cross = starts[left] @ ends[right]
+        upper = jnp.concatenate((blocks[left], cross), axis=2)
+        lower = jnp.concatenate((jnp.zeros_like(cross), blocks[right]), axis=2)
+        blocks = jnp.concatenate((upper, lower), axis=1)
+        starts = jnp.concatenate((starts[left] @ transfer[right], starts[right]), axis=1)
+        ends = jnp.concatenate((ends[left], transfer[left] @ ends[right]), axis=2)
+        transfer = transfer[left] @ transfer[right]
+    return blocks[0, :n, :n]
 
 
 def canonicalize(roots, split_right, split_left, absorb_left, absorb_right, *, arm_dims=None):
@@ -186,7 +224,8 @@ def initial_overlaps(guide, arms):
     """Overlap each sample arm with the guide's backbone coordinates."""
     if guide is None or guide['back_bundle'] is None:
         return None
-    return [arm.bundle_overlap(basis, None if arms is None else arms[i])
+    dtype = jax.tree.leaves(guide['back_bundle'])[0].real.dtype
+    return [arm.bundle_overlap(basis, None if arms is None else arms[i], dtype=dtype)
             for i, basis in enumerate(guide['back_arm_bases'])]
 
 
@@ -202,22 +241,26 @@ def vacuum_frames(metrics, counts, adjoint):
     return frames
 
 
-def memory_weight(arms, grams, frames):
-    """Mass of the arm marginals outside the product vacuum.
+@jax.jit
+def _arm_memory(chain, gram, frame):
+    """Mass of one arm marginal outside its product vacuum.
 
-    For vacuum overlap v and B = I − vvᴴ, B = B² + ||vacuum_perp||² vvᴴ.
-    Contract the two residuals directly, using quadratic work in the arm width.
+    For the projected vacuum v and B = I − vvᴴ, B = B² + ||vacuum_perp||² vvᴴ.
+    Contract both terms without subtracting nearly equal scalar weights.
     """
-    weight = 0.
-    for chain, gram, (state, transform) in zip(arms, grams, frames):
-        if len(chain):
-            v, residual2 = arm.project_product(chain, state, transform)
-            g = gram[:v.size, :v.size]
-            gv = g @ v
-            b = jnp.eye(v.size, dtype=g.dtype) - jnp.outer(v, v.conj())
-            gb = g - jnp.outer(gv, v.conj())
-            weight += jnp.vdot(b, gb).real + residual2 * jnp.vdot(v, gv).real
-    return weight
+    v, residual2 = arm.project_product(chain, *frame)
+    g = gram[:v.size, :v.size]
+    gv = g @ v
+    b = jnp.eye(v.size, dtype=g.dtype) - jnp.outer(v, v.conj())
+    gb = g - jnp.outer(gv, v.conj())
+    return jnp.vdot(b, gb).real + residual2 * jnp.vdot(v, gv).real
+
+
+def memory_weight(arms, grams, frames):
+    """Sum local memory weights, reusing each arm layout's compiled contraction."""
+    mass = [_arm_memory(chain, gram, frame) for chain, gram, frame in zip(arms, grams, frames)
+            if len(chain)]
+    return jnp.sum(jnp.stack(mass)) if mass else 0.
 
 
 @partial(jax.jit, static_argnames=('reverse',))

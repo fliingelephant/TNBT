@@ -1,6 +1,7 @@
 """First-principles tests for unified `solve_manybody` on `comb_pauli` vs exact 4^N, Dicke, and Fock oracles."""
 import math
 
+import jax
 import numpy as np
 import scipy.sparse as sp
 from scipy.linalg import expm
@@ -8,6 +9,60 @@ from scipy.sparse.linalg import expm_multiply
 
 from tnbt import bath, solve, solve_manybody
 from tnbt.tn import comb_1ex, comb_pauli
+
+
+def test_repeated_full_pauli_solve_reuses_pilot_executables():
+    n = 2
+    generator = comb_pauli.build_ising_mpo(n, .02, .01)
+    adjoint = comb_pauli.build_ising_mpo(n, .02, .01, adjoint=True)
+    state = comb_pauli.all_polarized_roots(n)
+    settings = dict(bath=dict(freq=[180.], rate=[12.], hr=[.08], temp=[77.]),
+                    observables=[comb_pauli.sum_sz_roots(n)], degree=2,
+                    arm_rank=2, back_rank=2, dual_arm_rank=2, dual_back_rank=2,
+                    bundle_rank=2, backbone_bundle_rank=2, max_lags=1, stop_tol=0.)
+    solve_manybody(generator, adjoint, state, 2., 2., **settings)
+    compiled = []
+
+    def record(event, seconds, **details):
+        if event.endswith('backend_compile_duration'):
+            compiled.append(details['fun_name'])
+
+    jax.monitoring.register_event_duration_secs_listener(record)
+    try:
+        solve_manybody(generator, adjoint, state, 2., 2., **settings)
+    finally:
+        jax.monitoring.unregister_event_duration_listener(record)
+    assert not compiled
+
+
+def test_pauli_tdvp_promotes_the_state_and_preserves_readout_precision():
+    h = np.array([[40., 60.j], [-60.j, -25.]], dtype=np.complex64)
+    rho = np.diag(np.array([1., 0.], dtype=np.float32))
+    roots = comb_pauli.single_exciton_roots(rho)
+    assert all(r.dtype == np.float32 for r in roots)
+    dt = 3.
+    u = expm(-1j * h.astype(np.complex128) * bath.CM_TO_RAD_FS * dt)
+    for real, complex_ in ((np.float32, np.complex64), (np.float64, np.complex128)):
+        mpo = comb_pauli.build_exciton_mpo(h.astype(complex_))
+        assert all(w.dtype == real for w in mpo)
+        evolved = comb_pauli.apply_tdvp(roots, mpo, dt, 0, cap=16)
+        assert all(r.dtype == real for r in evolved)
+        trace, density = comb_pauli.observe_single_exciton(comb_pauli.vacuum_frame(evolved))
+        assert trace.dtype == real and density.dtype == complex_
+        # Both runs start from Pauli coefficients stored in single precision.
+        np.testing.assert_allclose(density, u @ rho @ u.conj().T, atol=10 * np.finfo(rho.dtype).eps)
+
+
+def test_hopping_channel_rank_is_independent_of_diagonal_site_energies():
+    from tnbt.tn import comb
+
+    h = np.array([[0., 1., .5], [1., 0., .25], [.5, .25, 0.]])
+    reference = comb.hopping_mpo_factors(h, tol=.02)
+    shifted = comb.hopping_mpo_factors(h + np.diag([400., -150., 230.]), tol=.02)
+    assert reference[0][1] == 1
+    for site, changed in zip(reference, shifted):
+        for a, b in zip(site, changed):
+            np.testing.assert_array_equal(a, b)
 
 
 def _kron_list(mats):

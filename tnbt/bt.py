@@ -70,22 +70,23 @@ def qr(matrix):
 
 
 def _svd_right_jw(matrix, rank):
-    """Exact rank-capped right-orthonormal SVD on GPU via Householder QR + Jordan-Wielandt eigh."""
+    """Right SVD factors (M V, singular values, Vᴴ) from a Jordan–Wielandt eigensolve."""
     rows, columns = matrix.shape
     tall = rows >= columns
     if tall:
-        q_red, r_sq = qr(matrix)
+        r_sq = qr(matrix)[1] if rows > columns else matrix
     else:
         q_red, r_t = qr(matrix.T.conj())
         r_sq = r_t.T.conj()
     k = r_sq.shape[0]
     z = jnp.zeros((k, k), dtype=r_sq.dtype)
     h_jw = jnp.block([[z, r_sq.T.conj()], [r_sq, z]])
-    _, evecs = jnp.linalg.eigh(h_jw)
+    eigenvalues, evecs = jnp.linalg.eigh(h_jw)
+    singular = jnp.maximum(eigenvalues[::-1][:rank], 0)
     v_orth, _ = qr(evecs[:k, ::-1][:, :rank])
     if tall:
-        return q_red @ (r_sq @ v_orth), v_orth.T.conj()
-    return r_sq @ v_orth, v_orth.T.conj() @ q_red.T.conj()
+        return matrix @ v_orth, singular, v_orth.T.conj()
+    return r_sq @ v_orth, singular, v_orth.T.conj() @ q_red.T.conj()
 
 
 def svd_right(matrix, cap=math.inf):
@@ -100,7 +101,8 @@ def svd_right(matrix, cap=math.inf):
         q, r = qr(matrix.T.conj())
         return r.T.conj(), q.T.conj()
     if jax.default_backend() != 'cpu':
-        return _svd_right_jw(matrix, rank)
+        left, _, right = _svd_right_jw(matrix, rank)
+        return left, right
     alg = lax.linalg.SvdAlgorithm.QR
     small, large = min(rows, columns), max(rows, columns)
     complex_input = jnp.iscomplexobj(matrix)
@@ -140,15 +142,7 @@ def _weighted_frame(active, weight, kept):
     if seen.shape[1] == 0:
         return leading_left(active, kept)[0]
     bound = jnp.linalg.norm(jnp.abs(active) @ jnp.abs(weight).T)
-    if seen.shape[1] > 2 * seen.shape[0]:
-        _, r_seen = qr(seen.conj().T)
-        svd_in = r_seen.conj().T
-    else:
-        svd_in = seen
-    if jax.default_backend() == 'cpu':
-        u_obs, s_obs, _ = lax.linalg.svd(svd_in, full_matrices=False, algorithm=lax.linalg.SvdAlgorithm.QR)
-    else:
-        u_obs, s_obs, _ = lax.linalg.svd(svd_in, full_matrices=False)
+    u_obs, s_obs = leading_left(seen, kept)
     tol = max(active.shape[1], *seen.shape) * jnp.finfo(active.dtype).eps * jnp.maximum(s_obs[0], bound)
     obs_mask = s_obs > tol
 
@@ -269,7 +263,7 @@ def _cut_multiple(matrix, exact, cap, weight):
     """Pin the independent row space. Solve the weighted problem in its complement."""
     rows, cols = matrix.shape
     normalized, _ = unit_norm(exact)
-    _, sv, vh = lax.linalg.svd(normalized, full_matrices=False)
+    vh, sv = _thin_right_svd(normalized, min(normalized.shape))
     supported = sv > max(exact.shape) * jnp.finfo(matrix.dtype).eps * sv[0]
     rank = jnp.sum(supported)
     if len(sv) > cap:
@@ -541,8 +535,8 @@ def _thin_right_svd(x_mat, rank):
         x_mat = jnp.pad(x_mat, ((0, rank - rows), (0, 0)))
         rows = rank
     if jax.default_backend() != 'cpu':
-        left, right = _svd_right_jw(x_mat, rank)
-        return right, jnp.linalg.norm(left, axis=0)
+        _, singular, right = _svd_right_jw(x_mat, rank)
+        return right, singular
     alg = lax.linalg.SvdAlgorithm.QR
     if rows > 2 * cols:
         _, r_mat = qr(x_mat)

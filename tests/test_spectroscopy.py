@@ -2,12 +2,72 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from tnbt import LocalMetric, bath, isotropic_2des, linear_absorption, solve_2des, spectrum_2des
 from tnbt.tn import arm as arm_ops, comb_multi
 from tnbt import spectroscopy
 
 jax.config.update('jax_enable_x64', True)
+
+
+@pytest.mark.parametrize('basis', ['bargmann', 'wh', 'fock'])
+def test_zero_delay_optical_identities(basis):
+    """At zero wait R4 is one uninterrupted coherence; at zero optical delays the wait is positive."""
+    h = np.array([[80., 75.], [75., -45.]])
+    mu = np.array([.8, -.45])
+    b = dict(freq=[145.], rate=[0.], hr=[.09], temp=[293.])
+    _, _, _, r, _ = solve_2des(h, b, mu, 2, 2, 2, 3., basis=basis, degree=2,
+                                arm_rank=6, back_rank=12, observability='trace_only', krylov_dim=8)
+    np.testing.assert_allclose(r['R2'][:, 0, 0], r['R2'][0, 0, :].conj(), atol=1e-10, rtol=0)
+    # Adjacent entries on the same anti-diagonal have the same t1 + t3.
+    np.testing.assert_allclose(r['R4'][1:, 0, :-1], r['R4'][:-1, 0, 1:], atol=1e-10, rtol=0)
+    a = mu @ mu
+    eig = np.linalg.eigvalsh(a * np.eye(len(mu)) + np.outer(mu, mu) - 2 * np.diag(mu**2))
+    se, esa = r['R1'][0, :, 0], r['R3'][0, :, 0]
+    np.testing.assert_allclose([se.imag, esa.imag], 0, atol=1e-10)
+    assert np.all((se.real >= -1e-10) & (se.real <= a*a + 1e-10))
+    assert np.all((esa.real >= -a*eig[-1] - 1e-10) & (esa.real <= -a*eig[0] + 1e-10))
+    # SE + ESA measures the diagonal operator 2 diag(mu²) - a I in the waiting state.
+    lo, hi = a * (2 * np.array([min(mu**2), max(mu**2)]) - a)
+    assert np.all(((se + esa).real >= lo - 1e-10) & ((se + esa).real <= hi + 1e-10))
+
+
+@pytest.mark.parametrize('basis', ['bargmann', 'wh', 'fock'])
+@pytest.mark.parametrize('n_ex', [1, 2])
+def test_population_trace_through_truncated_backbone(basis, n_ex):
+    h = np.array([[0., 90., -20.], [90., -75., 60.], [-20., 60., 45.]])
+    b = dict(freq=[110., 260.], rate=[0., 23.], hr=[.12, .17], temp=[293., 293.])
+    prep = comb_multi.prepare_propagator(h, b, 4., degree=2, basis=basis)
+    roots = comb_multi.vacuum_network(3)
+    for mu in (np.array([1., .4j, -.7]), np.array([.5j, .9, .3]))[:n_ex]:
+        roots = comb_multi.kick_ket(comb_multi.kick_bra(roots, mu), mu)
+    bra = comb_multi.identity_network(3, n_ex)
+    primal, dual = prep['boundaries']
+    samples = comb_multi.evolve_state(roots, primal, h, b, 4, 4., arm_rank=3, back_rank=1,
+                                      exact='auto', prebuilt=prep, save_steps=range(5))
+    traces = [comb_multi.comb_inner(bra, dual, *x, pair_mats=prep['pair_mats'], log_scales=prep['log_scales'])
+              for x in samples.values()]
+    np.testing.assert_allclose(traces, traces[0], rtol=2e-11, atol=2e-11)
+
+
+def test_pulse_seed_above_retained_rank_is_admitted_losslessly():
+    mu, nu = np.array([1., .2j, -.5, .3]), np.array([.1j, .7, .2, -.8j])
+    vacuum = comb_multi.vacuum_network(4)
+    roots = comb_multi.kick_ket(comb_multi.kick_ket(vacuum, mu), nu)
+    h = np.zeros((4, 4))
+    prep = comb_multi.prepare_propagator(h, None, 2.)
+    arms, dual = prep['boundaries']
+    for packed in (False, True):
+        r, a = comb_multi.stack_states([(roots, arms)] * 2, back_rank=1) if packed else (roots, arms)
+        r0, a0 = comb_multi.evolve_state(r, a, h, None, 1, 2., batched=packed, arm_rank=1,
+                                         back_rank=1, save_steps=[0], prebuilt=prep)[0]
+        if packed:
+            r0, a0 = jax.tree.map(lambda v: v[0], (r0, a0))
+        for i, j in zip(*np.triu_indices(4, k=1)):
+            reader = comb_multi.kick_ket(comb_multi.kick_ket(vacuum, np.eye(4)[i]), np.eye(4)[j])
+            amplitude = comb_multi.comb_inner(reader, dual, r0, a0)
+            np.testing.assert_allclose(amplitude, mu[i] * nu[j] + mu[j] * nu[i], atol=2e-13, rtol=0)
 
 
 def _fock_oracle_3site(h, bath_spec, dipoles, t1_grid, t2_grid, t3_grid, n_fock=7):
@@ -315,14 +375,14 @@ def test_spectroscopy_wh_amplitude_monomer_complex_h_and_dark_state_cbe():
     _, c_cx, _ = linear_absorption(h_cx, b_zero, np.array([1.0, 0.0]), 5, 3.0, frame_freq=0.0, observability='trace_only', degree=2)
     assert abs(c_cx[-1] - np.cos(170.0 * bath.CM_TO_RAD_FS * 15.0)) < 1e-8
 
-    # 4. 3-site dark state interference in multi-exciton CBE right-hop factor
+    # 4. Destructive interference in the right hopping channel of the three-site dark state.
     h3 = np.array([[0.0, 100.0, 100.0], [100.0, 0.0, 0.0], [100.0, 0.0, 0.0]])
     mpo3 = comb_multi.build_mpo(h3)
     psi_d = comb_multi.kick_ket(comb_multi.vacuum_network(3), np.array([0.0, 1.0, -1.0]) / np.sqrt(2.0), create=True)
     psi_d = comb_multi.canonicalize(comb_multi.ensure_sectors(psi_d))
     rk2 = comb_multi._update_right_env({}, psi_d[2], mpo3[2], 0)
-    f_r = comb_multi._right_hop_factor_leg(psi_d[1], mpo3[1], rk2, (1, 0), (0, 0), 2, 0)
-    assert f_r is None or float(jnp.linalg.norm(f_r)) < 1e-13
+    right = comb_multi._right_hop_leg(psi_d[1], mpo3[1], rk2, (1, 0), (0, 0), 2, 0)
+    assert right is None or float(jnp.linalg.norm(right)) < 1e-13
 
     # 5. spectrum_2des handles dt1 != dt3 and single probe time len(t3) == 1
     t1 = np.arange(8, dtype=np.float64) * 2.0

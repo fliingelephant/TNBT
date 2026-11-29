@@ -533,7 +533,7 @@ def _split_left_impl(b, cap=math.inf, *, exact='e0', weight=None, trim_tol=0.0, 
         viable = arm & (jnp.arange(b_r) < full.parents[()])
         mask = jnp.broadcast_to(viable, b.shape[1:]).ravel()
     left, right = comb.physical_frame(mat, mask, full, budget, lambda:
-        bt.cut(mat, cap, exact=exact, weight=weight, trim_tol=trim_tol, active=True))
+        bt._cut(mat, cap, exact=exact, weight=weight, trim_tol=trim_tol, active=True))
     return left, right.reshape(right.shape[0], 4, a_s, b_r)
 
 
@@ -936,8 +936,7 @@ def _backbone_left_factor_step(left_factor, site_core):
     _, _, d_p, p_arm, b_r = site_core.shape
     moved = jnp.einsum('tab,tbpur->tapur', left_factor, site_core).reshape(terms, r_l * d_p * p_arm, b_r)
     _, c_next = jax.vmap(bt.qr)(moved)
-    sc = jnp.linalg.norm(c_next)
-    return jnp.where(sc > 0.0, c_next / jnp.where(sc > 0.0, sc, 1.0), c_next)
+    return bt.unit_factors(c_next)
 
 
 @partial(jax.jit, static_argnames=('cap', 'exact'))
@@ -1094,6 +1093,7 @@ def build_future(
     with_backbone = backbone_bt and n_sites > 1
 
     sub_half, sub_full = strang_substeps(n_substeps, has_bath=has_bath)
+    comb.validate_guide(guide)
     g_bundles = guide['bundles'] if guide is not None else None
     g_back = guide['back_bundle'] if guide is not None else None
     g_back_arm_bases = guide.get('back_arm_bases') if guide is not None else None
@@ -1196,6 +1196,7 @@ def build_coupled_future(
     sub_half, sub_full = strang_substeps(n_substeps, has_bath=True)
     with_back_bt = backbone_bt and n_sites > 1
 
+    comb.validate_guide(guide)
     g_back = guide['back_bundle'] if guide is not None else None
 
     states, active_idx = [], []

@@ -38,6 +38,7 @@ keil_ma_crosspeak.csv contains the signed lower cross-peak for all 219 archived 
 keil_b850_anisotropy.csv contains 648 rows, with four frequency pairs at each common AP/CP delay. Columns give the raw signed AP and CP, their denominator, and (AP-g*CP)/(AP+2*g*CP). The first reduction uses g=1. A second column gives the sensitivity g=(0.5/0.6)^2 at 80 K based on energy labels and equal scaling of the four optical fields. This gain has no independent detector calibration. The 80 K CP header repeats AP settings despite the CP directory label. Exclude points where denominator uncertainty dominates. Use the published Fig. S6 as a comparator. Keep AP and CP on a shared relative scale.
 
 Legacy diagnostic table
+1NKZ_BChl.pdb retains the biological assembly transforms and BCL Mg, NB and ND atom records from PDB 1NKZ. These are the inputs used by the legacy geometry builder. Structure source: https://doi.org/10.2210/pdb1NKZ/pdb
 legacy_50_modes.csv is only the original isolated-BChl-a frequency/HR list used in the legacy model. It is a separate hypothesis from the Cupellini bath tables. Data come from code/input/LH2-specden.dat supplied with Runeson's 24-site implementation. Its second column was divided by 1000 as in the authors' program. Sum S = 0.303. Sum S*nu = 217.6609 cm^-1.
 https://doi.org/10.1063/1.3518685
 https://doi.org/10.1063/5.0093828

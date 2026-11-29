@@ -285,3 +285,132 @@ def test_gaussian_arm_preserves_a_small_component_of_the_constrained_action():
     updated, _, _, log_scale = comb_1ex.update_arm(root, arm, gates, 2, exact='e0')
     np.testing.assert_allclose(updated[0, 0][:, 0, :] * jnp.exp(log_scale),
                                center[:, 0, :], rtol=8 * np.finfo(float).eps, atol=0)
+
+
+def test_complex_bond_generator_matches_dense_ket_and_bra_action():
+    """Rectangular blocks, complex hopping phases, and spectator charges share one packed action."""
+    from scipy.linalg import expm
+
+    rng = np.random.default_rng(49)
+    charges = ((0, 0), (0, 1), (1, 0))
+    shapes = ((2, 2), (2, 1), (1, 3))
+    n = sum(l * r for l, r in shapes)
+    stops = np.cumsum([0, *(l * r for l, r in shapes)])
+    slices = [slice(stops[i], stops[i+1]) for i in range(len(charges))]
+    state = {q: rng.normal(size=s) + 1j*rng.normal(size=s) for q, s in zip(charges, shapes)}
+    dense = np.zeros((n, n), dtype=complex)
+    envs = []
+    for leg, sign in ((0, 1), (1, -1)):
+        left, right = {}, {}
+        for i, (q, (l, r)) in enumerate(zip(charges, shapes)):
+            a, b = rng.normal(size=(l, l)), rng.normal(size=(r, r))
+            a, b = a+a.T, b+b.T
+            left[3, q, q], right[0, q, q] = a[:, None, :], b[:, None, :]
+            dense[slices[i], slices[i]] += sign * (np.kron(a, np.eye(r)) + np.kron(np.eye(l), b))
+            for j in range(i):
+                p = charges[j]
+                if q[1-leg] != p[1-leg]:
+                    continue
+                m, k = shapes[j]
+                a = rng.normal(size=(l, 2, m)) + 1j*rng.normal(size=(l, 2, m))
+                b = rng.normal(size=(r, 2, k)) + 1j*rng.normal(size=(r, 2, k))
+                left[1, q, p], right[1, q, p] = a, b
+                left[2, p, q], right[2, p, q] = a.conj().transpose(2,1,0), b.conj().transpose(2,1,0)
+                term = sign * sum(np.kron(a[:, u], b[:, u]) for u in range(2))
+                dense[slices[i], slices[j]] += term
+                dense[slices[j], slices[i]] += term.conj().T
+        envs.append((left, right))
+    (lk, rk), (lb, rb) = envs
+    out = comb_multi._evolve_bond(state, lk, lb, rk, rb, .08, krylov_dim=n, use_ket=True, use_bra=True)
+    flat = np.concatenate([state[k].ravel() for k in charges])
+    np.testing.assert_allclose(np.concatenate([out[k].ravel() for k in charges]),
+                               expm(-.08j*dense) @ flat, atol=2e-13, rtol=0)
+
+
+def test_constrained_bond_evolves_the_full_projected_velocity():
+    from scipy.linalg import expm
+
+    q = (1, 1)
+    h = np.array([[0., 1j], [-1j, 2.]])
+    rho = np.array([[1., .3], [-.2j, -.1]])
+    left = np.array([1., 0.])
+    right = np.array([1., 1j]) / np.sqrt(2)
+    trace = np.outer(left, right).ravel()
+    project = np.eye(4) - np.outer(trace.conj(), trace)
+    result = comb_multi._evolve_bond({q: rho}, {(3, q, q): h[:, None, :]}, {}, {}, {}, .4,
+                                     ({q: left}, None, {q: right}), krylov_dim=4,
+                                     use_ket=True, use_bra=True)[q]
+    reference = expm(-.4j * project @ np.kron(h, np.eye(2))) @ rho.ravel()
+    np.testing.assert_allclose(result.ravel(), reference, rtol=0, atol=2e-14)
+    np.testing.assert_allclose(trace @ result.ravel(), trace @ rho.ravel(), rtol=0, atol=2e-14)
+
+
+def test_sector_cut_preserves_given_complex_functional():
+    rng = np.random.default_rng(96)
+    q0, q1 = (0, 0), (1, 0)
+    blocks = {(q0, q0): rng.normal(size=(4, 2, 2)) + 1j*rng.normal(size=(4, 2, 2)),
+              (q0, q1): rng.normal(size=(4, 2, 3)) + 1j*rng.normal(size=(4, 2, 3))}
+    trace = rng.normal(size=10) + 1j*rng.normal(size=10)
+    weight = rng.normal(size=(3, 10)) + 1j*rng.normal(size=(3, 10))
+    left, right = comb_multi.split_left(blocks, {q0: weight}, None, {q0: trace}, cap=2)
+    matrix = np.concatenate([v.reshape(4, -1) for v in blocks.values()], axis=1)
+    rows = np.concatenate([v.reshape(2, -1) for v in right.values()], axis=1)
+    np.testing.assert_allclose(np.asarray(left[q0]) @ rows @ trace, matrix @ trace, atol=1e-12, rtol=0)
+
+
+def test_charge_batched_cbe_matches_dense_residual_and_zero_padding():
+    from tnbt.evolve import tdvp
+
+    rng = np.random.default_rng(63)
+    def draw(shape):
+        return rng.normal(size=shape) + 1j*rng.normal(size=shape)
+
+    q, _ = np.linalg.qr(draw((9, 2)))
+    state = np.pad(q, ((0, 0), (0, 3)))
+    direct, left, right = draw((9, 5)), draw((2, 9, 4)), draw((2, 4, 6))
+    stream = tdvp.gaussian_probes(jnp.array([19], dtype=jnp.uint32), 24, 7, jnp.complex128)
+
+    def projector(state, direct, left, right):
+        f = comb_multi._grow_cbe(state[None], direct[None], left[None], right[None],
+                                 jnp.array([True]), True, stream, capacity=5)[0]
+        return np.asarray(f @ f.conj().T)
+
+    cand = np.concatenate((direct, *(l @ r for l, r in zip(left, right))), axis=1)
+    residual = cand - q @ (q.conj().T @ cand)
+    u = np.linalg.svd(residual, full_matrices=False)[0][:, :3]
+    expected = q @ q.conj().T + u @ u.conj().T
+    np.testing.assert_allclose(projector(state, direct, left, right), expected, atol=2e-13, rtol=0)
+
+    # Interspersed zero storage coordinates preserve the independent samples
+    # assigned to each physical channel, even when its two factors are rescaled.
+    rows, inner, cols = [0, 2, 3, 4, 6, 7, 10, 11, 13], [0, 2, 3, 6], [0, 1, 3, 5, 6, 8]
+    stored = np.zeros((15, 7), complex)
+    stored[rows, :5] = state
+    d = np.zeros((15, 8), complex)
+    d[np.ix_(rows, [0, 2, 4, 5, 7])] = direct
+    l, r = np.zeros((2, 15, 7), complex), np.zeros((2, 7, 9), complex)
+    l[np.ix_([0, 1], rows, inner)] = 1.e150 * left
+    r[np.ix_([0, 1], inner, cols)] = 1.e-150 * right
+    embedded = np.zeros((15, 15), complex)
+    embedded[np.ix_(rows, rows)] = expected
+    np.testing.assert_allclose(projector(stored, d, l, r), embedded, atol=2e-13, rtol=0)
+
+    # A single 64-term dot can cancel inside its backward error, even though
+    # its input and output physical spaces each have only two coordinates.
+    l = jnp.ones((1, 1, 2, 64), dtype=q.dtype).at[:, :, 1].set(0)
+    r = jnp.tile(jnp.array([1., -1.]), 32).at[-1].add(6e-14).reshape(1, 1, 64, 1)
+    f = comb_multi._grow_cbe(jnp.zeros((1, 2, 1), dtype=q.dtype), jnp.zeros((1, 2, 0), dtype=q.dtype),
+                             l, r, jnp.array([True]), True, stream, capacity=1)
+    np.testing.assert_array_equal(f, 0.)
+
+
+def test_cbe_residual_rank_is_scale_invariant():
+    from tnbt.evolve import tdvp
+
+    q = jnp.eye(5)[:, :1]
+    a = jnp.diag(jnp.asarray([0., 3., 2., 1., 0.]))
+    for scale in (1.e-200, 1.e200):
+        u = tdvp.orthogonal_expand(q, scale * a, 2, None)
+        np.testing.assert_allclose(u @ u.T, np.diag([0., 1., 1., 0., 0.]), atol=1.e-14)
+        f = tdvp.orthogonal_expand(q, scale * a, 2, None, cand_r=jnp.eye(5) / scale)
+        np.testing.assert_allclose(f @ f.T, u @ u.T, atol=1.e-14)

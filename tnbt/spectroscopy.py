@@ -90,7 +90,10 @@ def linear_absorption(
         save_steps=range(n_steps + 1), on_save=_record, prebuilt=prep, basis=basis, exact=exact_flag,
     )
     times = np.arange(n_steps + 1, dtype=init_a[0].real.dtype) * step_fs
-    return times, np.asarray(jnp.stack(corr)), w_ref
+    corr = np.asarray(jnp.stack(corr))
+    if not np.isfinite(corr).all():
+        raise FloatingPointError('Nonfinite linear absorption response.')
+    return times, corr, w_ref
 
 
 def isotropic_linear(hamiltonian, bath, dipole_vectors, n_steps, step_fs, **kwargs):
@@ -265,7 +268,7 @@ def solve_2des(
         if size == 1:
             frames = evolve(seeds[0], steps, pilots, backward=backward)
             return {t: [state] for t, state in frames.items()}
-        packed = per_draw(lambda xs: comb_multi.stack_states(xs, pilots[0]), seeds)
+        packed = per_draw(lambda xs: comb_multi.stack_states(xs, pilots[0], back_rank=pilots[1] if max(steps) else 0), seeds)
         frames = evolve(packed, steps, pilots, backward=backward, batched=True)
         return {t: unpack(state, size) for t, state in frames.items()}
 
@@ -313,7 +316,9 @@ def solve_2des(
                     # Each exact ground propagation is canonicalized at its own arm widths.
                     return {t: [ground_interval(x, t, backward=False, training_sample=True) for x in states]
                             for t in ref_times}
-                source = (per_draw(lambda xs: comb_multi.stack_states(xs, budgets[0], canonicalize_seeds=not ref.ground_wait), states)
+                source = (per_draw(lambda xs: comb_multi.stack_states(
+                    xs, budgets[0], back_rank=budgets[1] if not ref.ground_wait and max(ref_times) else 0,
+                    canonicalize_seeds=not ref.ground_wait), states)
                           if batched else states[0])
                 if ref.ground_wait:
                     return {t: ground_interval(source, t, backward=False, training_sample=False) for t in ref_times}
@@ -428,7 +433,10 @@ def solve_2des(
                 rows = values if width > 1 else values[..., None, :]
                 chunk[names[path], indices[t]] = rows
             for (name, time_index), rows in jax.device_get(chunk).items():
-                response[name][..., start:start + len(delays), time_index, :] = PATHWAYS[name].sign * rows[..., :len(delays), :]
+                rows = rows[..., :len(delays), :]
+                if not np.isfinite(rows).all():
+                    raise FloatingPointError(f'Nonfinite {name} response at waiting time {t2[time_index] * step_fs:g} fs.')
+                response[name][..., start:start + len(delays), time_index, :] = PATHWAYS[name].sign * rows
     return *(np.asarray(times, dtype=primal_arms[0].real.dtype) * step_fs for times in (t1, t2, t3)), response, w_ref
 
 

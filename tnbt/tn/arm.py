@@ -275,7 +275,7 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
                                      inverse.conj()).reshape(-1, columns)
         matrix, unpack = _branch_matrix(branches, charges, hermitian)
         if exact_mode == 'none':
-            left, q = bt.cut(matrix, cap, weight=weight, active=True)
+            left, q = bt._cut(matrix, cap, weight=weight, active=True)
         else:
             if trace is None:
                 trace = jnp.zeros((physical,), dtype=dtype).at[0].set(1)
@@ -283,7 +283,7 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
                 trace = trace @ inverse
             t = jnp.zeros((physical, right), dtype=trace.dtype).at[:, 0].set(
                 jnp.where(jnp.isfinite(log_trace), trace, 0))
-            left, q, tau = bt.cut_anchored(matrix, t.reshape(-1), cap, weight=weight, active=True)
+            left, q, tau = bt._cut_anchored(matrix, t.reshape(-1), cap, weight=weight, active=True)
             log_trace = log_trace + jnp.log(tau)
         tensor = q.reshape(q.shape[0], physical, right)
         if inverse is not None:
@@ -401,7 +401,7 @@ def _split_lr(theta, trace_vec_l, t_left, trace_vec_r, t_right, cap,
     if b_tensor is not None:
         reading = bt.contract('lpk,kr->lpr', b_tensor, transfer)
         weight = head @ reading.reshape(reading.shape[0], p_r * a_r)
-    q, r = bt.cut_left(matrix, cap, include=left, action=right, weight=weight)
+    q, r = bt._cut_left(matrix, cap, include=left, action=right, weight=weight)
     next_trace = None if left is None else q.T @ left.conj()
     return q.reshape(a_l, p_l, -1), r.reshape(-1, p_r, a_r), next_trace
 
@@ -415,7 +415,7 @@ def _split_rl(theta, trace_vec, t_right, cap, b_tensor=None, head=None, transfer
         weight = head.astype(theta.dtype) @ reading.reshape(reading.shape[0], p2 * ar)
     else:
         reading, weight = None, None
-    us, vh = bt.cut(theta.reshape(al * p1, p2 * ar), cap, exact=t_col, weight=weight)
+    us, vh = bt._cut(theta.reshape(al * p1, p2 * ar), cap, exact=t_col, weight=weight)
     core_r = vh.reshape(vh.shape[0], p2, ar)
     next_tr = jnp.einsum('lpr,spr->ls', reading, core_r.conj()) if b_tensor is not None else None
     next_t = None if t_col is None else vh @ t_col
@@ -443,7 +443,7 @@ def _compress_coupled_site(br_j_tuple, cur_centers, trace_vec, t_right, charges,
         q = jnp.eye(matrix.shape[1], dtype=matrix.dtype)
         centers = tuple(v.reshape(v.shape[0], -1) for v in theta)
     else:
-        left, q = bt.cut(matrix, cap, exact=t_col, weight=weight)
+        left, q = bt._cut(matrix, cap, exact=t_col, weight=weight)
         centers = unpack(left)
     tensor = q.reshape(q.shape[0], phys, new_r)
     next_t = None if t_col is None else q @ t_col

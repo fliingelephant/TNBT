@@ -220,6 +220,12 @@ def canonicalize(roots, split_right, split_left, absorb_left, absorb_right, *, a
     return roots
 
 
+def validate_guide(guide):
+    """Check a prebuilt numerical guide at the receiving propagation boundary."""
+    if guide is not None:
+        bt.require_finite_weights(tuple(guide.get(k) for k in ('bundles', 'back_bundle', 'back_arm_bases')))
+
+
 def initial_overlaps(guide, arms):
     """Overlap each sample arm with the guide's backbone coordinates."""
     if guide is None or guide['back_bundle'] is None:
@@ -424,6 +430,7 @@ def fit_samples(samples, n_sites, arm_rank, fit_backbone, *, arm_bt, backbone_bt
         bundles.append((tensors, heads))
         overlaps.append(overlap)
     backbone = fit_backbone(roots, overlaps) if roots and count else None
+    bt.require_finite_weights((bundles, backbone))
     bases = [None if b is None else b[0] for b in bundles]
     return dict(bundles=bundles if arm_bt and any(b is not None for b in bundles) else None,
                 back_arm_bases=bases if backbone is not None else None, back_bundle=backbone,

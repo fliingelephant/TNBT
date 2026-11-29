@@ -45,6 +45,7 @@ def _guide(run_pass, mode, iterations, cached, targets, arms, backbone, frame):
             raise ValueError('Cached arm guide does not match the selected cuts.')
         if back is not None and (not backbone or len(back[0]) != n_sites):
             raise ValueError('Cached backbone guide does not match the selected cuts.')
+        comb.validate_guide(cached)
         return cached
     if mode == 'full' and not (arms or backbone):
         return dict(bundles=None, back_bundle=None, info=dict(observability=mode, dual_iters=0, arm_bt=False, backbone_bt=False, bundle_rank=None))

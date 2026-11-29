@@ -1,9 +1,7 @@
-"""27-site Rps. acidophila LH2 (PDB 1NKZ: 18 B850 + 9 B800) model for 2DES vs JPCL 2026 data.
+"""Legacy 27-site LH2 sensitivity model with 1NKZ geometry, Ohmic baths and measured vibrons.
 
-Extracts exact atomic Mg positions and Qy (NB -> ND) transition dipole unit vectors
-from the 2.0 A crystal structure 1NKZ.pdb, builds the canonical 27x27 Frenkel-exciton
-Hamiltonian (Krueger-Scholes-Fleming / Tretiak / Cupellini), and fits strictly CPTP
-per-site (B850 vs B800) structured Ohmic + intramolecular vibrational baths at 80 K & 293 K.
+The signed Qy axis is ND to NB. The benchmark REFERENCE.md specifies the independent
+Cupellini Hamiltonians and distinguishes them from this historical model.
 """
 import zipfile
 from collections import defaultdict
@@ -14,10 +12,9 @@ from scipy.optimize import least_squares
 
 CM_TO_RAD_FS = 1.8836515661233488e-4
 KB_CM_PER_K = 0.6950348
-DATA_DIR = Path(__file__).resolve().parent.parent / 'external_data'
-PDB_PATH = DATA_DIR / '1NKZ.pdb'
-EXP_ZIP = DATA_DIR / 'LH2_raw_data.zip'
-RUNESON_ZIP = Path(__file__).resolve().parent.parent / 'lh2_24' / 'data' / 'runeson_code.zip'
+DATA_DIR = Path(__file__).resolve().parent / 'data'
+PDB_PATH = DATA_DIR / '1NKZ_BChl.pdb'
+EXP_ZIP = DATA_DIR.parents[1] / 'external_data' / 'LH2_raw_data.zip'
 
 
 def load_1nkz_geometry(pdb_path=PDB_PATH):
@@ -64,9 +61,8 @@ def build_lh2_hamiltonian(
 ):
     """Canonical 27x27 Rps. acidophila LH2 Hamiltonian (cm^-1).
 
-    Uses exact 1NKZ transition dipole-dipole couplings for all non-nearest-neighbor pairs
-    and QM/MM nearest-neighbor B850 couplings (v_intra for alpha-beta at 9.45 A, v_inter
-    for beta-alpha at 9.00 A, sign aligned with NB->ND dipoles so bright k=+-1 sits at B850).
+    Uses point dipoles on the 1NKZ geometry for non-nearest neighbors and prescribed B850
+    nearest-neighbor magnitudes (v_intra at 9.45 A and v_inter at 9.00 A).
     """
     n = len(coords)
     h = np.zeros((n, n), dtype=np.float64)
@@ -163,21 +159,17 @@ def fit_ohmic_cptp(xi, wc, temp_k, *, t_max=500.0, n_modes=14, alpha_cap=1.8):
 
 def build_lh2_bath(temp_k=293.0, *, xi_b850=0.40, xi_b800=0.12, wc=200.0, top_vib=50, vib_gamma=0.0, t_max=500.0):
     """Per-site (18 B850 + 9 B800) CPTP bath with all 50 undamped intramolecular modes by default."""
+    vib_w = vib_hr = np.empty(0)
+    if top_vib:
+        sd = np.loadtxt(DATA_DIR / 'legacy_50_modes.csv', delimiter=',', skiprows=1, ndmin=2)
+        if not 0 < top_vib <= len(sd):
+            raise ValueError(f'Requested {top_vib} vibrons. The legacy table contains {len(sd)} modes.')
+        order = np.sort(np.argsort(-(sd[:, 0] * sd[:, 1]))[:top_vib])
+        vib_w, vib_hr = sd[order].T
     b_850, d_850 = fit_ohmic_cptp(xi_b850, wc, temp_k, t_max=t_max)
     ratio = xi_b800 / xi_b850
     b_800 = dict(freq=b_850['freq'].copy(), rate=b_850['rate'].copy(), hr=b_850['hr'] * ratio, temp=b_850['temp'].copy())
     d_800 = dict(d_850, lam_target=d_850['lam_target'] * ratio, lam_fit=d_850['lam_fit'] * ratio)
-
-    # Full 50 intramolecular BChl-a vibrational modes from Kundu-Makri / Runeson LH2-specden.dat (undamped by default)
-    vib_w, vib_hr = np.array([]), np.array([])
-    if top_vib > 0 and RUNESON_ZIP.exists():
-        with zipfile.ZipFile(RUNESON_ZIP) as zf:
-            sd = np.loadtxt(zf.open('code/input/LH2-specden.dat'), dtype=np.float64)
-        # Rank by reorganization energy S_k * w_k
-        order = np.argsort(-(sd[:, 0] * sd[:, 1]))[:top_vib]
-        order = np.sort(order)
-        vib_w = sd[order, 0]
-        vib_hr = sd[order, 1] / 1000.0
 
     def _merge(base):
         if len(vib_w) == 0:
@@ -200,13 +192,7 @@ def build_lh2_bath(temp_k=293.0, *, xi_b850=0.40, xi_b800=0.12, wc=200.0, top_vi
 
 
 def lh2_hamiltonian_for_temp(temp_k=293.0, *, add_reorg=True, sigma_b850=0.0, sigma_b800=0.0, seed=-1, **bath_kw):
-    """Build 27-site Rps. acidophila LH2 (H, dipoles, baths, diag) using canonical literature parameters.
-
-    Uses the single temperature-independent published Rps. acidophila LH2 Hamiltonian
-    (Novoderezhkin et al. Biophys. J. 2006 / Strumpfer & Schulten JCP 2009 & JCTC 2012:
-    E_alpha=12415, E_beta=12215, E_B800=12500, V_intra=363, V_inter=320 cm^-1) on exact
-    PDB 1NKZ geometry with zero temperature-specific or JPCL-2026-specific energy tuning.
-    """
+    """Build the legacy temperature-independent electronic model on the 1NKZ geometry."""
     coords, dipoles, labels = load_1nkz_geometry()
     baths, lam_sites, diag = build_lh2_bath(temp_k=temp_k, **bath_kw)
     h = build_lh2_hamiltonian(
@@ -214,7 +200,7 @@ def lh2_hamiltonian_for_temp(temp_k=293.0, *, add_reorg=True, sigma_b850=0.0, si
         v_intra=363.0, v_inter=320.0,
     )
     if add_reorg:
-        # Exact bath reorganization counterterm converting published 0-0 site energies to vertical H_S
+        # The legacy model interprets its input energies as relaxed energies.
         h = h + np.diag(lam_sites)
     if seed >= 0 and (sigma_b850 > 0.0 or sigma_b800 > 0.0):
         rng = np.random.default_rng(int(seed))

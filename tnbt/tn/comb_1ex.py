@@ -261,7 +261,7 @@ def split_left(b, cap=math.inf, *, exact='e0', suffix_sites=1, weights=None, ful
         space = full.get(charge) if full is not None else None
         mask = _physical_mask(b, layout, space, 1)
         left, right = comb.physical_frame(matrix, mask, space, budget, lambda:
-            bt.cut(matrix, cap, exact=blk_exact, weight=weight, active=True))
+            bt._cut(matrix, cap, exact=blk_exact, weight=weight, active=True))
         if rotate_trace:
             right = _givens(right, pop_col, cosine, -sine, 1)
         for key, value in _unpack(right, layout, 1, inverse).items():
@@ -1394,18 +1394,12 @@ def _backbone_left_factor_step(left_factors, site_blocks):
             moved = bt.contract('tab,tbpc->tapc', left_factors[l], core).reshape(terms, -1, b_r)
             pieces.setdefault(1, []).append(moved)
     nxt = {}
-    sq_sum = 0.
     for r, plist in pieces.items():
         stacked = plist[0] if len(plist) == 1 else jnp.concatenate(plist, axis=1)
-        _, c_r = jax.vmap(bt.qr)(stacked)
-        nxt[r] = c_r
-        sq_sum = sq_sum + (2.0 if r == 1 else 1.0) * jnp.sum(jnp.abs(c_r) ** 2)
-    sc = jnp.sqrt(sq_sum)
-    inv_sc = jnp.where(sc > 0.0, 1.0 / jnp.where(sc > 0.0, sc, 1.0), 1.0)
-    out = {r: c_r * inv_sc for r, c_r in nxt.items()}
-    if 1 in out:
-        out[2] = out[1].conj()
-    return out
+        _, nxt[r] = jax.vmap(bt.qr)(stacked)
+    if 1 in nxt:
+        nxt[2] = nxt[1].conj()
+    return bt.unit_factors(nxt)
 
 
 @partial(jax.jit, static_argnames=('cap',))
@@ -1559,6 +1553,7 @@ def build_future(
     mode_counts = [int(g.shape[0]) for g in raw_gates]
     vac_frames = comb.vacuum_frames(leg_metrics, mode_counts, adjoint)
     site_dims = tuple((g.shape[-1],) * g.shape[0] for g in raw_gates)
+    comb.validate_guide(guide)
     g_bundles = guide['bundles'] if guide is not None else None
     g_back = guide['back_bundle'] if guide is not None else None
     dt_signed = -step_fs if adjoint else step_fs

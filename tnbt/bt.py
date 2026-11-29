@@ -4,12 +4,13 @@ Centers, constraints and sample weights enter in physical orthonormal coordinate
 No truncation or rank decision requires squaring a singular spectrum.
 """
 from typing import NamedTuple
-from functools import partial
+from functools import partial, wraps
 import math
 
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax.experimental.buffer_callback import buffer_callback
 
 from tnbt import basis
 
@@ -31,6 +32,21 @@ def contract(equation, left, right):
                        jnp.einsum(equation, left, right.imag))
 
 
+@jax.custom_batching.custom_vmap
+def _all_lanes(condition):
+    return condition
+
+
+@_all_lanes.def_vmap
+def _all_lanes_batch(size, batched, condition):
+    return _all_lanes(jnp.all(condition)), False
+
+
+def _component_size(x):
+    """A finite exponent scale for every finite real or complex entry."""
+    return jnp.maximum(jnp.abs(x.real), jnp.abs(x.imag)) if jnp.iscomplexobj(x) else jnp.abs(x)
+
+
 def _householder_qr(matrix):
     """Pure-JAX reduced Householder QR (real/complex, any shape, GPU/vmap-native)."""
     m, n = matrix.shape
@@ -39,58 +55,67 @@ def _householder_qr(matrix):
         return jnp.zeros((m, 0), dtype=matrix.dtype), jnp.zeros((0, n), dtype=matrix.dtype)
     rows = jnp.arange(m)
 
-    def eliminate(r, j):
-        col = jnp.where(rows >= j, r[:, j], 0.0)
-        alpha = r[j, j]
-        norm2 = jnp.sum((col.conj() * col).real)
-        norm_x = jnp.where(norm2 > 0.0, jnp.sqrt(jnp.where(norm2 > 0.0, norm2, 1.0)), 0.0)
-        abs_a = jnp.abs(alpha)
-        sign = jnp.where(abs_a > 0.0, alpha / jnp.where(abs_a > 0.0, abs_a, 1.0), 1.0)
-        v = col.at[j].set(alpha + sign * norm_x)
-        v_norm2 = jnp.sum((v.conj() * v).real)
-        tau = jnp.where(v_norm2 > 0.0, 2.0 / jnp.where(v_norm2 > 0.0, v_norm2, 1.0), 0.0)
-        r = r - tau * jnp.outer(v, v.conj() @ r)
-        return r, (v, tau)
+    # A unitary update bounds each column by its original 2-norm. All lanes
+    # share the fast branch whenever the inputs have ordinary magnitudes.
+    headroom = 2. ** math.ceil(math.log2(4 * m))
+    finfo = jnp.finfo(matrix.dtype)
+    limit = finfo.max / headroom
+    magnitude = _component_size(matrix)
+    ordinary = _all_lanes(jnp.all((magnitude <= limit)
+                                 & ((magnitude == 0) | (magnitude >= finfo.tiny * headroom))))
 
-    r, (vs, taus) = lax.scan(eliminate, matrix, jnp.arange(k))
+    def eliminate(r, j, *, guard):
+        col = jnp.where(rows >= j, r[:, j], 0.)
+        peak = jnp.max(_component_size(col))
+        scaled_col = col / jnp.where(peak > 0, peak, 1)
+        norm2 = jnp.vdot(scaled_col, scaled_col).real
+        direction = scaled_col * lax.rsqrt(jnp.where(norm2 > 0, norm2, 1))
+        alpha = direction[j]
+        modulus = jnp.abs(alpha)
+        phase = jnp.where(modulus > 0, alpha / jnp.where(modulus > 0, modulus, 1), 1)
+        v = direction.at[j].add(phase)
+        # Leave a triangular column in its original phase.
+        v = jnp.where(jnp.any((rows > j) & (col != 0)), v, 0)
+        v *= lax.rsqrt(2 * (1 + modulus))
 
-    def accumulate(q, data):
-        v, tau = data
-        return q - tau * jnp.outer(v, v.conj() @ q), None
+        if guard:
+            active = jnp.where(v[:, None] != 0, r, 0)
+            amplitude = _component_size(active)
+            largest_term = jnp.max(jnp.abs(v)[:, None] * amplitude, axis=0)
+            small = jnp.max(amplitude, axis=0) < finfo.tiny * headroom
+            scale = jnp.where(small, finfo.tiny, jnp.where(largest_term > limit, headroom, 1.)).astype(r.real.dtype)
+            scaled = active / scale
+            projection = jnp.outer(v, v.conj() @ scaled)
+            # Round a tiny update in raised units. For large inputs, restore
+            # only the projection, preserving the original small entries of R.
+            change = projection * scale
+            updated = jnp.where(small, ((scaled - projection) - projection) * scale, (r - change) - change)
+        else:
+            projection = jnp.outer(v, v.conj() @ r)
+            updated = (r - projection) - projection
+        return jnp.where(v[:, None] == 0, r, updated), v
 
-    q, _ = lax.scan(accumulate, jnp.eye(m, k, dtype=matrix.dtype), (vs, taus), reverse=True)
+    def reduce(guard):
+        return lax.scan(partial(eliminate, guard=guard), matrix, jnp.arange(k))
+
+    r, reflectors = lax.cond(ordinary, lambda _: reduce(False), lambda _: reduce(True), None)
+
+    def accumulate(q, v):
+        return q - 2 * jnp.outer(v, v.conj() @ q), None
+
+    q, _ = lax.scan(accumulate, jnp.eye(m, k, dtype=matrix.dtype), reflectors, reverse=True)
     return q, jnp.triu(r[:k, :])
 
 
 def qr(matrix):
-    """Reduced QR: LAPACK on CPU, pure-XLA Householder on GPU."""
+    """Reduced QR: LAPACK on CPU, scale-safe Householder on GPU."""
     if jax.default_backend() == 'cpu':
         return jnp.linalg.qr(matrix, mode='reduced')
     return _householder_qr(matrix)
 
 
-def _svd_right_jw(matrix, rank):
-    """Right SVD factors (M V, singular values, Vᴴ) from a Jordan–Wielandt eigensolve."""
-    rows, columns = matrix.shape
-    tall = rows >= columns
-    if tall:
-        r_sq = qr(matrix)[1] if rows > columns else matrix
-    else:
-        q_red, r_t = qr(matrix.T.conj())
-        r_sq = r_t.T.conj()
-    k = r_sq.shape[0]
-    z = jnp.zeros((k, k), dtype=r_sq.dtype)
-    h_jw = jnp.block([[z, r_sq.T.conj()], [r_sq, z]])
-    eigenvalues, evecs = jnp.linalg.eigh(h_jw)
-    singular = jnp.maximum(eigenvalues[::-1][:rank], 0)
-    v_orth, _ = qr(evecs[:k, ::-1][:, :rank])
-    if tall:
-        return matrix @ v_orth, singular, v_orth.T.conj()
-    return r_sq @ v_orth, singular, v_orth.T.conj() @ q_red.T.conj()
-
-
 def svd_right(matrix, cap=math.inf):
-    """Right-orthonormal rank-capped SVD (QR-SVD on CPU, JW-eigh on GPU)."""
+    """Right-orthonormal rank-capped factorization using rectangular SVD."""
     rows, columns = matrix.shape
     rank = min(cap, rows, columns)
     if rank == 0:
@@ -100,9 +125,6 @@ def svd_right(matrix, cap=math.inf):
     if rank == rows:
         q, r = qr(matrix.T.conj())
         return r.T.conj(), q.T.conj()
-    if jax.default_backend() != 'cpu':
-        left, _, right = _svd_right_jw(matrix, rank)
-        return left, right
     right, _ = _thin_right_svd(matrix, rank)
     # Project the source so an empty sector row stays exactly zero.
     return matrix @ right.conj().T, right
@@ -122,15 +144,25 @@ def _pad_cut_factors(left, basis, cap):
     return jnp.pad(left, ((0, 0), (0, pad_k))), jnp.pad(basis, ((0, pad_k), (0, 0)))
 
 
-def _weighted_frame(active, weight, kept):
-    """Lexicographic square-root BT left frame: observed `active @ weight^H` first, nullspace tie-break."""
+def _action_tolerance(matrix, weight):
+    # Bound each dot product in its own measured channel. Leading scales
+    # in columns that the channel cannot see do not enter this bound.
+    bound = jnp.abs(weight) @ jnp.abs(matrix).T
+    return max(*matrix.shape, weight.shape[0]) * jnp.finfo(matrix.dtype).eps * unit_norm(bound)[1]
+
+
+def _weighted_frame(active, weight, kept, action_tol=None):
+    """Observed left singular directions, followed by state-norm ties."""
     seen = active @ weight.conj().T
     if seen.shape[1] == 0:
         return leading_left(active, kept)[0]
-    bound = jnp.linalg.norm(jnp.abs(active) @ jnp.abs(weight).T)
+    if action_tol is None:
+        action_tol = _action_tolerance(active, weight)
     u_obs, s_obs = leading_left(seen, kept)
-    tol = max(active.shape[1], *seen.shape) * jnp.finfo(active.dtype).eps * jnp.maximum(s_obs[0], bound)
-    obs_mask = s_obs > tol
+    projected = jnp.abs(u_obs.conj().T @ seen)
+    obs_mask = jnp.any(projected > action_tol, axis=1)
+    valid = (jnp.all(jnp.isfinite(action_tol)) & jnp.all(jnp.isfinite(s_obs))
+             & jnp.all(jnp.isfinite(projected)))
 
     def _with_null(_):
         if active.shape[1] > active.shape[0]:
@@ -150,8 +182,11 @@ def _weighted_frame(active, weight, kept):
         return q_frame
 
     if u_obs.shape[1] >= kept:
-        return lax.cond(jnp.sum(obs_mask) >= kept, lambda _: u_obs[:, :kept], _with_null, None)
-    return _with_null(None)
+        frame = lax.cond(jnp.sum(obs_mask) >= kept, lambda _: u_obs[:, :kept], _with_null, None)
+    else:
+        frame = _with_null(None)
+    # A nonfinite computed action is an invalid factor, never a null measurement.
+    return jnp.where(valid, frame, jnp.nan)
 
 
 def _cut_unconstrained(matrix, cap, weight):
@@ -179,6 +214,17 @@ def unit_norm(vector):
     return scaled / jnp.where(length > 0, length, 1), (scale * length)[..., 0]
 
 
+def unit_factors(factors):
+    """Normalize a collection of guide factors by their joint Frobenius norm."""
+    parts = jax.tree.leaves(factors)
+    if not parts:
+        return factors
+    scale = jnp.max(jnp.stack([jnp.max(jnp.abs(a), initial=0.) for a in parts]))
+    scaled = jax.tree.map(lambda a: a / jnp.where(scale > 0, scale, 1), factors)
+    length = jnp.sqrt(sum(jnp.vdot(a, a).real for a in jax.tree.leaves(scaled)))
+    return jax.tree.map(lambda a: a / jnp.where(length > 0, length, 1), scaled)
+
+
 class TraceFrame(NamedTuple):
     """Unitary Householder map H with H e₀ = t / ‖t‖ for a nonzero trace."""
 
@@ -199,29 +245,57 @@ class TraceFrame(NamedTuple):
         return phase * (rows - jnp.outer(rows @ self.vector, self.beta * self.vector.conj()))
 
 
-def _supported_split(matrix, cap, weight, threshold):
+def _supported_split(matrix, cap, weight, threshold, *, measured_state=None, column_scale=None):
     """Return state factors on numerical row support and its physical rank."""
     k = min(*matrix.shape, cap)
     if k == 0:
         return matrix[:, :0], matrix[:0], 0
     truncated = k < min(matrix.shape)
-    if truncated and weight is None:
-        left, right = svd_right(matrix, k)
-        strength = jnp.linalg.norm(left, axis=0)
-    else:
-        frame = _weighted_frame(matrix, weight, k) if truncated else None
-        state = frame.conj().T @ matrix if truncated else matrix
-        if jax.default_backend() == 'cpu':
-            q, r, pivot = lax.linalg.qr(state.conj().T, pivoting=True, full_matrices=False)
-            left = (frame[:, pivot] @ r.conj().T if truncated else
-                    jnp.zeros_like(r.conj().T).at[pivot].set(r.conj().T))
+    if weight is None:
+        if truncated:
+            left, right = svd_right(matrix, k)
+            strength = unit_norm(left.T)[1]
+        elif jax.default_backend() == 'cpu':
+            q, r, pivot = lax.linalg.qr(matrix.conj().T, pivoting=True, full_matrices=False)
+            left = jnp.zeros_like(r.conj().T).at[pivot].set(r.conj().T)
             right, strength = q.conj().T, jnp.abs(jnp.diag(r))
         else:
-            right, strength = _thin_right_svd(state, k)
-            left = state @ right.conj().T
-            if truncated:
-                left = frame @ left
-    keep = strength > threshold
+            right, strength = _thin_right_svd(matrix, k)
+            left = matrix @ right.conj().T
+        keep = strength > threshold
+    else:
+        source = matrix if measured_state is None else measured_state
+        action_tol = _action_tolerance(source, weight)
+        if truncated:
+            frame = _weighted_frame(matrix, weight, k, action_tol)
+        else:
+            # Column equilibration does not change the column space. At full
+            # capacity it tests each state column at its own backward-error
+            # scale, including the original scale of a projected residual.
+            scales = unit_norm(matrix.T)[1] if column_scale is None else column_scale
+            balanced = matrix / jnp.where(scales > 0, scales, 1)
+            frame, singular = leading_left(balanced, k)
+            frame = jnp.where(jnp.all(jnp.isfinite(singular)), frame, jnp.nan)
+        # Factor the selected state directly. There is no second support SVD.
+        q, r = qr((frame.conj().T @ matrix).conj().T)
+        right, left = q.conj().T, frame @ r.conj().T
+        keep = (jnp.abs(jnp.diag(r)) > threshold if truncated else
+                singular > max(matrix.shape) * jnp.finfo(matrix.dtype).eps * jnp.maximum(singular[0], 1.))
+        # Each retained component contributes L[:,i] (Q[i,:] Wᴴ).
+        coefficients = left if measured_state is None else measured_state @ right.conj().T
+        response = unit_norm(coefficients.T)[1][:, None] * jnp.abs(right @ weight.conj().T)
+        keep |= jnp.any(response > action_tol, axis=1)
+        valid = jnp.all(jnp.isfinite(action_tol)) & jnp.all(jnp.isfinite(response))
+        # CBE and eager compaction require supported slots to lead.
+        order = jnp.argsort(~keep, stable=True)
+        left, right, keep = left[:, order], right[order], keep[order]
+        if k == matrix.shape[1]:
+            # Complete coordinates preserve each column without a round trip
+            # through factors whose unmeasured coefficients can be enormous.
+            full = jnp.all(keep)
+            left = jnp.where(full, matrix, left)
+            right = jnp.where(full, jnp.eye(k, dtype=matrix.dtype), right)
+        left = jnp.where(valid, left, jnp.nan)
     return left * keep, right * keep[:, None], keep.sum()
 
 
@@ -235,7 +309,7 @@ def _aligned_cut(matrix, cap, weight, tolerance, *, pinned, active):
     residual = matrix[:, start:]
     w = None if weight is None else weight[:, start:]
     if active:
-        left, q, rank = _supported_split(residual, cap - start, w, tolerance * jnp.linalg.norm(matrix))
+        left, q, rank = _supported_split(residual, cap - start, w, tolerance * unit_norm(matrix.ravel())[1])
     else:
         left, q = _cut_unconstrained(residual, cap - start, w)
         rank = q.shape[0]
@@ -253,13 +327,7 @@ def _cut_multiple(matrix, exact, cap, weight):
     supported = sv > max(exact.shape) * jnp.finfo(matrix.dtype).eps * sv[0]
     rank = jnp.sum(supported)
     if len(sv) > cap:
-        def require_feasible(value):
-            if int(value) > cap:
-                raise ValueError(f'cap={cap} cannot satisfy {int(value)} independent exact constraints.')
-        if isinstance(rank, jax.core.Tracer):
-            jax.debug.callback(require_feasible, rank)
-        else:
-            require_feasible(rank)
+        _require_feasible(rank <= cap)
 
     k = min(cols, cap, rows + len(sv))
     if k == cols:
@@ -283,7 +351,7 @@ def _cut_multiple(matrix, exact, cap, weight):
     return approximation @ q, q.conj().T
 
 
-def cut(matrix, cap=16, *, exact=None, weight=None, pad=False, trim_tol=0.0, active=False):
+def _cut(matrix, cap=16, *, exact=None, weight=None, pad=False, trim_tol=0.0, active=False):
     """Select a right frame for a physical center M, with M ≈ L Q.
 
     `weight` gives the squared objective ‖(M − LQ) Wᴴ‖². Within its
@@ -341,10 +409,12 @@ def cut(matrix, cap=16, *, exact=None, weight=None, pad=False, trim_tol=0.0, act
                     # In kept coordinates the trial space is the union of the
                     # represented state and the independent protected rows.
                     pinned, _ = unit_norm(exact @ basis.conj().T)
-                    norm = jnp.linalg.norm(left)
+                    norm = unit_norm(left.ravel())[1]
                     ensemble = jnp.concatenate((pinned, left / jnp.where(norm > 0, norm, 1)))
+                    sensors = None if weight is None else weight @ basis.conj().T
                     _, frame, rank = _supported_split(
-                        ensemble, basis.shape[0], None, tolerance * jnp.linalg.norm(ensemble))
+                        ensemble, basis.shape[0], sensors, tolerance * unit_norm(ensemble.ravel())[1],
+                        measured_state=left)
                     if trim_tol and not pad:
                         frame = frame[:max(1, int(rank))]
                     left, basis = left @ frame.conj().T, frame @ basis
@@ -355,7 +425,7 @@ def cut(matrix, cap=16, *, exact=None, weight=None, pad=False, trim_tol=0.0, act
     return _pad_cut_factors(left, basis, cap) if pad else (left, basis)
 
 
-def cut_left(matrix, cap, *, include=None, action=None, weight=None):
+def _cut_left(matrix, cap, *, include=None, action=None, weight=None):
     """Left-isometric split of a two-site center with a protected left trace.
 
     The trial frame contains the left trace direction. It also preserves the
@@ -370,7 +440,7 @@ def cut_left(matrix, cap, *, include=None, action=None, weight=None):
         if action is None and weight is None:
             left, q = svd_right(matrix.conj().T, cap)
             return q.conj().T, left.conj().T
-        left, q = cut(matrix, cap, exact=action, weight=weight)
+        left, q = _cut(matrix, cap, exact=action, weight=weight)
         u, r = qr(left)
         return u, r @ q
 
@@ -383,7 +453,7 @@ def cut_left(matrix, cap, *, include=None, action=None, weight=None):
         image = residual @ v
         image -= t * jnp.vdot(t, image)
         h, magnitude = unit_norm(image)
-        bound = jnp.linalg.norm(jnp.abs(matrix) @ jnp.abs(v))
+        _, bound = unit_norm(jnp.abs(matrix) @ jnp.abs(v))
         valid = (magnitude > max(m, n) * jnp.finfo(matrix.dtype).eps * bound) & (supported.sum() < cap)
         h *= valid
         fixed = jnp.column_stack((t, h))
@@ -405,7 +475,7 @@ def cut_left(matrix, cap, *, include=None, action=None, weight=None):
     return q, q.conj().T @ matrix
 
 
-def cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=False):
+def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=False):
     """Golub-Hoffman-Stewart optimal rank-<=cap cut `M ~= L Q` preserving `(L Q) t == M t`.
 
     Active rows are orthonormal and `Q t == tau e_0` with real nonnegative tau.
@@ -456,11 +526,11 @@ def cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fal
     gamma_n = columns * jnp.finfo(dtype).eps
     has_m0 = has_t & (m0_n > gamma_n * bound_n)
 
-    threshold = max(rows, columns) * jnp.finfo(dtype).eps * jnp.linalg.norm(matrix) if active else 0
+    threshold = max(rows, columns) * jnp.finfo(dtype).eps * unit_norm(matrix.ravel())[1] if active else 0
 
-    def residual_split(m, k, w):
+    def residual_split(m, k, w, column_scale=None):
         if active:
-            return _supported_split(m, k, w, threshold)[:2]
+            return _supported_split(m, k, w, threshold, column_scale=column_scale)[:2]
         return _cut_unconstrained(m, k, w)
 
     def _with_m0(_):
@@ -471,7 +541,9 @@ def cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fal
             l_sub = jnp.zeros((rows, 0), dtype=dtype)
             v_sub = jnp.zeros((0, columns - 1), dtype=dtype)
         else:
-            l_sub, v_sub = residual_split(m_perp[:, 1:], k_sub, w_sub)
+            column_scale = (unit_norm(m_rot[:, 1:].T)[1]
+                            if active and w_sub is not None and k_sub >= min(rows, columns - 1) else None)
+            l_sub, v_sub = residual_split(m_perp[:, 1:], k_sub, w_sub, column_scale)
         v0_tail = v0[1:]
         r0_tail = v0_tail - v_sub.conj().T @ (v_sub @ v0_tail)
         r0_tail = r0_tail - v_sub.conj().T @ (v_sub @ r0_tail)
@@ -501,6 +573,66 @@ def cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fal
     return (*_pad_cut_factors(left, basis, cap), tau) if pad else (left, basis, tau)
 
 
+@jax.jit
+def _finite_array(x):
+    return jnp.all(jnp.isfinite(x))
+
+
+def _boundary_assertion(error, message):
+    """Make a public-boundary check with one failure branch for all mapped draws."""
+    def reject(*unused):
+        raise error(message)
+
+    def fail(flag):
+        # Zero buffers to transfer, including on a CUDA-only installation.
+        buffer_callback(reject, (), has_side_effect=True)()
+        return flag
+
+    def validate(valid):
+        if isinstance(valid, jax.core.Tracer):
+            valid = _all_lanes(valid)
+            lax.cond(valid, lambda flag: flag, fail, valid)
+        elif not bool(valid):
+            reject()
+    return validate
+
+
+_require_feasible = _boundary_assertion(ValueError, 'Cut capacity cannot satisfy the independent exact constraints.')
+_weight_finite = _boundary_assertion(FloatingPointError, 'Nonfinite observability weight or guide.')
+_cut_finite = _boundary_assertion(FloatingPointError, 'Nonfinite weighted cut factor.')
+
+
+def _all_finite(tree):
+    # Backbone-arm bases can also be present in the arm bundles.
+    leaves = {id(a): a for a in jax.tree.leaves(tree)}
+    if len(leaves) == 1:
+        return _finite_array(next(iter(leaves.values())))
+    return jnp.all(jnp.stack([_finite_array(a) for a in leaves.values()])) if leaves else True
+
+
+def require_finite_weights(tree):
+    """Validate supplied observability factors or a complete fitted guide."""
+    _weight_finite(_all_finite(tree))
+
+
+def _check_weight(fn):
+    @wraps(fn)
+    def checked(*args, **kwargs):
+        if kwargs.get('weight') is None:
+            return fn(*args, **kwargs)
+        require_finite_weights(kwargs['weight'])
+        factors = fn(*args, **kwargs)
+        _cut_finite(_all_finite(factors))
+        return factors
+    return checked
+
+
+# Solver kernels consume the same numerical cuts after their guide was checked.
+cut = _check_weight(_cut)
+cut_left = _check_weight(_cut_left)
+cut_anchored = _check_weight(_cut_anchored)
+
+
 # ---------------------------------------------------------------------------
 # Sample ensembles and retained-space square roots
 
@@ -521,8 +653,8 @@ def _thin_right_svd(x_mat, rank):
         x_mat = jnp.pad(x_mat, ((0, rank - rows), (0, 0)))
         rows = rank
     if jax.default_backend() != 'cpu':
-        _, singular, right = _svd_right_jw(x_mat, rank)
-        return right, singular
+        _, sv, vh = lax.linalg.svd(x_mat, full_matrices=False)
+        return vh[:rank], sv[:rank]
     alg = lax.linalg.SvdAlgorithm.QR
     if rows > 2 * cols:
         _, r_mat = qr(x_mat)
@@ -584,12 +716,12 @@ def sketch_basis(tails, left_gram, cap, *, key=None, test=None, exact=None,
 
 
 def pad_chain(chain, bond):
-    """Stack or zero-pad a 1D chain of cores to static `(L, bond, d, bond)`."""
+    """Stack or zero-pad a chain to (..., L, bond, d, bond)."""
     if isinstance(chain, jnp.ndarray):
-        b = chain.shape[1]
+        b = chain.shape[-3]
         if b == bond:
             return chain
-        return jnp.pad(chain, ((0, 0), (0, bond - b), (0, 0), (0, bond - b)))
+        return jnp.pad(chain, ((0, 0),) * (chain.ndim - 3) + ((0, bond - b), (0, 0), (0, bond - b)))
     return jnp.stack([
         jnp.pad(core, ((0, bond - core.shape[0]), (0, 0), (0, bond - core.shape[2])))
         for core in chain
@@ -612,8 +744,7 @@ def _fit_chain(chains, boundary, probes, cap, exact, from_gram):
     def left_step(factor, core):
         moved = jnp.einsum('tab,tbps->taps', factor, core).reshape(terms, -1, core.shape[-1])
         _, following = jax.vmap(qr)(moved)
-        norm = jnp.linalg.norm(following)
-        return following / jnp.where(norm > 0, norm, 1), factor
+        return unit_factors(following), factor
 
     def right_step(overlap, data):
         core, factor, probe = data

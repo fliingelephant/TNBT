@@ -21,7 +21,7 @@ from tnbt import bt
 _CBE_OVERSAMPLE = 4
 
 
-def _lanczos_expm(matvec, x0, dt, dim, *, skew):
+def _lanczos_expm(matvec, x0, dt, dim, *, skew, integrate=False):
     """Lanczos with full reorthogonalization in the real or complex inner product."""
     xs, tree = jax.tree.flatten(x0)
     norm = jnp.sqrt(sum(jnp.vdot(x, x).real for x in xs))
@@ -36,10 +36,16 @@ def _lanczos_expm(matvec, x0, dt, dim, *, skew):
     def diagonal(v, w):
         return sum(jnp.vdot(vj, wj).real for vj, wj in zip(v, w))
 
+    def spectral(e):
+        if integrate:
+            # (exp(-i dt e) - 1) / e, with its continuous value at e = 0.
+            return -1j * dt * jnp.exp(-.5j * dt * e) * jnp.sinc(dt * e / (2 * jnp.pi))
+        return jnp.exp(-1j * dt * e)
+
     if dim == 1:
         if skew:
             return x0
-        phase = jnp.exp(-1j * dt * diagonal(v0, apply(v0)))
+        phase = spectral(diagonal(v0, apply(v0)))
         return jax.tree.unflatten(tree, [phase * x for x in xs])
 
     basis = [jnp.zeros((dim, *x.shape), dtype=x.dtype).at[0].set(v) for x, v in zip(xs, v0)]
@@ -71,7 +77,7 @@ def _lanczos_expm(matvec, x0, dt, dim, *, skew):
     else:
         projected = band + band.T + jnp.diag(jnp.append(alphas, diagonal(v, apply(v))))
     energies, vectors = jnp.linalg.eigh(projected)
-    coeffs = vectors @ (jnp.exp(-1j * dt * energies) * vectors[0].conj())
+    coeffs = vectors @ (spectral(energies) * vectors[0].conj())
     coeffs = coeffs.real if skew else coeffs
     return jax.tree.unflatten(tree, [norm * jnp.tensordot(coeffs, q, axes=1) for q in basis])
 
@@ -81,11 +87,11 @@ def lanczos_skew_expm(matvec, x0, dt, krylov_dim):
     return _lanczos_expm(matvec, x0, dt, krylov_dim, skew=True)
 
 
-def lanczos_hermitian_expm(h_matvec, x0, dt, krylov_dim):
-    """Apply exp(-i dt H) in a complex frame where H is Hermitian."""
+def lanczos_hermitian_expm(h_matvec, x0, dt, krylov_dim, *, integrate=False):
+    """Apply exp(-i dt H), or (exp(-i dt H) - I)/H for a constant drive."""
     dtype = jnp.result_type(*jax.tree.leaves(x0), 0j)
     state = jax.tree.map(lambda x: jnp.asarray(x, dtype=dtype), x0)
-    return _lanczos_expm(h_matvec, state, dt, krylov_dim, skew=False)
+    return _lanczos_expm(h_matvec, state, dt, krylov_dim, skew=False, integrate=integrate)
 
 
 def arnoldi_expm(matvec, x0, dt, krylov_dim=10):
@@ -131,7 +137,7 @@ def arnoldi_expm(matvec, x0, dt, krylov_dim=10):
 
 
 def right_hop_factor(rmat):
-    """Exact square-root factor `F_R` with `F_R F_R^H == rmat @ rmat^H` via QR (zero squaring)."""
+    """Exact square-root factor `F_R` with `F_R F_R^H == rmat @ rmat^H` via QR."""
     _, r_tri = bt.qr(rmat.conj().T)
     return r_tri.conj().T
 
@@ -144,8 +150,10 @@ def gaussian_probes(seeds, columns, rank, dtype):
     return flat.reshape(*seeds.shape, words)
 
 
-def sketch_from(stream, shape, dtype):
+def sketch_from(stream, shape, dtype, rows=None):
     """Read a row-major sketch from its cut's Gaussian stream."""
+    if rows is not None:
+        return stream[rows[:, None] * shape[1] + jnp.arange(shape[1])].astype(dtype)
     return stream[:prod(shape)].reshape(shape).astype(dtype)
 
 
@@ -162,9 +170,10 @@ def orthogonal_expand(q_l, cand, k_add, sample, *, cand_r=None):
     dtype = jnp.result_type(q_l, cand)
     projected = cand - q_l @ (q_l.conj().T @ cand)
     projected -= q_l @ (q_l.conj().T @ projected)
-    scale = jnp.linalg.norm(cand)
+    extent = max(*q_l.shape, *cand.shape, columns)
+    threshold = (extent * jnp.finfo(dtype).eps) * bt.unit_norm(cand.ravel())[1]
     if cand_r is not None:
-        scale *= jnp.linalg.norm(cand_r)
+        threshold *= bt.unit_norm(cand_r.ravel())[1]
     sketch_size = min(columns, k_add + _CBE_OVERSAMPLE)
     if columns > sketch_size:
         probe = sample((columns, sketch_size), dtype)
@@ -180,9 +189,16 @@ def orthogonal_expand(q_l, cand, k_add, sample, *, cand_r=None):
     addition = vectors if frame is None else frame @ vectors
     addition -= q_l @ (q_l.conj().T @ addition)
     addition, _ = bt.qr(addition)
-    eps = jnp.finfo(dtype).eps
-    addition *= singular > max(*q_l.shape, *cand.shape, columns) * eps * scale
+    addition *= singular > threshold
     return jnp.pad(addition, ((0, 0), (0, k_add - count)))
+
+
+def fill_trial(padded, addition, active, capacity):
+    """Keep supported columns in place and admit residual directions into free slots."""
+    index = jnp.arange(padded.shape[1]) - active
+    selected = addition[:, jnp.clip(index, 0, addition.shape[1] - 1)]
+    valid = (index < addition.shape[1]) & (index < capacity - active)
+    return jnp.where(index < 0, padded, jnp.where(valid, selected, 0))
 
 
 def expand_frame(q, bond, generator, capacity, sample, *, batch_needs=None):
@@ -204,17 +220,9 @@ def expand_frame(q, bond, generator, capacity, sample, *, batch_needs=None):
 
     def enrich(_):
         candidates, right = generator()
-        def append(_):
-            addition = orthogonal_expand(q, candidates, extra, sample, cand_r=right)
-            return jnp.concatenate((q, addition), axis=1)
-        def fill(_):
-            count = min(width, columns)
-            addition = orthogonal_expand(q, candidates, count, sample, cand_r=right)
-            index = jnp.arange(width) - active
-            selected = addition[:, jnp.clip(index, 0, count - 1)]
-            valid = (index < count) & (index < capacity - active)
-            return jnp.where(index < 0, padded, jnp.where(valid, selected, 0))
-        return lax.cond(active == old, append, fill, None) if extra else fill(None)
+        count = min(width, columns)
+        addition = orthogonal_expand(q, candidates, count, sample, cand_r=right)
+        return fill_trial(padded, addition, active, capacity)
 
     free = active < min(capacity, q.shape[0])
 

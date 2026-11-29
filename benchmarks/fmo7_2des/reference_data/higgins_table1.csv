@@ -1,0 +1,9 @@
+condition,site2_shift_cm_inverse,site3_shift_cm_inverse,site4_shift_cm_inverse,S2_multiplier,S3_multiplier,S4_multiplier,redfield_tau21_fs,redfield_tau41_fs,redfield_tau42_fs,experiment_tau21_fs,reported_uncertainty_tau21_fs,experiment_tau41_fs_or_bound,reported_uncertainty_tau41_fs,experiment_tau42_fs,reported_uncertainty_tau42_fs
+WT_oxidized,40,120,70,1,1,1,264,1532,412,439,10,1480,11,227,11
+WT_reduced,0,0,0,1,1,1,508,499,437,455,11,504,12,408,12
+C353A_oxidized,40,60,40,1,0.8,1.2,395,725,398,438,11,853,14,328,14
+C353A_reduced,0,-60,10,1,0.8,1.1,537,1601,397,544,15,>5000,,204,20
+C49A_oxidized,20,20,10,1,1,1,455,504,443,452,9,520,19,524,19
+C49A_reduced,20,0,0,1,1,1,504,535,476,485,13,558,25,537,25
+double_mutant_oxidized,20,-40,-20,1,0.8,1.2,534,988,509,594,17,1642,21,301,21
+double_mutant_reduced,20,-60,10,1,0.8,1.1,525,1884,427,567,20,>5000,,205,24

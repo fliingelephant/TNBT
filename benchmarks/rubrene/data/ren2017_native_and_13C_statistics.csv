@@ -1,0 +1,3 @@
+isotope,measurement_temperature,number_devices,mean_mobility_cm2_Vs,sample_SD_cm2_Vs,reported_99pct_CI_lower_cm2_Vs,reported_99pct_CI_upper_cm2_Vs
+natural_abundance,room_temperature,74,14.59,2.37,13.86,15.32
+fully_13C42,room_temperature,74,12.57,2.23,11.88,13.26

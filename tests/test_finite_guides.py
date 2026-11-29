@@ -99,3 +99,22 @@ def test_optical_guides_reach_each_corresponding_segment():
             assert len(s['times_fs']) == len(s['weights']) == len(s['pathways'])
             assert np.min(s['weights']) > 0
     json.dumps(info)
+
+
+def test_optical_output_tiles_share_the_full_guide_measure():
+    h = np.array([[15., 38.], [38., -24.]])
+    mu = np.array([.6, .9])
+    bath = dict(freq=[145.], rate=[0.], hr=[.1], temp=[293.])
+    kwargs = dict(dual_iters=1, q_samples=2, degree=2, arm_rank=2, back_rank=3,
+                  bundle_rank=2, k_exp=0, basis='wh', return_info=True,
+                  t2_guide=[0, 1, 2], t1_batch_size=1)
+    args = (h, [bath, bath], mu, 2, 2, 2, 3.)
+    *_, all_r, _, full = solve_2des(*args, **kwargs)
+    p, w, d = [1, 2], [1], [0, 2]
+    t1, t2, t3, tile, _, info = solve_2des(*args, t1_save=p, t2_save=w, t3_save=d, **kwargs)
+    np.testing.assert_array_equal(t1, np.array(p) * 3.)
+    np.testing.assert_array_equal(t2, np.array(w) * 3.)
+    np.testing.assert_array_equal(t3, np.array(d) * 3.)
+    assert info['passes'] == full['passes']
+    for path, response in tile.items():
+        np.testing.assert_allclose(response, all_r[path][np.ix_(p, w, d)], atol=2e-12)

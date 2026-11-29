@@ -361,6 +361,13 @@ def gate_fn_for(basis):
 
 
 @partial(jax.jit, static_argnames=('basis', 'degree'))
+def free_mode_gates(parameters, duration_fs, degree, basis):
+    """Ground-state waiting needs only the unforced mode channel."""
+    gates, _ = gate_fn_for(basis)
+    return gates(parameters, duration_fs, degree)[:, 0]
+
+
+@partial(jax.jit, static_argnames=('basis', 'degree'))
 def readout_rows(basis, parameters, offsets, degree, metric=None):
     """Evaluate the declared bath trace after each fractional coherence step."""
     gate, native_rows = gate_fn_for(basis)

@@ -1,5 +1,6 @@
 """Finite-horizon dipole response and isotropic optical spectra."""
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import NamedTuple
 
 import jax
@@ -188,7 +189,7 @@ def solve_2des(
     degree=6, arm_rank=16, back_rank=16, bundle_rank=16,
     dual_arm_rank=None, dual_back_rank=None,
     k_exp=2, krylov_dim=6, observability='full', backbone_bt=True,
-    dual_iters=0, frame_freq=None, t2_save=None,
+    dual_iters=0, frame_freq=None, t2_save=None, t1_save=None, t3_save=None, t2_guide=None,
     pathways=tuple(PATHWAYS), q_samples=24, t2_pilot_samples=4, t3_pilot_samples=2,
     sample_stride=1, t1_batch_size=16, basis='bargmann', custom_metric=None,
     site_energy_shifts=None, return_info=False, _cache=None,
@@ -200,6 +201,10 @@ def solve_2des(
     A zero budget uses only that boundary. Pulses are applied losslessly.
     Each pass uses the previous opposite-direction guide in the same segment and
     charge sector. return_info appends the actual times, weights and ranks for each fit.
+
+    t1_save, t2_save and t3_save select the output tile in integer time steps.
+    The pump and detection pilot grids use the full declared coherence windows.
+    Set t2_guide to the same waiting grid on all tiles to keep the fitted objective fixed.
 
     custom_metric supplies the bath norm and boundaries in LocalMetric coordinates.
 
@@ -226,11 +231,17 @@ def solve_2des(
     if mu.shape != (4, n_sites):
         raise ValueError(f'Dipoles must contain one or four vectors of length {n_sites}.')
     mu1, mu2, mu3, mu4 = mu
-    t1 = list(range(0, n1 + 1, sample_stride))
-    t2 = list(range(n2 + 1)) if t2_save is None else sorted(set(t2_save))
-    t3 = list(range(0, n3 + 1, sample_stride))
-    if not t2 or t2[0] < 0 or t2[-1] > n2 or any(int(t) != t for t in t2):
-        raise ValueError('Waiting-time indices must belong to the specified t2 grid.')
+    def select(steps, grid):
+        if steps is None:
+            return list(grid)
+        selected = sorted(set(steps))
+        if not selected or any(int(i) != i or i not in grid for i in selected):
+            raise ValueError('Optical delay indices must belong to the declared grid.')
+        return selected
+
+    pump_grid, wait_grid, detect_grid = range(0, n1 + 1, sample_stride), range(n2 + 1), range(0, n3 + 1, sample_stride)
+    t1, t2, t3 = select(t1_save, pump_grid), select(t2_save, wait_grid), select(t3_save, detect_grid)
+    wait_grid = t2 if t2_guide is None else select(t2_guide, wait_grid)
 
     active = {k: p for k, p in PATHWAYS.items() if k in pathways and p.detector < n_sites}
     families = [[p for p in active.values() if p.ground_wait == g] for g in (False, True)]
@@ -249,13 +260,15 @@ def solve_2des(
         conjugations = {s: m.from_ortho.conj().swapaxes(-1, -2) @ m.to_ortho.swapaxes(-1, -2)
                         for s, m in enumerate(metrics)
                         if pre['mode_counts'][s] and not m.is_ortho and jnp.iscomplexobj(m.to_ortho)}
-        ground = {}
-        if families[1]:
-            for t in t2:
-                gates = bath_mod.step_gates(basis, pre['site_params'], pre['shared'], t * step_fs, degree,
-                                            n_sites=n_sites, metrics=metrics)
-                forward = {s: g[:, 0] for s, g in enumerate(gates) if pre['mode_counts'][s]}
-                ground[t] = (forward, {s: dual_map(g, metrics[s]) for s, g in forward.items()})
+        @lru_cache(maxsize=2)
+        def ground(t, backward):
+            # Store only the free channel. Repeated pigment classes share maps and
+            # retain independent bath states. Long waiting grids remain bounded.
+            gates = {i: bath_mod.free_mode_gates(pre['site_params'][i], t * step_fs, degree, basis)
+                     for i in set(pre['bath_classes'])}
+            return {s: dual_map(gates[i], metrics[s]) if backward else gates[i]
+                    for s, i in enumerate(pre['bath_classes']) if pre['mode_counts'][s]}
+
         return pre, vacuum, conjugations, ground
 
     prep, vacuum, conjugations, ground = _reuse(cache, 'model', True, prepare)
@@ -303,7 +316,7 @@ def solve_2des(
     def ground_interval(state, t, *, backward, training_sample):
         r, a = state
         a = list(a)
-        for s, g in ground[t][backward].items():
+        for s, g in (ground(t, backward).items() if t else ()):
             a[s] = jnp.einsum('mpq,...mlqr->...mlpr', g, a[s])
         # A direct final contraction accepts a noncanonical state. Sampling a marginal
         # requires right-isometric sibling arms, including the primary vacuum scale.
@@ -312,11 +325,11 @@ def solve_2des(
                 x, y, leg_metrics=metrics, primal=not backward), r, a)
         return r, a
 
-    def detector(sector, guide):
+    def detector(sector, guide, times):
         def run():
             seed = comb_multi.identity_network(n_sites, sector, dtype=dual_arms[0].dtype) if sector else vacuum
-            return evolve(KET_UP.apply(initial(seed, dual_arms), mu4), t3, ranks, backward=True, guide=guide)
-        return _reuse(cache, ('detector', sector, mu4.tobytes()), guide is None, run)
+            return evolve(KET_UP.apply(initial(seed, dual_arms), mu4), times, ranks, backward=True, guide=guide)
+        return _reuse(cache, ('detector', sector, mu4.tobytes(), tuple(times)), guide is None, run)
 
     def pump(times, budgets, guide, use_cache):
         return _reuse(cache, ('pump', mu1.tobytes()), use_cache and guide is None,
@@ -345,12 +358,12 @@ def solve_2des(
                     yield path, t, path.probe.apply(waiting, mu3)
 
     # Quadrature of each physical delay and equal weights for individual pathways.
-    pump_times = quadrature(t1, q_samples)
-    wait_times = quadrature(t2, t2_pilot_samples)
-    wait_interior = quadrature(range(t2[-1] + 1), t2_pilot_samples)
-    detect_times = quadrature(t3, q_samples)
-    detect_interior = quadrature(range(t3[-1] + 1), t3_pilot_samples + 1) if t3_pilot_samples else {0: 1.}
-    pump_interior = quadrature(range(t1[-1] + 1), t2_pilot_samples)
+    pump_times = quadrature(pump_grid, q_samples)
+    wait_times = quadrature(wait_grid, t2_pilot_samples)
+    wait_interior = quadrature(range(wait_grid[-1] + 1), t2_pilot_samples)
+    detect_times = quadrature(detect_grid, q_samples)
+    detect_interior = quadrature(range(detect_grid[-1] + 1), t3_pilot_samples + 1) if t3_pilot_samples else {0: 1.}
+    pump_interior = quadrature(range(pump_grid[-1] + 1), t2_pilot_samples)
     path_names = {path: name for name, path in active.items()}
 
     def pilot_frames(samples, times, axis, previous, *, backward=False, ground_wait=False):
@@ -411,11 +424,12 @@ def solve_2des(
             for s, seeds in incoming.items():
                 df = pilot_frames(seeds, detect_interior, 2, previous.get('detection', {}).get(s))
                 detection[s] = fit(weighted(df, detect_interior), f'detection_{s+1}_{s}')
-            return dict(pump=fit(p1, 'pump_1_0') if t1[-1] else None,
-                        wait=fit(p2, 'wait_1_1') if t2[-1] else None, detection=detection, info=info)
+            return dict(pump=fit(p1, 'pump_1_0') if pump_grid[-1] else None,
+                        wait=fit(p2, 'wait_1_1') if wait_grid[-1] else None, detection=detection, info=info)
 
         pg = previous.get('detection', {})
-        det = {s: detector(s, pg.get(s)) for s in sectors}
+        det_steps = sorted(set(t3) | detect_times.keys())
+        det = {s: detector(s, pg.get(s), det_steps) for s in sectors}
         q3 = {s: [_Snapshot(det[s][t], (None, None, t), w) for t, w in detect_times.items()] for s in sectors}
         def waiting_suffixes():
             q2, q1 = [], []
@@ -436,9 +450,9 @@ def solve_2des(
 
         # mu2 only acts after the adjoint waiting interval. Cache its input across orientations.
         q1, q2 = _reuse(cache, ('suffix', mu3.tobytes(), mu4.tobytes()), not previous, waiting_suffixes)
-        wait_guide = fit(q2, 'wait_1_1') if t2[-1] else None
+        wait_guide = fit(q2, 'wait_1_1') if wait_grid[-1] else None
         pump_samples = []
-        if t1[-1]:
+        if pump_grid[-1]:
             seeds = []
             for path, suffix in q1:
                 for s in _thin(suffix, t2_pilot_samples):
@@ -446,7 +460,7 @@ def solve_2des(
                     seeds.append(s._replace(state=flip(x, False) if path.pump == BRA_UP else x, path=path_names[path]))
             pump_samples = weighted(pilot_frames(seeds, pump_interior, 0, previous.get('pump'),
                                                  backward=True), pump_interior)
-        info['detector_times_fs'] = [t * step_fs for t in t3]
+        info['detector_times_fs'] = [t * step_fs for t in detect_times]
         # Final detector trajectories are themselves the t3 readout. Compress an
         # additional copy into cut weights only when a later forward pass consumes it.
         another_forward = previous and previous['info']['remaining_passes'] > 1
@@ -459,9 +473,9 @@ def solve_2des(
         packed = {}
         for sector in sectors:
             def pack():
-                det = guides['detectors'][sector] if 'detectors' in guides else detector(sector, None)
+                det = guides['detectors'][sector] if 'detectors' in guides else detector(sector, None, t3)
                 return per_draw(lambda xs: comb_multi.prepare_bra_batch(
-                    xs, prep['pair_mats'], prep['log_scales']), list(det.values()))
+                    xs, prep['pair_mats'], prep['log_scales']), [det[t] for t in t3])
             packed[sector] = _reuse(cache, ('readout', sector, mu4.tobytes()), not dual_iters or observability != 'full', pack)
         frames = pump(t1, ranks, guides.get('pump'), observability != 'full')
         names = {p: k for k, p in active.items()}

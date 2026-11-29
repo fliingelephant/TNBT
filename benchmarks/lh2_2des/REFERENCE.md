@@ -2,7 +2,7 @@
 
 This benchmark predicts the signed, absorptive third-order spectrum of isolated *Rhodopseudomonas acidophila* LH2. The primary comparison is the 293 K Keil data. The second endpoint is 80 K. The experimental signal contains ground-state bleach (GSB), stimulated emission (SE), and excited-state absorption (ESA). The target calculation propagates the electronic system and its quantum baths non-perturbatively through all three time intervals. The optical signal is third order in the incident fields. [Keil experiment](https://doi.org/10.1021/acs.jpclett.5c03917) · [Measurement methods](https://doi.org/10.1021/acs.jpclett.5c03917.s001) · [Experimental archive, v1](https://doi.org/10.5281/zenodo.17670923)
 
-**Reference instance.** Use the Cupellini–Lipparini–Cao 300 K molecular-dynamics matrix and revised room-temperature bath/disorder at 293 K. At 80 K use their 77 K crystal matrix and corresponding bath/disorder. Evaluate thermal occupation at the actual experimental temperature. The temperature substitutions and the extension of the published linear-spectroscopy model to the double-excitation sector are benchmark choices. The historical Python runner in this directory implements the older model. [Model paper](https://doi.org/10.1021/acs.jpcb.0c05180) · [Parameter tables](https://doi.org/10.1021/acs.jpcb.0c05180.s001) · [Original model paper (local PDF)](../../../FMO/.knowledge/.raw/doi/10.1021-acs.jpcb.0c05180.pdf) · [Full audit and literature map](../../output/pdf/lh2_2des_reference.pdf)
+**Reference instance.** Use the Cupellini–Lipparini–Cao 300 K molecular-dynamics matrix and revised room-temperature bath/disorder at 293 K. At 80 K use their 77 K crystal matrix and corresponding bath/disorder. Evaluate thermal occupation at the actual experimental temperature. The temperature substitutions and the extension of the published linear-spectroscopy model to the double-excitation sector are benchmark choices. The public runner selects this canonical parameter set by default. Select `--preset legacy_50` for the historical sensitivity model. [Model paper](https://doi.org/10.1021/acs.jpcb.0c05180) · [Parameter tables](https://doi.org/10.1021/acs.jpcb.0c05180.s001) · [Original model paper (local PDF)](../../../FMO/.knowledge/.raw/doi/10.1021-acs.jpcb.0c05180.pdf) · [Full audit and literature map](../../output/pdf/lh2_2des_reference.pdf)
 
 ## Electronic model
 
@@ -84,9 +84,92 @@ Use one positive **20 fs MA map maximum per temperature** across the waiting-tim
 - The pulse archive supplies neither spectral phase nor complete spectral tails. Absolute cold AP/CP gains and the original S2 integration boundary are unresolved. The finite-pulse alternatives, explicit masks and gain columns above make those uncertainties visible.
 - The literature audit located full-ring approximate nonlinear spectra, single-ring quantum-vibronic photon echoes, and non-perturbative full-ring population dynamics. It found no published, numerically converged two-ring LH2 reference with a thermal quantum bath and the full waiting-time-dependent double-manifold ESA response. Use the dimer and population controls for solver validation and Keil for the optical experiment. [Segatta](https://doi.org/10.1021/jacs.7b02130) · [Sardjan](https://doi.org/10.1021/acs.jpcb.0c08126) · [Quantum-vibronic ring echoes](https://doi.org/10.1063/1.4820135)
 
+## Running and scoring
+
+Run these modules from the checkout root with FP64 JAX. Each optical invocation writes one atomic NPZ for one disorder draw and polarization. The record carries the source-order shifts, site permutation, rotating frame, solver provenance, pilot schedule and cost. A fixed projection such as `--pol-idx 0` is a solver control. Use `--polarization MA`, `AP` and `CP` for comparison with the experiment.
+
+```bash
+python -m benchmarks.lh2_2des.run --preset cupellini --draw 0 --pol-idx 0 \
+  --temp-k 293 --bath-bins 64 --basis wh --degree 4 --arm-rank 4 --back-rank 6 \
+  --dt 4 --t1 16 --t3 16 --t2-list 0,4,8,12,16 --out output/lh2/cup-control.npz
+python -m benchmarks.lh2_2des.run --mode bath --temp-k 293 --bath-bins 2048 \
+  --t1 7800 --dt 4 --out output/lh2/bath-293-2048.npz
+```
+
+The bath check compares each independent-mode correlation with four-node Gauss integration on every interval of the deposited table. Report the maximum and RMS complex errors relative to each class's $C(0)$. At 293 K, 64 bins give a largest three-class error of 0.00337 through 100 fs and 0.8461 through 1 ps. Through 7.8 ps the largest errors at 1024, 2048 and 4096 bins are 0.0222, 0.00348 and 0.00144. At 80 K these are 0.0236, 0.00345 and 0.00144. These values characterize the bath representation. Converge the optical readouts separately.
+
+For a matched historical control, use all 50 vibrons, the archived 12050 cm⁻¹ rotating frame, degree 6, ranks 4/6, and the original single direction. The archived clean run used projection 0. Draw `s06` used projection 6 and NumPy seed 6 in the original 18-B850/9-B800 site order, with SDs 135/80 cm⁻¹. The saved legacy results report the 293 K continuum counterterms before the near-zero pole rounding. They retain fit diagnostics. The 35 numerical pole rows distributed here come from the subsequent frozen HPC2 replay of that fit, which avoids platform-dependent least-squares refitting. The 80 K historical runner still evaluates its original fit. [Frozen B850 continuum](data/legacy_ohmic_293K.csv) · [Historical submission](hpc2_lh2_clean50.sbatch)
+
+```bash
+for basis in wh bargmann; do
+  for draw in clean 6; do
+    pol=0
+    if [ "$draw" = 6 ]; then pol=6; fi
+    python -m benchmarks.lh2_2des.run --preset legacy_50 --draw "$draw" --pol-idx "$pol" \
+      --basis "$basis" --degree 6 --arm-rank 4 --back-rank 6 --bundle-rank 12 \
+      --dt 4 --sample-stride 2 --t1 16 --t3 16 --t2-list 0,8,16 \
+      --observability full --dual-iters 1 --out "output/lh2/legacy-${draw}-${basis}.npz"
+  done
+done
+```
+
+For the experimental target, use a global material schedule and split all three delay axes. Each invocation saves one draw, polarization and tile. Every tile carries the same pump and detection horizons, waiting guide, global material grid, model and solver settings. Pulse-suffix propagation may still have to span long intervals to reach a late tile. The scorer checks exact coverage before reading the six pathways. It stages one signed material tensor at a time on local scratch for a tiled run. Set `TMPDIR` to a volume large enough for one complex128 tensor of shape (pump, waiting, detection). The example below requires 0.56 GiB for that tensor.
+
+Qualify the material solver and pilot ranks, time-step accuracy and peak memory on the target hardware before the full schedule. At 2048 modes/site, Hermite degree 6 and arm rank 8, one padded complex128 bath-arm state alone occupies about 1.6 GB across the 27 pigments. Pilot ensembles, detector states and compiler workspaces add to this. The long-window example gives a runnable schedule. Its complete 2048-mode trajectory has not been qualified on one H100. Start with a single small tile and its independent neighboring tile. Increase tile widths only after measuring peak memory and wall time. Keep the global training settings fixed across every tile.
+
+```bash
+# bash. Select one temperature and draw per submission group.
+temp=293
+draw=0
+dir="output/lh2/keil-$temp"
+bins=2048
+base=(--preset cupellini --temp-k "$temp" --draw "$draw" --basis wh --bath-bins "$bins"
+      --dt 2 --degree 6 --arm-rank 8 --back-rank 12 --observability full)
+python -m benchmarks.lh2_2des.run "${base[@]}" --mode linear --t1 1200 --out "$dir/linear-$draw.npz"
+
+global=(--t1 600 --t3 600 --sample-stride 2 --t2-list 0:6600:4
+        --guide-wait 0,20,100,200,500,1000,2000,4000,6000,6600 --t1-batch-size 1)
+# Measure one early tile. Repeat at a late wait and at successively larger widths.
+python -m benchmarks.lh2_2des.run "${base[@]}" "${global[@]}" --polarization MA \
+  --t1-save 0 --t2-save 0:12:4 --t3-save 0 --out "$dir/preflight-$draw.npz"
+
+# Supply the three widths (in saved nodes) that met the memory and time budget.
+pump_nodes=${LH2_PUMP_NODES:?Set measured pump tile width}
+wait_nodes=${LH2_WAIT_NODES:?Set measured waiting tile width}
+detect_nodes=${LH2_DETECT_NODES:?Set measured detection tile width}
+for pol in MA AP CP; do
+  for ((a=0; a<=600; a+=4*pump_nodes)); do
+    for ((b=0; b<=6600; b+=4*wait_nodes)); do
+      for ((c=0; c<=600; c+=4*detect_nodes)); do
+        ea=$((a+4*(pump_nodes-1))); ((ea>600)) && ea=600
+        eb=$((b+4*(wait_nodes-1))); ((eb>6600)) && eb=6600
+        ec=$((c+4*(detect_nodes-1))); ((ec>600)) && ec=600
+        tile="$dir/map-$pol-$draw-$a-$b-$c.npz"
+        [[ -s "$tile" ]] && continue
+        python -m benchmarks.lh2_2des.run "${base[@]}" "${global[@]}" --polarization "$pol" \
+          --t1-save "$a:$ea:4" --t2-save "$b:$eb:4" --t3-save "$c:$ec:4" --out "$tile"
+      done
+    done
+  done
+done
+```
+
+Each loop body can be a separate scheduled task. Scale the widths before materializing a large array of small jobs. Repeat with independent draw IDs, then run the scorer once per temperature. The portable HPC2 pilot accepts runner arguments directly and uses the checkout from which it is submitted.
+
+```bash
+python -m benchmarks.lh2_2des.compare_exp --linear "$dir/linear-*.npz" --response "$dir/map-*.npz" \
+  --raw /path/to/LH2_raw_data.zip --out "$dir/scores.npz"
+```
+
+The scorer locates the linear B800 peak within the interval defined by the bare B850/B800 bright bands. It integrates over the local experimental pixel width. `--linear-fwhm` adds a specified Gaussian instrumental FWHM if characterized. It evaluates the absolute and independently calibrated origins. For ordered fields the Fourier frequency $\Omega$ conjugate to waiting time shifts the two middle pulse frequencies to $\nu_1+\Omega,\nu_3-\Omega$ for rephasing and $\nu_1-\Omega,\nu_3-\Omega$ for nonrephasing. This retains population evolution during the pulses. The detection field enters as the conjugated local oscillator. The default transfer uses flat phase and a Gaussian acquisition line spread with FWHM 33/55 cm⁻¹ applied once. Compare both pulse continuations. Increase the coherence windows, waiting padding and frequency resolution when scores change. The report gives the largest omitted fraction of the discrete waiting kernel's L1 mass at the monitored features and final scored delay.
+
+A separate causal calculation drives the clean $\alpha,\beta$ electronic dimer with the same fields and evaluates all six chronological permutations at external delays (0, 20, 0) and (40, 20, 20) fs. Its score separates exchanging the first two pumps from orderings where the probe arrives before either pump has completed the nominal sequence. It reports all complex contributions and the fractional difference from the full dimer field. This quantifies overlap for this dimer and polarization. Full-ring overlap corrections require additional field orderings. The prediction uses the six ordered material pathways.
+
+The score NPZ includes signed native maps, per-delay errors, diagonal and ESA samples, fixed-window kinetics and the AP/CP denominator masks. The map SEM uses independent disorder draws and the common 20 fs MA normalization. Paired delete-one-draw estimates for cross-peak areas, fitted lifetimes and anisotropy recompute the normalization or ratio after ensemble averaging. All uncertainties condition on the registered 1D origin. The anisotropy mask requires a denominator exceeding three times the pre-overlap RMS at delays at or below −100 fs. Both cold gain hypotheses act on the measured CP intensities. Ensemble predictions use a common field scale. A full kinetics fit requires all measured delays from 100 through 6000 fs. Each requested time in a subset must exist in at least one of the chosen experimental series. The finite-field Fourier readout evaluates fractional material-grid delays directly.
+
 ## Local inputs and primary literature
 
-The numerical package includes 11 CSVs. The links above identify both Hamiltonians, the site table, both bath tables, two absorption files, the pulse spectrum, both kinetic trace files and the legacy 50-mode list. The data directory also contains the archive's original file guide. The raw 2DES maps come from the versioned Zenodo dataset. The local copy used in the audit is in the sibling legacy checkout. [File guide](data/README.txt) · [Source ZIP](https://doi.org/10.5281/zenodo.17670923) · [Local raw ZIP](../../../tnbt/benchmarks/external_data/LH2_raw_data.zip)
+The numerical package includes the 11 reference CSVs and a frozen replay of the legacy continuum. The links above identify both Hamiltonians, the site table, both bath tables, two absorption files, the pulse spectrum, both kinetic trace files and the legacy 50-mode list. The data directory also contains the archive's original file guide. The raw 2DES maps come from the versioned Zenodo dataset. The local copy used in the audit is in the sibling legacy checkout. [File guide](data/README.txt) · [Source ZIP](https://doi.org/10.5281/zenodo.17670923) · [Local raw ZIP](../../../tnbt/benchmarks/external_data/LH2_raw_data.zip)
 
 The table below links to the rendered records in the sibling FMO knowledge base. Its cite keys identify entries in the shared bibliography. The supporting-information tables, workbook and spectral-density ZIP are versioned components of the Cupellini paper and are linked separately above. [KB index](../../../FMO/.knowledge/INDEX.md) · [Bibliography](../../../FMO/.knowledge/references.bib)
 

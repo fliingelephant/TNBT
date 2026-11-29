@@ -1298,8 +1298,14 @@ def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann', *
                        custom_metric=None, site_energy_shifts=None, dtype=None):
     n_sites = hamiltonian.shape[0]
     raw_baths, shared = bath_mod.normalize_bath(bath, n_sites)
-    site_params = [bath_mod.bath_parameters(raw) for raw in raw_baths]
-    mode_counts = [site_params[0].shape[0]] * n_sites if shared else [p.shape[0] for p in site_params]
+    if isinstance(bath, (list, tuple)):
+        first = {}
+        classes = [first.setdefault(id(site), i) for i, site in enumerate(bath)]
+    else:
+        classes = [0] * n_sites if shared else list(range(n_sites))
+    distinct = {i: bath_mod.bath_parameters(raw_baths[i]) for i in set(classes)}
+    site_params = [distinct[0]] if shared else [distinct[i] for i in classes]
+    mode_counts = [len(distinct[i]) for i in classes]
     dim = bath_mod.local_dim(basis, degree)
     site_dims = tuple(tuple(dim for _ in range(m)) for m in mode_counts)
     mpo = build_mpo(hamiltonian, site_energy_shifts=site_energy_shifts)
@@ -1309,8 +1315,15 @@ def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann', *
     active_metrics = [m for m, count in zip(leg_metrics, mode_counts) if count]
     dtype = jnp.result_type(mpo[0][0, 3], *(p for p in site_params if p.size),
                             *jax.tree.leaves(active_metrics), 0j if dtype is None else dtype)
-    gf = bath_mod.step_gates(basis, site_params, shared, step_fs, degree, n_sites=n_sites, adjoint=False, metrics=leg_metrics)
-    gb = [dual_map(g, lm) for g, lm in zip(gf, leg_metrics)]
+    gate, _ = bath_mod.gate_fn_for(basis)
+    native = {i: gate(p, step_fs, degree) for i, p in distinct.items()}
+    gf = [native[i] for i in classes]
+    adjoints = {}
+    for i, lm in zip(classes, leg_metrics):
+        key = (i, id(lm.to_ortho), id(lm.from_ortho))
+        if key not in adjoints:
+            adjoints[key] = dual_map(native[i], lm)
+    gb = [adjoints[i, id(lm.to_ortho), id(lm.from_ortho)] for i, lm in zip(classes, leg_metrics)]
     pair_mats = None if all(lm.is_ortho for lm in leg_metrics) else [lm.to_ortho for lm in leg_metrics]
     log_scales = tuple(lm.log_scale(m) for lm, m in zip(leg_metrics, mode_counts))
     boundaries = tuple(
@@ -1325,7 +1338,7 @@ def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann', *
     return dict(
         boundaries=boundaries, constraints=constraints, mpo=mpo,
         mpo_axes=jax.tree.map(lambda block: 0 if block.ndim == 3 else None, mpo), gates_fwd=gf, gates_bwd=gb, mode_counts=mode_counts,
-        site_dims=site_dims, site_params=site_params, shared=shared,
+        site_dims=site_dims, site_params=site_params, shared=shared, bath_classes=classes,
         basis=basis, degree=degree, leg_metrics=leg_metrics,
         pair_mats=pair_mats, log_scales=log_scales,
     )

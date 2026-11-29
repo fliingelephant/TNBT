@@ -1,8 +1,5 @@
-"""Legacy 27-site LH2 sensitivity model with 1NKZ geometry, Ohmic baths and measured vibrons.
-
-The signed Qy axis is ND to NB. The benchmark REFERENCE.md specifies the independent
-Cupellini Hamiltonians and distinguishes them from this historical model.
-"""
+"""Deposited Cupellini inputs and the historical 1NKZ sensitivity model (cm⁻¹, fs)."""
+import re
 import zipfile
 from collections import defaultdict
 from pathlib import Path
@@ -59,7 +56,7 @@ def build_lh2_hamiltonian(
     e_alpha=12310.0, e_beta=12130.0, e_b800=12465.0,
     v_intra=320.0, v_inter=255.0, c_dd=135000.0,
 ):
-    """Canonical 27x27 Rps. acidophila LH2 Hamiltonian (cm^-1).
+    """Historical 27x27 Rps. acidophila LH2 Hamiltonian (cm^-1).
 
     Uses point dipoles on the 1NKZ geometry for non-nearest neighbors and prescribed B850
     nearest-neighbor magnitudes (v_intra at 9.45 A and v_inter at 9.00 A).
@@ -157,7 +154,7 @@ def fit_ohmic_cptp(xi, wc, temp_k, *, t_max=500.0, n_modes=14, alpha_cap=1.8):
     return dict(freq=w_s, rate=g_s, hr=(c_s / w_s) ** 2, temp=np.zeros_like(w_s)), diag
 
 
-def build_lh2_bath(temp_k=293.0, *, xi_b850=0.40, xi_b800=0.12, wc=200.0, top_vib=50, vib_gamma=0.0, t_max=500.0):
+def build_lh2_bath(temp_k=293.0, *, xi_b850=0.40, xi_b800=0.12, wc=200.0, top_vib=50, vib_gamma=0.0, t_max=500.0, frozen=False):
     """Per-site (18 B850 + 9 B800) CPTP bath with all 50 undamped intramolecular modes by default."""
     vib_w = vib_hr = np.empty(0)
     if top_vib:
@@ -166,7 +163,16 @@ def build_lh2_bath(temp_k=293.0, *, xi_b850=0.40, xi_b800=0.12, wc=200.0, top_vi
             raise ValueError(f'Requested {top_vib} vibrons. The legacy table contains {len(sd)} modes.')
         order = np.sort(np.argsort(-(sd[:, 0] * sd[:, 1]))[:top_vib])
         vib_w, vib_hr = sd[order].T
-    b_850, d_850 = fit_ohmic_cptp(xi_b850, wc, temp_k, t_max=t_max)
+    if frozen:
+        if (temp_k, xi_b850, wc, t_max) != (293, 0.40, 200, 500):
+            raise ValueError("The frozen continuum belongs to the 293 K legacy benchmark.")
+        f, rate, hr = np.loadtxt(DATA_DIR / 'legacy_ohmic_293K.csv', delimiter=',', skiprows=1).T
+        b_850 = dict(freq=f, rate=rate, hr=hr, temp=np.zeros_like(f))
+        # The archived runner computed the counterterm before rounding near-zero poles.
+        d_850 = dict(n_modes=len(f), lam_target=160., lam_fit=159.9992284431999,
+                     source='frozen 293 K HPC2 audit realization; saved legacy counterterm')
+    else:
+        b_850, d_850 = fit_ohmic_cptp(xi_b850, wc, temp_k, t_max=t_max)
     ratio = xi_b800 / xi_b850
     b_800 = dict(freq=b_850['freq'].copy(), rate=b_850['rate'].copy(), hr=b_850['hr'] * ratio, temp=b_850['temp'].copy())
     d_800 = dict(d_850, lam_target=d_850['lam_target'] * ratio, lam_fit=d_850['lam_fit'] * ratio)
@@ -209,29 +215,123 @@ def lh2_hamiltonian_for_temp(temp_k=293.0, *, add_reorg=True, sigma_b850=0.0, si
     return h, dipoles, baths, diag
 
 
-def load_lh2_exp_2des(temp_k=293, pol='MA', t2_list=(0, 100, 200, 500, 1000), zip_path=EXP_ZIP):
-    """Load phased experimental 2DES maps (w1=pump, t2, w3=probe) from LH2_raw_data.zip."""
-    t_str = f'{int(temp_k)} K'
-    with zipfile.ZipFile(zip_path) as z:
-        prefix = None
-        for n in z.namelist():
-            if f'2DES/{t_str}/' in n and f'_{pol}' in n and '2D_Total_Real_0 fs.txt' in n:
-                prefix = n.rsplit('/', 1)[0]
-                break
-        if prefix is None:
-            raise FileNotFoundError(f'No {t_str} {pol} 2DES folder in {zip_path}')
+def cupellini(temp_k, bins):
+    """Bin the three linearly interpolated q=J/pi tables, preserving ∫q and ∫q/ν."""
+    if temp_k not in (293, 80):
+        raise ValueError('The Cupellini reference temperatures are 293 K and 80 K.')
+    tab = np.loadtxt(DATA_DIR / f'bath_q_{temp_k}K.csv', delimiter=',', skiprows=1)
+    nu, q = tab[:, 0], tab[:, 1:]
+    if not 1 <= bins < len(nu):
+        raise ValueError(f'bath bins must be in 1..{len(nu) - 1}.')
+    width = np.diff(nu)[:, None]
+    slope = np.diff(q, axis=0) / width
+    area = width * (q[:-1] + q[1:]) / 2
+    lam = slope * width
+    lam[1:] += (q[1:-1] - nu[1:-1, None] * slope[1:]) * np.log1p(width[1:] / nu[1:-1, None])
+    edges = np.linspace(0, len(area), bins + 1, dtype=int)[:-1]
+    g2 = np.add.reduceat(area, edges, axis=0)
+    lam_bins = np.add.reduceat(lam, edges, axis=0)
+    baths = {}
+    for cls, weight, shift in zip(('B850_alpha', 'B850_beta', 'B800'), g2.T, lam_bins.T):
+        keep = weight > 0
+        f = weight[keep] / shift[keep]
+        baths[cls] = dict(freq=f, rate=np.zeros_like(f), hr=weight[keep] / f**2, temp=np.full_like(f, temp_k))
+    sites = np.genfromtxt(DATA_DIR / 'sites.csv', delimiter=',', names=True, dtype=None, encoding='utf-8')
+    h = np.loadtxt(DATA_DIR / f'H_vertical_{temp_k}K.csv', delimiter=',', skiprows=1)[:, 1:]
+    mu = np.column_stack([sites[f'dipole_{axis}_source_units'] for axis in 'xyz'])
+    return (
+        h,
+        mu,
+        [baths[name] for name in sites['pigment']],
+        sites[f'sigma_{temp_k}_cm1'],
+        dict(lambda_cm=dict(zip(baths, lam.sum(axis=0).tolist())), bins=bins, bandwidth_cm=float(nu[-1])),
+    )
+
+
+def instance(preset, temp_k, draw, *, bins=128, top_vib=50, vib_gamma=0.0, legacy_sigmas=(135.0, 80.0)):
+    """One frozen disorder realization, drawn in original source order before folding the ring."""
+    units = np.array([0, 8, 1, 7, 2, 6, 3, 5, 4])
+    if preset == 'cupellini':
+        h, mu, baths, sigma, info = cupellini(temp_k, bins)
+        order = (3 * units[:, None] + np.arange(3)).ravel()
+        frame = float(np.trace(h) / len(h))
+    elif preset == 'legacy_50':
+        h, mu, baths, info = lh2_hamiltonian_for_temp(
+            temp_k, top_vib=top_vib, vib_gamma=vib_gamma, frozen=temp_k == 293
+        )
+        sigma = np.repeat(legacy_sigmas, [18, 9])
+        order = np.column_stack((2 * units, 2 * units + 1, 18 + units)).ravel()
+        frame = 12050.0
+    else:
+        raise ValueError(f'Unknown LH2 preset {preset!r}.')
+    shift = np.zeros(len(h)) if draw == 'clean' else np.random.default_rng(int(draw)).normal(0.0, sigma)
+    # A common frame for all realizations keeps material spectra on identical axes.
+    return (
+        (h + np.diag(shift))[np.ix_(order, order)],
+        mu[order],
+        [baths[i] for i in order],
+        frame,
+        dict(**info, site_order=order.tolist(), shift_cm=shift.tolist()),
+    )
+
+
+def load_lh2_exp_2des(temp_k=293, pol='MA', t2_list=None, zip_path=EXP_ZIP):
+    """Read native phased maps as (pump, waiting, probe), with exact waiting-time matching."""
+    with zipfile.ZipFile(zip_path) as archive:
+        pattern = re.compile(
+            rf'(?:^|/)2DES/{int(temp_k)} K/([^/]*_{pol}(?:_phased)?)/2D_Total_Real_(-?\d+(?:\.\d+)?) fs\.txt$'
+        )
+        files = {}
+        for name in archive.namelist():
+            match = pattern.search(name)
+            if match:
+                delay = float(match[2])
+                if delay in files:
+                    raise ValueError(f'Ambiguous {temp_k} K {pol} archive map at {delay} fs.')
+                files[delay] = name
+        if not files:
+            raise FileNotFoundError(f'No {temp_k} K {pol} 2DES maps in {zip_path}.')
+        t2 = np.array(sorted(files) if t2_list is None else t2_list, dtype=float)
         maps = []
         w1 = w3 = None
-        loaded_t2 = []
-        for t2 in t2_list:
-            fn = f'{prefix}/2D_Total_Real_{int(t2)} fs.txt'
-            if fn not in z.namelist():
-                continue
-            mat = np.loadtxt(z.open(fn))
-            ax_col = mat[0, 1:] * 1000.0  # excitation / pump w1 (cm^-1)
-            ax_row = mat[1:, 0] * 1000.0  # detection / probe w3 (cm^-1)
-            data = mat[1:, 1:].T          # transpose to (w1, w3) matching TNBT!
-            w1, w3 = ax_col, ax_row
-            maps.append(data)
-            loaded_t2.append(float(t2))
-    return dict(w1=w1, w3=w3, t2=np.array(loaded_t2), s_real=np.stack(maps, axis=1), folder=prefix)
+        if not len(t2):
+            raise ValueError('Select at least one experimental delay.')
+        for t in t2:
+            if t not in files:
+                raise KeyError(f'Missing {temp_k} K {pol} map at exactly {t} fs.')
+            with archive.open(files[t]) as src:
+                data = np.loadtxt(src)
+            a, b = data[0, 1:] * 1000, data[1:, 0] * 1000
+            if maps and not (np.array_equal(a, w1) and np.array_equal(b, w3)):
+                raise ValueError(f'Native frequency grids differ at {t} fs.')
+            w1, w3 = a, b
+            maps.append(data[1:, 1:].T)
+    return dict(w1=w1, w3=w3, t2=t2, s_real=np.stack(maps, axis=1), folder=files[t2[0]].rsplit('/', 1)[0])
+
+
+def cupellini_correlation(temp_k, bins, times):
+    """Compare each finite-bath C(t) to Gauss integration of the original linear table."""
+    times = np.asarray(times, dtype=float)
+    _, _, baths, _, _ = cupellini(temp_k, bins)
+    tab = np.loadtxt(DATA_DIR / f'bath_q_{temp_k}K.csv', delimiter=',', skiprows=1)
+    nodes, weights = np.polynomial.legendre.leggauss(4)
+    frac = 0.5 * (1 + nodes)
+    dw = np.diff(tab[:, 0])
+    w = (tab[:-1, 0, None] + dw[:, None] * frac).ravel()
+    q = tab[:-1, None, 1:] + np.diff(tab[:, 1:], axis=0)[:, None, :] * frac[None, :, None]
+    areas = (q * (0.5 * dw[:, None] * weights)[..., None]).reshape(-1, 3)
+    thermal = areas / np.tanh(w[:, None] / (2 * KB_CM_PER_K * temp_k))
+    exact = np.empty((len(times), 3), complex)
+    approx = np.empty_like(exact)
+    for start in range(0, len(times), 128):
+        sl = slice(start, start + 128)
+        phases = np.outer(CM_TO_RAD_FS * times[sl], w)
+        exact[sl] = np.cos(phases) @ thermal - 1j * np.sin(phases) @ areas
+    for c, b in enumerate((baths[0], baths[2], baths[1])):
+        freq = b['freq']
+        g2 = b['hr'] * freq**2
+        phases = np.outer(times * CM_TO_RAD_FS, freq)
+        approx[:, c] = (
+            np.cos(phases) @ (g2 / np.tanh(freq / (2 * KB_CM_PER_K * temp_k))) - 1j * np.sin(phases) @ g2
+        )
+    return exact, approx

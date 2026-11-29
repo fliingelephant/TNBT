@@ -37,3 +37,14 @@ Hallett et al. used two electrically tunable InAs quantum dots in a split-diode 
 The shared register links the primary manuscripts and reports their access status. [Benchmark source register](../PRIMARY_SOURCES.md)
 
 Local records for the main calculations and experiments are available in the shared knowledge base. [Richter and Cygorek](../../../FMO/.knowledge/2610.10259_numerically-exact-simulation-of-open-quantum-networks-with-s.md) · [Hallett two-dot experiment](../../../FMO/.knowledge/10-1103-1xsb-bf5r.md) · [Two-emitter phonon theory](../../../FMO/.knowledge/10-1103-physrevresearch-6-033231.md)
+
+## Public benchmark runner
+
+Run one emitter count and bath choice per command from the refactor checkout. The default 4 K model uses positive undamped midpoint modes from zero to the ACE example's 10 rad ps⁻¹ cutoff. The grid size depends on the requested observation time. Override `--modes` and `--w-max-rad-ps` separately for grid and bandwidth convergence. On this half-integer frequency grid, `sign_reversal_ps` marks the first sign reversal of the bath correlation and `t_rec_ps` marks its full recurrence. The runner checks the complex correlation and the independent-boson coherence across the simulation window.
+
+```bash
+python -m benchmarks.qd_superradiance.run --n-sites 4 --gamma-inv-ps 500 --t-max-ps 999.9 --dt-ps 0.1 --basis wh --degree 4 --arm-rank 8 --back-rank 16 --observability full --guide-horizon-ps 999.9 --guide-samples 24 --save output/qd/n4_4K.npz
+python -m benchmarks.qd_superradiance.run --n-sites 8 --gamma-inv-ps 500 --t-max-ps 999.9 --dt-ps 0.1 --basis wh --degree 4 --arm-rank 8 --back-rank 16 --observability full --guide-horizon-ps 999.9 --guide-samples 24 --save output/qd/n8_4K.npz
+```
+
+These examples sample the full scoring horizon. A shorter pilot can reduce cost. Compare it against the full-horizon guide at matched rank and refine the sampling on held-out intensity and occupation values. The separate controls are `--no-phonons` for the Dicke ladder and `--gamma 1` for the Hilbert–Schmidt electronic norm. Use `--gamma-inv-ps 5` or `50` with `--dt-ps 0.01` for the inset. The NPZ stores `times_ps`, trace, site occupations, total excitation, the dimensionless collective strength and the jump intensity in ps⁻¹. Metadata includes quadrature checks, common reference coverage, signed interval scores and the peak in the actual observation window. A partial checkpoint sets `complete` to false.

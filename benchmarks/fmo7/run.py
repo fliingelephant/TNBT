@@ -1,85 +1,93 @@
-"""7-site FMO @ 77 K & 300 K benchmark against converged DAMPF references."""
+"""Run and score one of the deposited seven-site Lorenzoni DAMPF trajectories."""
 import argparse
-import dataclasses
 import json
-import time
-from pathlib import Path
 
-import jax
 import numpy as np
 
-jax.config.update('jax_enable_x64', True)
-
-from bench import flops
-flops.install()
-
-from bench.case import load_case
-import tnbt
-
-FMO_ROOT = Path('/Users/zhou/autoresearch/FMO')
+from benchmarks.fmo7 import models
+from benchmarks.runtime import guide_times, measure, provenance, save_npz
+from tnbt import solve
+from tnbt.tn import comb_1ex
 
 
-def eval_case(temp_k, variant='laser', **kwargs):
-    case_path = FMO_ROOT / f'cases/dev/fmo7_{temp_k}K_1000fs.json'
-    case = load_case(str(case_path))
-    if variant == 'exciton6':
-        assert temp_k == 77, 'exciton6 reference is 77 K only'
-        ref_path = (FMO_ROOT / 'refs/zenodo_16894519/extracted/DAMPF_FMO_EET_77K/output_data'
-                    / 'Excited_exciton_6_rhotel_BD_27_dt_1.0_NB_10.npy')
-        ref = np.load(ref_path)[: int(case.t_max) + 1].copy()
-        _, evecs = np.linalg.eigh(np.asarray(case.hamiltonian, dtype=np.float64))
-        v = evecs[:, 6]
-        rho0 = np.outer(v, v.conj()).astype(np.complex128)
-        case = dataclasses.replace(case, rho0=rho0)
-        ref[0] = rho0
-    else:
-        ref_path = FMO_ROOT / f'refs/bench/fmo7_{temp_k}K_1000fs.npz'
-        ref = np.load(ref_path)['rho']
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--temp', type=int, default=77, choices=(77, 300))
+    p.add_argument('--variant', default='s1', choices=('s1', 's4', 'e7'))
+    p.add_argument('--t-max-fs', type=float, default=1000.)
+    p.add_argument('--dt-fs', type=float, default=4.)
+    p.add_argument('--dt-out-fs', type=float, default=1.)
+    p.add_argument('--basis', choices=('wh', 'bargmann', 'fock'), default='wh')
+    p.add_argument('--degree', type=int, default=4)
+    p.add_argument('--arm-rank', type=int, default=8)
+    p.add_argument('--back-rank', type=int, default=16)
+    p.add_argument('--observability', choices=('none', 'trace_only', 'full'), default='trace_only')
+    p.add_argument('--guide-horizon-fs', type=float, help='Default: scored trajectory duration.')
+    p.add_argument('--guide-samples', type=int, default=24, help='Include both ends. Zero selects every step.')
+    p.add_argument('--shadows', type=int, default=0, help='Zero selects all 48 traceless Hermitian sensors.')
+    p.add_argument('--seed', type=int, default=0)
+    p.add_argument('--bundle-rank', type=int, default=12)
+    p.add_argument('--backbone-bundle-rank', type=int, default=16)
+    p.add_argument('--dual-arm-rank', type=int, default=6)
+    p.add_argument('--dual-back-rank', type=int, default=12)
+    p.add_argument('--dual-iters', type=int, default=0)
+    p.add_argument('--k-exp', type=int, default=2)
+    p.add_argument('--krylov-dim', type=int, default=8)
+    p.add_argument('--checkpoint-every', type=int, default=100, help='Output samples between partial saves (0 disables).')
+    p.add_argument('--save', required=True, help='Output NPZ with native time, density, eigenvectors and JSON metadata.')
+    a = p.parse_args(argv)
+    if not 0 < a.t_max_fs <= 1000 or min(a.dt_fs, a.dt_out_fs) <= 0:
+        p.error('The source window is (0,1000] fs. Both steps must be positive.')
+    if not np.isclose(a.t_max_fs / a.dt_out_fs, round(a.t_max_fs / a.dt_out_fs), atol=1e-9, rtol=0):
+        p.error('t-max-fs must lie on the output grid.')
+    if a.shadows < 0 or a.checkpoint_every < 0 or (a.temp, a.variant) not in models.TRAJECTORIES:
+        p.error('Invalid sensor count, checkpoint interval or temperature/variant combination.')
+    case, u, ref_t, ref = models.load_case(a.temp, a.variant, t_max_fs=a.t_max_fs, dt_out_fs=a.dt_out_fs)
+    targets, pilot = None, {}
+    if a.observability == 'full':
+        horizon = a.t_max_fs if a.guide_horizon_fs is None else a.guide_horizon_fs
+        if not 0 <= horizon <= a.t_max_fs:
+            p.error('The guide horizon must be inside the experiment.')
+        pilot['guide_times_fs'] = guide_times(horizon, a.dt_fs, a.guide_samples)
+        if a.shadows:
+            targets = comb_1ex.shadow_observables(7, a.shadows, seed=a.seed)
+            scale = 1 / np.sqrt(a.shadows)
+            for network in targets:
+                network[0] = {key: scale * block for key, block in network[0].items()}
+        else:
+            targets = models.density_observables()
+    meta = dict(**provenance(), args=vars(a), model='Lorenzoni DAMPF',
+                source='10.5281/zenodo.16894519', trajectory=models.TRAJECTORIES[a.temp, a.variant][0],
+                modes_per_site=len(case['bath']['freq']), sensors=len(targets) if targets is not None else 0,
+                preparation_max_error=float(np.abs(case['rho0'] - ref[0] / ref[0].trace()).max()),
+                eigengauge='largest site amplitude positive')
+    times, rhos = [], []
+    def save(complete):
+        density = np.asarray(rhos)
+        scores = models.score(times, density, ref_t, ref, u)
+        if complete and not scores['n_scored']:
+            raise ValueError('The chosen output grid contains no positive native DAMPF sample.')
+        details = dict(meta, scores=scores, complete=complete)
+        save_npz(a.save, times_fs=np.asarray(times), rho=density, exciton_eigenvectors=u,
+                 meta=json.dumps(details, allow_nan=False, default=lambda x: np.asarray(x).tolist()))
+        return scores
 
-    flops.TOTAL[0] = 0.0
-    t0 = time.perf_counter()
-    times, rhos, info = tnbt.solve(case, **kwargs)
-    wall = time.perf_counter() - t0
-    fl_T = flops.TOTAL[0] / 1e12
+    def emit(t, rho):
+        times.append(t)
+        rhos.append(np.asarray(rho))
+        if a.checkpoint_every and (len(times) - 1) % a.checkpoint_every == 0 and t < a.t_max_fs:
+            save(False)
 
-    errs = np.max(np.abs(rhos - ref), axis=(1, 2))
-    pop_errs = np.max(np.abs(np.diagonal(rhos, 0, 1, 2).real - np.diagonal(ref, 0, 1, 2).real), axis=1)
-    bad = np.where(errs > 0.01)[0]
-    reach = float(times[bad[0] - 1]) if len(bad) and bad[0] > 0 else (0.0 if len(bad) else float(times[-1]))
-    tr_err = float(np.max(np.abs(np.trace(rhos, axis1=1, axis2=2) - 1.0)))
-    return dict(
-        times=times, rhos=rhos, ref=ref, info=info,
-        reach=reach, max_err=float(np.max(errs)), max_pop_err=float(np.max(pop_errs)),
-        tr_err=tr_err, flops_T=fl_T, wall=wall,
-    )
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--temp', type=int, default=300, choices=[77, 300])
-    parser.add_argument('--variant', default='laser', choices=['laser', 'exciton6'])
-    parser.add_argument('--save', default='')
-    args = parser.parse_args()
-
-    configs = [
-        ('plain     a=8  b=8 ', dict(arm_rank=8,  back_rank=8,  metric='plain')),
-        ('full-tree a=8  b=8 ', dict(arm_rank=8,  back_rank=8,  metric='full', backbone_bt=True)),
-        ('full-tree a=12 b=12', dict(arm_rank=12, back_rank=12, metric='full', backbone_bt=True)),
-    ]
-    print(f'=== FMO7 {args.temp} K ({args.variant}, 1000 fs) ===', flush=True)
-    print(f'{"config":20s} | {"reach":7s} | {"max_rho":8s} | {"max_pop":8s} | {"tr_err":8s} | {"flops_T":7s} | {"wall":6s} | lags')
-    print('-' * 92)
-    last = None
-    for name, kw in configs:
-        res = eval_case(args.temp, variant=args.variant, **kw)
-        last = res
-        print(f'{name:20s} | {res["reach"]:7.1f} | {res["max_err"]:8.5f} | {res["max_pop_err"]:8.5f} | '
-              f'{res["tr_err"]:8.1e} | {res["flops_T"]:7.3f} | {res["wall"]:5.1f}s | {res["info"].get("lags_used")}',
-              flush=True)
-    if args.save and last is not None:
-        out = Path(args.save)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(out, times=last['times'], rhos=last['rhos'], ref=last['ref'], info=json.dumps(last['info']))
+    with measure() as cost:
+        info = solve(case, emit=emit, step_fs=a.dt_fs, degree=a.degree, arm_rank=a.arm_rank,
+                     back_rank=a.back_rank, basis=a.basis, observability=a.observability,
+                     stop_tol=0., observables=targets, dual_iters=a.dual_iters, seed=a.seed,
+                     bundle_rank=a.bundle_rank, backbone_bundle_rank=a.backbone_bundle_rank,
+                     dual_arm_rank=a.dual_arm_rank, dual_back_rank=a.dual_back_rank,
+                     k_exp=a.k_exp, krylov_dim=a.krylov_dim, **pilot)
+    meta.update(info=info, cost=cost)
+    scores = save(True)
+    print(json.dumps(dict(scores=scores, cost=cost)), flush=True)
 
 
 if __name__ == '__main__':

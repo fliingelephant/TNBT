@@ -52,3 +52,14 @@ Compare predictions on the common native times. Report the maximum population er
 The 77 K main calculation uses local Fock dimensions 10 for the first four pseudomodes and 4 for the rest. The 300 K main calculation uses 16, 16, 16, 16, 16, 14, 14, then 8 for the remaining modes. Increase the numerical basis, bond dimension and time resolution independently for a new solver. The paper’s rephasing 2D spectra in Fig. 5 use a dimer with the FMO bath and sum stimulated emission and ground-state bleach. The seven-site records validate transfer, and the paper also calculates seven-site linear absorption and circular dichroism. The independent eight-site channel and FMO optical references have different Hamiltonians, preparations and observables. [Eight-site channel](../fmo8_411/REFERENCE.md) · [FMO 2DES](../fmo7_2des/REFERENCE.md)
 
 The complete Rätsep–Freiberg article was unavailable directly for this audit. It provides the original line-narrowing experiment and extraction of the mode strengths. All 62 benchmark pairs were checked against the complete Lorenzoni SI and its source input. To audit the original sample and line-by-line experimental uncertainties, obtain the Rätsep–Freiberg paper. [Original experiment, DOI 10.1016/j.jlumin.2007.02.053](https://doi.org/10.1016/j.jlumin.2007.02.053) · [Lorenzoni model and supplement](https://doi.org/10.1126/sciadv.ady6751)
+
+## Public benchmark runner
+
+Run one trajectory per command from the refactor checkout. The example uses a sampled full-density guide. Recheck the physical guide horizon, sample count, bath degree, and arm and backbone ranks before assigning a convergence uncertainty.
+
+```bash
+python -m benchmarks.fmo7.run --temp 77 --variant s1 --t-max-fs 1000 --dt-fs 4 --dt-out-fs 1 --basis wh --degree 6 --arm-rank 8 --back-rank 16 --observability full --shadows 4 --guide-horizon-fs 1000 --guide-samples 24 --save output/fmo7/s1_77.npz
+python -m benchmarks.fmo7.run --temp 300 --variant s1 --t-max-fs 1000 --dt-fs 4 --dt-out-fs 1 --basis wh --degree 6 --arm-rank 8 --back-rank 16 --observability full --shadows 4 --guide-horizon-fs 1000 --guide-samples 24 --save output/fmo7/s1_300.npz
+```
+
+Use `--shadows 0` for all 48 orthonormal traceless Hermitian sensors. A positive count uses seeded shadow sensors. Compare the two on a short trajectory and check the scored matrix elements on held-out times. Use `--variant s4` or `--variant e7` at 77 K for the matched secondary records. `--observability trace_only` gives the conserved-trace control. The output stores `times_fs`, the complete complex `rho`, the eigenvectors used for scoring, and JSON metadata under `meta`. Partial snapshots use the same columns and set `complete` to false.

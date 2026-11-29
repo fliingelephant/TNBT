@@ -10,6 +10,30 @@ from benchmarks.qd_superradiance import models as qd
 from benchmarks.qd_superradiance import reference, run as qd_run
 
 
+@pytest.mark.parametrize('shape', [(3, 9, 5), (3, 5, 9)])
+@pytest.mark.parametrize('left', [False, True])
+@pytest.mark.parametrize('dtype', [np.float64, np.complex128])
+def test_operation_model_prices_packed_reflectors_and_partial_q(shape, left, dtype):
+    import jax
+    import jax.numpy as jnp
+    from benchmarks.runtime import _program_costs
+
+    a = jax.ShapeDtypeStruct(shape, dtype)
+    b, m, n = shape
+    k = min(m, n)
+    # LAPACK stores only the first k reflector columns in the applied panel.
+    c = jax.ShapeDtypeStruct((b, m, 2) if left else (b, 2, m), dtype)
+    def apply(matrix, target):
+        raw, taus = jnp.linalg.qr(matrix, mode='raw')
+        return jax.lax.linalg.ormqr(raw.mT[..., :k], taus, target, left=left)
+    work, dots, unknown = _program_costs({jax.make_jaxpr(apply)(a, c): 1})
+    factor = 4 if dtype == np.complex128 else 1
+    geqrf = 2 * max(m, n) * k**2 - 2 * k**3 / 3
+    ormqr = 4 * 2 * (k * m - k * (k - 1) / 2)
+    assert work == pytest.approx(b * factor * (geqrf + ormqr))
+    assert dots == unknown == 0
+
+
 def test_fmo_inputs_and_traceless_density_objective():
     basis = np.asarray(fmo.density_observables())
     assert basis.shape == (48, 7, 7)

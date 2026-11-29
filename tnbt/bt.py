@@ -131,6 +131,16 @@ def svd_right(matrix, cap=math.inf):
     if rank == rows:
         q, r = qr(matrix.T.conj())
         return r.T.conj(), q.T.conj()
+    if jax.default_backend() == 'cpu' and columns > 2 * rows:
+        # Mᴴ = Q R. Apply the stored reflectors only to the retained small
+        # vectors. Multiplying by Rᴴ preserves empty source rows exactly.
+        raw, taus = jnp.linalg.qr(matrix.conj().T, mode='raw')
+        packed = raw.T
+        small = jnp.triu(packed[:rows]).conj().T
+        _, _, vh = lax.linalg.svd(small, full_matrices=False, algorithm=lax.linalg.SvdAlgorithm.QR)
+        v = vh[:rank].conj().T
+        lifted = lax.linalg.ormqr(packed, taus, jnp.pad(v, ((0, columns - rows), (0, 0))))
+        return small @ v, lifted.conj().T
     right, _ = _thin_right_svd(matrix, rank)
     # Project the source so an empty sector row stays exactly zero.
     return matrix @ right.conj().T, right
@@ -177,8 +187,8 @@ def _weighted_frame(active, weight, kept, action_tol=None):
         else:
             r_mat = active
         u_act = jnp.where(obs_mask[None, :], u_obs, 0.0)
-        p_null = jnp.eye(active.shape[0], dtype=active.dtype) - u_act @ u_act.conj().T
-        u_null, _ = leading_left(p_null @ r_mat, kept)
+        unobserved = r_mat - u_act @ (u_act.conj().T @ r_mat)
+        u_null, _ = leading_left(unobserved, kept)
         cands = jnp.concatenate((u_act, u_null), axis=1)
         prio = jnp.concatenate((
             jnp.where(obs_mask, 0, 2),
@@ -247,9 +257,12 @@ class TraceFrame(NamedTuple):
         u = t.at[0].add(phase)
         return cls(u, 2 / jnp.vdot(u, u).real, -phase)
 
-    def apply(self, rows, *, inverse=False):
+    def apply(self, rows, *, inverse=False, stride=1):
         phase = self.phase.conj() if inverse else self.phase
-        return phase * (rows - jnp.outer(rows @ self.vector, self.beta * self.vector.conj()))
+        change = jnp.outer(rows[:, ::stride] @ self.vector, self.beta * self.vector.conj())
+        if stride == 1:
+            return phase * (rows - change)
+        return phase * rows.at[:, ::stride].add(-change)
 
 
 def _supported_split(matrix, cap, weight, threshold, *, measured_state=None, column_scale=None):
@@ -482,9 +495,10 @@ def _cut_left(matrix, cap, *, include=None, action=None, weight=None):
     return q, q.conj().T @ matrix
 
 
-def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=False):
+def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=False, trace_stride=1):
     """Golub-Hoffman-Stewart optimal rank-<=cap cut `M ~= L Q` preserving `(L Q) t == M t`.
 
+    A compact covector sets `t[::trace_stride]`; its other entries are zero.
     Active rows are orthonormal and `Q t == tau e_0` with real nonnegative tau.
     `active=True` sets unused rows to zero so an empty state direction cannot carry trace.
     Minimizes `||(M - L Q) W^H||_F` (or `||M - L Q||_F` when `weight is None`).
@@ -513,23 +527,25 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
         tau0 = jnp.asarray(0.0, dtype=real_dtype)
         return (*_pad_cut_factors(left, basis, cap), tau0) if pad else (left, basis, tau0)
 
+    m_trace = matrix[:, ::trace_stride]
+    image = m_trace @ that
     if not active and columns <= min(cap, rows):
         eye_c = jnp.eye(columns, dtype=dtype)
         left, basis, tau = lax.cond(
             has_t,
-            lambda _: (rotation.apply(matrix).at[:, 0].set(matrix @ that),
-                       rotation.apply(eye_c, inverse=True), t_norm.astype(real_dtype)),
+            lambda _: (rotation.apply(matrix, stride=trace_stride).at[:, 0].set(image),
+                       rotation.apply(eye_c, inverse=True, stride=trace_stride), t_norm.astype(real_dtype)),
             lambda _: (matrix, eye_c, jnp.asarray(0.0, dtype=real_dtype)),
             None,
         )
         return (*_pad_cut_factors(left, basis, cap), tau) if pad else (left, basis, tau)
 
-    m_rot = rotation.apply(matrix).at[:, 0].set(matrix @ that)
-    w_rot = None if weight is None else rotation.apply(weight)
+    m_rot = rotation.apply(matrix, stride=trace_stride).at[:, 0].set(image)
+    w_rot = None if weight is None else rotation.apply(weight, stride=trace_stride)
     w_sub = None if w_rot is None else w_rot[:, 1:]
     m0 = m_rot[:, 0]
     u0, m0_n = unit_norm(m0)
-    _, bound_n = unit_norm(jnp.abs(matrix) @ jnp.abs(that))
+    _, bound_n = unit_norm(jnp.abs(m_trace) @ jnp.abs(that))
     gamma_n = columns * jnp.finfo(dtype).eps
     has_m0 = has_t & (m0_n > gamma_n * bound_n)
 
@@ -541,17 +557,23 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
         return _cut_unconstrained(m, k, w)
 
     def _with_m0(_):
-        v0 = m_rot.conj().T @ u0
-        m_perp = m_rot - jnp.outer(u0, v0.conj())
+        tail = m_rot[:, 1:]
+        v0_tail = tail.conj().T @ u0
         k_sub = k_out - 1
         if k_sub == 0:
             l_sub = jnp.zeros((rows, 0), dtype=dtype)
             v_sub = jnp.zeros((0, columns - 1), dtype=dtype)
         else:
-            column_scale = (unit_norm(m_rot[:, 1:].T)[1]
-                            if active and w_sub is not None and k_sub >= min(rows, columns - 1) else None)
-            l_sub, v_sub = residual_split(m_perp[:, 1:], k_sub, w_sub, column_scale)
-        v0_tail = v0[1:]
+            # In this frame the constrained column is ||Mt|| e₀. Its row
+            # has already been kept. Only the (rows-1) x (columns-1) block
+            # enters the free cut, including its rank and weight tests.
+            row_frame = TraceFrame.from_unit(u0)
+            residual = row_frame.apply(tail.conj().T).conj().T[1:]
+            column_scale = (unit_norm(tail.T)[1]
+                            if active and w_sub is not None and k_sub >= min(residual.shape) else None)
+            small_left, v_sub = residual_split(residual, k_sub, w_sub, column_scale)
+            l_sub = row_frame.apply(jnp.pad(small_left.conj().T, ((0, 0), (1, 0))),
+                                    inverse=True).conj().T
         r0_tail = v0_tail - v_sub.conj().T @ (v_sub @ v0_tail)
         r0_tail = r0_tail - v_sub.conj().T @ (v_sub @ r0_tail)
         r0 = jnp.concatenate((m0_n[None].astype(dtype), r0_tail))
@@ -559,13 +581,13 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
         tau_val = (q0[0].real * t_norm).astype(real_dtype)
         q_rot = jnp.vstack((q0.conj()[None, :], jnp.pad(v_sub, ((0, 0), (1, 0)))))
         l_mat = jnp.concatenate(((r0_n * u0)[:, None], jnp.outer(u0, (v_sub @ v0_tail).conj()) + l_sub), axis=1)
-        return l_mat, rotation.apply(q_rot, inverse=True), tau_val
+        return l_mat, rotation.apply(q_rot, inverse=True, stride=trace_stride), tau_val
 
     def _without_m0(_):
         l_sub, v_sub = residual_split(m_rot[:, 1:], k_out, w_sub)
         q_rot = jnp.pad(v_sub, ((0, 0), (1, 0)))
         l_sub, q_rot = _pad_cut_factors(l_sub, q_rot, k_out)
-        return l_sub, rotation.apply(q_rot, inverse=True), jnp.asarray(0.0, dtype=real_dtype)
+        return l_sub, rotation.apply(q_rot, inverse=True, stride=trace_stride), jnp.asarray(0.0, dtype=real_dtype)
 
     def _unconstrained(_):
         l_u, q_u = residual_split(matrix, k_out, weight)

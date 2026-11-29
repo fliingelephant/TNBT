@@ -108,13 +108,21 @@ def _program_costs(programs):
                 work = math.prod(out.shape) * k * (8 if out.dtype.kind == 'c' else 2)
                 flops += work
                 dots += work
-            elif name in ('qr', 'svd', 'eigh', 'lu', 'cholesky', 'triangular_solve'):
+            elif name == 'ormqr':
+                # Apply each stored reflector on a successively shorter axis of C.
+                c = eq.invars[2].aval
+                length, count = c.shape[-2:] if p['left'] else c.shape[-2:][::-1]
+                k = eq.invars[1].aval.shape[-1]
+                work = 4 * count * (k * length - k * (k - 1) / 2) * math.prod(c.shape[:-2])
+                flops += (4 if c.dtype.kind == 'c' else 1) * work
+            elif name in ('qr', 'geqrf', 'svd', 'eigh', 'lu', 'cholesky', 'triangular_solve'):
                 a = eq.invars[0].aval
                 m, n = sorted(a.shape[-2:], reverse=True)
                 if name == 'triangular_solve':
                     work = n * math.prod(eq.invars[1].aval.shape)
                 else:
-                    work = {'qr': 4*m*n*n - 4*n**3/3, 'svd': 6*m*n*n + 20*n**3,
+                    work = {'qr': 4*m*n*n - 4*n**3/3, 'geqrf': 2*m*n*n - 2*n**3/3,
+                            'svd': 6*m*n*n + 20*n**3,
                             'eigh': 9*n**3, 'lu': m*n*n - n**3/3,
                             'cholesky': n**3/3}[name] * math.prod(a.shape[:-2])
                 flops += (4 if a.dtype.kind == 'c' else 1) * work

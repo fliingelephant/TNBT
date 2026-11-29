@@ -276,13 +276,16 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
         if exact_mode == 'none':
             left, q = bt._cut(matrix, cap, weight=weight, active=True)
         else:
-            if trace is None:
-                trace = jnp.zeros((physical,), dtype=dtype).at[0].set(1)
-            if inverse is not None:
-                trace = trace @ inverse
-            t = jnp.zeros((physical, right), dtype=trace.dtype).at[:, 0].set(
-                jnp.where(log_trace == -jnp.inf, 0, trace))
-            left, q, tau = bt._cut_anchored(matrix, t.reshape(-1), cap, weight=weight, active=True)
+            # The truncated suffix trace occupies bond slot zero. Carry just
+            # its physical-mode entries at strides of the suffix width.
+            if trace is None and inverse is None:
+                trace, stride = jnp.ones(1, dtype=dtype), columns
+            else:
+                if inverse is not None:
+                    trace = inverse[0] if trace is None else trace @ inverse
+                stride = right
+            t = jnp.where(log_trace == -jnp.inf, 0, trace)
+            left, q, tau = bt._cut_anchored(matrix, t, cap, weight=weight, active=True, trace_stride=stride)
             log_trace = log_trace + jnp.log(tau)
         tensor = q.reshape(q.shape[0], physical, right)
         if inverse is not None:

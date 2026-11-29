@@ -1279,12 +1279,15 @@ def reorthogonalize_arms(roots, arms, *, leg_metrics=None, primal=False):
 
 def build_observability_from_states(
     state_list, mode_counts, *, observability='full', bundle_rank=16, backbone_bt=True,
-    backbone_bundle_rank=16, leg_metrics=None, adjoint_guide=False, seed=0,
+    backbone_bundle_rank=16, leg_metrics=None, adjoint_guide=False, seed=0, weights=None,
 ):
     if observability != 'full' or not state_list:
         return dict(bundles=None, back_bundle=None, bundle_rank=None)
     width = max(a.shape[1] for _, chains in state_list for a in chains)
-    samples = ((state, comb.sector_marginals(state[0], width, real=False)) for state in state_list)
+    if weights is None:
+        weights = [1.] * len(state_list)
+    samples = ((state, comb.sector_marginals(state[0], width, real=False), weight)
+               for state, weight in zip(state_list, weights, strict=True))
     return comb.fit_samples(samples, len(mode_counts), bundle_rank, lambda roots, overlaps:
         _compress_backbone_complex(comb.project_sectors(roots, overlaps), backbone_bundle_rank, seed),
         arm_bt=True, backbone_bt=backbone_bt, metrics=leg_metrics,

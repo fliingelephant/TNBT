@@ -390,8 +390,15 @@ def compress_coupled_arm(chains, grams, rank, **options):
     return bt.compress_chain(cores, left, rank, exact=True, **options)
 
 
+@jax.jit
+def _weight_sample(first, marginals, weight):
+    # A single core carries the amplitude factor for the whole backbone.
+    return (jax.tree.map(lambda x: x * jnp.sqrt(weight), first),
+            jax.tree.map(lambda x: x * weight, marginals))
+
+
 def fit_samples(samples, n_sites, arm_rank, fit_backbone, *, arm_bt, backbone_bt,
-                metrics=(), primal=False, seed=0, strip=None, compress_arm=compress_gaussian_arm):
+                metrics=(), primal=False, seed=0, compress_arm=compress_gaussian_arm):
     """Fit a comb guide from a stream of (center tensors, isometric arms, arm Grams).
 
     Centers carry the sample amplitudes and the marginals carry their squares.
@@ -402,12 +409,16 @@ def fit_samples(samples, n_sites, arm_rank, fit_backbone, *, arm_bt, backbone_bt
     arms = [[] for _ in range(n_sites)]
     grams = [[] for _ in range(n_sites)]
     count = 0
-    for state, marginals in samples:
+    for state, marginals, *weights in samples:
         centers, chains = state[:2]
         count += 1
+        weight = weights[0] if weights else 1.
+        if weight != 1.:
+            first, marginals = _weight_sample(centers[0] if roots is not None else None, marginals, weight)
+            if roots is not None:
+                centers = (first, *centers[1:])
         if roots is not None:
-            sample = strip(centers, chains) if strip is not None else centers
-            for terms, root in zip(roots, sample):
+            for terms, root in zip(roots, centers):
                 terms.append(root)
         if chains is not None and (arm_bt or roots is not None):
             for i, chain in enumerate(chains):

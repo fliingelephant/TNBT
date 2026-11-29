@@ -1,12 +1,13 @@
 """Finite-horizon dipole response and isotropic optical spectra."""
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from tnbt import bath as bath_mod
-from tnbt.observability import build_observability, exact_constraint
+from tnbt.observability import build_observability, exact_constraint, provenance, quadrature
 from tnbt.basis import dual_map
 from tnbt.tn import comb_multi
 
@@ -32,11 +33,22 @@ def _shift_hamiltonian(h, frame_freq, *coefficient_dtypes):
     return h - frame_freq * np.eye(h.shape[0], dtype=h.dtype), float(frame_freq)
 
 
-def _sample(steps, count):
-    if len(steps) <= count:
-        return list(steps)
-    idx = sorted(set(int(i) for i in np.linspace(0, len(steps) - 1, count)))
-    return [steps[i] for i in idx]
+class _Snapshot(NamedTuple):
+    state: tuple
+    delays: tuple = (None, None, None)
+    weight: float = 1.
+    path: str = ''
+
+
+def _thin(samples, count):
+    """Equal-probability strata of a prefix/suffix ensemble, retaining its total mass."""
+    if len(samples) <= count:
+        return samples
+    cumulative = np.cumsum([sample.weight for sample in samples])
+    mass = cumulative[-1] / count
+    selected = np.searchsorted(cumulative, (np.arange(count) + .5) * mass)
+    indices, multiplicity = np.unique(selected, return_counts=True)
+    return [samples[i]._replace(weight=float(n * mass)) for i, n in zip(indices, multiplicity)]
 
 
 def linear_absorption(
@@ -44,7 +56,7 @@ def linear_absorption(
     degree=6, arm_rank=16, back_rank=16, k_exp=2, krylov_dim=6,
     frame_freq=None, observability='full', bundle_rank=16,
     dual_arm_rank=None, dual_back_rank=None, q_samples=24, basis='bargmann',
-    custom_metric=None,
+    custom_metric=None, dual_iters=0, backbone_bt=True, return_info=False, _cache=None,
 ):
     """Linear optical response I(t) with the bath norm specified by basis or custom_metric."""
     exact_flag = None if exact_constraint(observability) is None else 'auto'
@@ -53,29 +65,36 @@ def linear_absorption(
     mu = np.asarray(dipole)
     h_rot, w_ref = _shift_hamiltonian(hamiltonian, frame_freq, mu.real.dtype)
     n_sites = h_rot.shape[0]
-    prep = comb_multi.prepare_propagator(
+    prep = _reuse(_cache, 'model', True, lambda: comb_multi.prepare_propagator(
         h_rot, bath, step_fs, degree=degree, basis=basis,
         custom_metric=custom_metric, dtype=jnp.result_type(h_rot, mu, 0j),
-    )
+    ))
 
     init_a, init_a_bwd = prep['boundaries']
     vac_r = comb_multi.vacuum_network(n_sites, dtype=init_a[0].dtype)
     init_r = comb_multi.kick_ket(vac_r, mu, create=True)
 
-    fut = None
-    if observability == 'full' and n_steps > 0:
-        bwd_steps = _sample(list(range(1, n_steps + 1)), q_samples)
-        bwd_saved = comb_multi.evolve_state(
-            init_r, init_a_bwd, h_rot, bath, max(bwd_steps), step_fs,
-            degree=degree, arm_rank=d_arm, back_rank=d_back,
-            k_exp=k_exp, krylov_dim=krylov_dim, adjoint=True, save_steps=bwd_steps,
-            prebuilt=prep, basis=basis, exact='auto',
-        )
-        fut = comb_multi.build_observability_from_states(
-            [bwd_saved[k] for k in bwd_steps], prep['mode_counts'],
-            observability='full', bundle_rank=bundle_rank, leg_metrics=prep['leg_metrics'],
-        )
+    if n_steps < 0 or step_fs <= 0 or q_samples < 1:
+        raise ValueError('Invalid linear optical delay grid or guide budget.')
+    measure = quadrature(range(n_steps + 1), q_samples)
 
+    def run_pass(adjoint, guide):
+        snapshots = comb_multi.evolve_state(
+            init_r, init_a_bwd if adjoint else init_a, h_rot, bath, max(measure), step_fs,
+            degree=degree, arm_rank=d_arm, back_rank=d_back,
+            k_exp=k_exp, krylov_dim=krylov_dim, adjoint=adjoint, save_steps=measure,
+            prebuilt=prep, basis=basis, exact='auto', fut=guide,
+        )
+        fitted = comb_multi.build_observability_from_states(
+            [snapshots[k] for k in measure], prep['mode_counts'], weights=list(measure.values()),
+            bundle_rank=bundle_rank, backbone_bt=backbone_bt, backbone_bundle_rank=bundle_rank,
+            leg_metrics=prep['leg_metrics'], adjoint_guide=not adjoint,
+        )
+        fitted['info'] = dict(times_fs=[k * step_fs for k in measure], weights=list(measure.values()),
+                              pilot_ranks=[d_arm, d_back], bundle_rank=bundle_rank)
+        return fitted
+
+    fut = build_observability(run_pass, observability=observability, dual_iters=dual_iters)
     corr = []
 
     def _record(_, r_cur, a_cur):
@@ -93,6 +112,9 @@ def linear_absorption(
     corr = np.asarray(jnp.stack(corr))
     if not np.isfinite(corr).all():
         raise FloatingPointError('Nonfinite linear absorption response.')
+    if return_info:
+        model = _reuse(_cache, 'model_digest', True, lambda: provenance(h_rot, bath, w_ref))
+        return times, corr, w_ref, dict(fut['info'], model=model, targets=provenance(mu), basis=basis)
     return times, corr, w_ref
 
 
@@ -101,11 +123,13 @@ def isotropic_linear(hamiltonian, bath, dipole_vectors, n_steps, step_fs, **kwar
     vecs = np.asarray(dipole_vectors)
     if vecs.shape != (len(hamiltonian), 3):
         raise ValueError(f"Expected one 3D dipole per site, got {vecs.shape}.")
-    corr_avg = None
+    corr_avg, orientations, cache = None, [], {}
     for axis in range(3):
-        times, corr, w_ref = linear_absorption(hamiltonian, bath, vecs[:, axis], n_steps, step_fs, **kwargs)
+        times, corr, w_ref, *info = linear_absorption(hamiltonian, bath, vecs[:, axis], n_steps, step_fs, _cache=cache, **kwargs)
         corr_avg = corr / 3.0 if corr_avg is None else corr_avg + corr / 3.0
-    return times, corr_avg, w_ref
+        orientations.extend(info)
+    result = (times, corr_avg, w_ref)
+    return (*result, dict(orientations=orientations)) if orientations else result
 
 
 @dataclass(frozen=True)
@@ -167,13 +191,15 @@ def solve_2des(
     dual_iters=0, frame_freq=None, t2_save=None,
     pathways=tuple(PATHWAYS), q_samples=24, t2_pilot_samples=4, t3_pilot_samples=2,
     sample_stride=1, t1_batch_size=16, basis='bargmann', custom_metric=None,
-    site_energy_shifts=None, _cache=None,
+    site_energy_shifts=None, return_info=False, _cache=None,
 ):
     """Third-order dipole responses on the pump, waiting and detection grids.
 
     For a primal–dual guide, t3_pilot_samples controls how many positive
     detection times to sample in addition to the pulse-3 boundary state.
     A zero budget uses only that boundary. Pulses are applied losslessly.
+    Each pass uses the previous opposite-direction guide in the same segment and
+    charge sector. return_info appends the actual times, weights and ranks for each fit.
 
     custom_metric supplies the bath norm and boundaries in LocalMetric coordinates.
 
@@ -265,20 +291,14 @@ def solve_2des(
                 batched=batched, outer_axes=('draw',) if ensemble else ())
         return per_draw(propagate, state, guide, prep['mpo'], axes=(0, 0, prep['mpo_axes']))
 
-    def sample_evolution(seeds, steps, *, backward):
+    def sample_evolution(seeds, steps, *, backward, guide):
         size = len(seeds)
         if size == 1:
-            frames = evolve(seeds[0], steps, pilots, backward=backward)
+            frames = evolve(seeds[0], steps, pilots, backward=backward, guide=guide)
             return {t: [state] for t, state in frames.items()}
         packed = per_draw(lambda xs: comb_multi.stack_states(xs, pilots[0], back_rank=pilots[1] if max(steps) else 0), seeds)
-        frames = evolve(packed, steps, pilots, backward=backward, batched=True)
+        frames = evolve(packed, steps, pilots, backward=backward, guide=guide, batched=True)
         return {t: unpack(state, size) for t, state in frames.items()}
-
-    def guide_for(states, primal=False):
-        return per_draw(lambda xs: comb_multi.build_observability_from_states(
-            xs, prep['mode_counts'], bundle_rank=bundle_rank, backbone_bt=backbone_bt,
-            backbone_bundle_rank=bundle_rank, leg_metrics=metrics, adjoint_guide=primal,
-        ), states)
 
     def ground_interval(state, t, *, backward, training_sample):
         r, a = state
@@ -302,115 +322,137 @@ def solve_2des(
         return _reuse(cache, ('pump', mu1.tobytes()), use_cache and guide is None,
             lambda: evolve(KET_UP.apply(initial(vacuum, primal_arms), mu1), times, budgets, guide=guide))
 
-    def prefixes(seeds, times, ground_times, budgets, guide, *, sampling=False, key=None):
-        """Share t1 and conjugate t2 histories. Yield pulse-3 states by pathway."""
+    def prefixes(seeds, budgets, guide, *, key):
+        """Share the pump and conjugate waiting histories at production rank."""
         for paths in families:
             if not paths:
                 continue
             ref = paths[0]
-            ref_times = ground_times if ref.ground_wait else times
-            # Free-bath ground evolution can use every sampled pump frame.
-            initial = _sample(seeds, t2_pilot_samples) if sampling and not ref.ground_wait else seeds
-            batched = len(initial) > 1
+            batched = len(seeds) > 1
             def enter_wait():
-                states = [ref.wait.apply(flip(x, True) if ref.pump == BRA_UP else x, mu2) for x in initial]
-                if ref.ground_wait and sampling:
-                    # Each exact ground propagation is canonicalized at its own arm widths.
-                    return {t: [ground_interval(x, t, backward=False, training_sample=True) for x in states]
-                            for t in ref_times}
+                states = [ref.wait.apply(flip(x, True) if ref.pump == BRA_UP else x, mu2) for x in seeds]
                 source = (per_draw(lambda xs: comb_multi.stack_states(
-                    xs, budgets[0], back_rank=budgets[1] if not ref.ground_wait and max(ref_times) else 0,
-                    canonicalize_seeds=not ref.ground_wait), states)
-                          if batched else states[0])
+                    xs, budgets[0], back_rank=budgets[1] if not ref.ground_wait and max(t2) else 0,
+                    canonicalize_seeds=not ref.ground_wait), states) if batched else states[0])
                 if ref.ground_wait:
-                    return {t: ground_interval(source, t, backward=False, training_sample=False) for t in ref_times}
-                return evolve(source, ref_times, budgets, guide=guide, batched=batched)
-
+                    return {t: ground_interval(source, t, backward=False, training_sample=False) for t in t2}
+                return evolve(source, t2, budgets, guide=guide, batched=batched)
             frames = _reuse(cache, ('waiting', mu1.tobytes(), mu2.tobytes(), ref.wait, key),
-                            key is not None and observability != 'full' and not ref.ground_wait, enter_wait)
+                            observability != 'full' and not ref.ground_wait, enter_wait)
             for t, frame in frames.items():
-                if sampling and not ref.ground_wait:
-                    states = unpack(frame, len(initial)) if batched else [frame]
-                else:
-                    states = frame if sampling else [frame]
-                for state in states:
-                    for path in paths:
-                        waiting = state if path.pump == ref.pump else flip(state, True)
-                        yield path, t, path.probe.apply(waiting, mu3)
+                for path in paths:
+                    waiting = frame if path.pump == ref.pump else flip(frame, True)
+                    yield path, t, path.probe.apply(waiting, mu3)
 
-    def primal_pass(previous):
-        times1 = _sample(t1, q_samples)
-        frames = pump(times1, pilots, previous.get('pump'), False)
-        by_sector = {s: [] for s in sectors}
-        excited_times = _sample(range(t2[-1] + 1), q_samples)
-        ground_times = _sample(t2, t2_pilot_samples)
-        # The GSB interval uses only bath maps. The expensive excited-state t2
-        # trajectories use a bounded set of pump-delay seeds.
-        for path, _, state in prefixes(list(frames.values()),
-                excited_times, ground_times, pilots, previous.get('wait'), sampling=True):
-            by_sector[path.detector].append(state)
-        positive = sorted(set(np.linspace(0, t3[-1], min(t3[-1], t3_pilot_samples) + 1, dtype=int)[1:]))
-        guides = {}
-        for sector, states in by_sector.items():
-            if positive:
-                interior = sample_evolution(_sample(states, t2_pilot_samples), positive, backward=False)
-                states += [x for group in interior.values() for x in group]
-            guides[sector] = guide_for(states, primal=True)
-        return dict(detection=guides, info={})
+    # Quadrature of each physical delay and equal weights for individual pathways.
+    pump_times = quadrature(t1, q_samples)
+    wait_times = quadrature(t2, t2_pilot_samples)
+    wait_interior = quadrature(range(t2[-1] + 1), t2_pilot_samples)
+    detect_times = quadrature(t3, q_samples)
+    detect_interior = quadrature(range(t3[-1] + 1), t3_pilot_samples + 1) if t3_pilot_samples else {0: 1.}
+    pump_interior = quadrature(range(t1[-1] + 1), t2_pilot_samples)
+    path_names = {path: name for name, path in active.items()}
 
-    def adjoint_pass(previous):
-        guides = previous.get('detection', {})
-        det = {s: detector(s, guides.get(s)) for s in sectors}
-        detection_times = _sample(t3, q_samples)
-        waiting_times = _sample(t2, t2_pilot_samples)
-        def waiting_suffixes():
-            # Adjoint pulse 3 maps a detector into the ground or excited waiting sector.
-            suffixes = {(p.ground_wait, p.probe, p.detector) for p in active.values()}
-            seeds = {(g, p, s): [p.apply(det[s][t], mu3, adjoint=True) for t in detection_times]
-                     for g, p, s in sorted(suffixes, key=lambda k: (k[0], k[2]))}
-            before_wait, inside_wait = {}, {}
-            excited = [k for k in seeds if not k[0]]
-            if excited:
-                inside_wait = {k: list(seeds[k]) for k in excited}
-                if t2[-1] == 0:
-                    before_wait.update(inside_wait)
-                else:
-                    n_each, extra = divmod(max(len(excited), t2_pilot_samples), len(excited))
-                    pairs = [(k, x) for i, k in enumerate(excited)
-                             for x in _sample(seeds[k], n_each + int(i < extra))]
-                    pilot_times = _sample(range(t2[-1] + 1), t2_pilot_samples)
-                    snapshots = sample_evolution([x for _, x in pairs], sorted(set(pilot_times + waiting_times)),
-                                                 backward=True)
-                    for k in excited:
-                        selected = [i for i, (kind, _) in enumerate(pairs) if kind == k]
-                        inside_wait[k] += [snapshots[t][i] for t in pilot_times if t > 0 for i in selected]
-                        before_wait[k] = [snapshots[t][i] for t in waiting_times for i in selected]
-            for k in seeds:
-                if k[0]:
-                    before_wait[k] = [ground_interval(x, t, backward=True, training_sample=True)
-                                      for x in seeds[k] for t in waiting_times]
-            samples = []
-            for path in families[0]:
-                terms = inside_wait[False, path.probe, path.detector]
-                samples.extend(terms if path.pump == families[0][0].pump else [flip(x, False) for x in terms])
-            return before_wait, guide_for(samples) if samples else None
+    def pilot_frames(samples, times, axis, previous, *, backward=False, ground_wait=False):
+        """Propagate a batch with its own sector guide, preserving prefix/suffix weights."""
+        times = sorted(set(times))
+        if times == [0]:
+            frames = {0: [s.state for s in samples]}
+        elif ground_wait:
+            frames = {t: [ground_interval(s.state, t, backward=backward, training_sample=True)
+                          for s in samples] for t in times}
+        else:
+            frames = sample_evolution([s.state for s in samples], times, backward=backward, guide=previous)
+        return {t: [s._replace(state=x, delays=(*s.delays[:axis], t, *s.delays[axis + 1:]))
+                    for s, x in zip(samples, xs, strict=True)] for t, xs in frames.items()}
 
-        waiting, wait_guide = _reuse(cache, ('suffix', mu3.tobytes(), mu4.tobytes()), not guides, waiting_suffixes)
-        seeds1 = []
-        if t1[-1] > 0:
-            for path in active.values():
-                for q in waiting[path.ground_wait, path.probe, path.detector]:
-                    q1 = path.wait.apply(q, mu2, adjoint=True)
-                    seeds1.append(flip(q1, False) if path.pump == BRA_UP else q1)
-        if seeds1:
-            times = [t for t in _sample(range(t1[-1] + 1), t2_pilot_samples) if t > 0]
-            if times:
-                snapshots = sample_evolution(_sample(seeds1, t2_pilot_samples), times, backward=True)
-                seeds1 += [x for group in snapshots.values() for x in group]
-        return dict(detectors=det, pump=guide_for(seeds1) if seeds1 else None, wait=wait_guide, info={})
+    def weighted(frames, measure):
+        return [s._replace(weight=s.weight * w) for t, w in measure.items() for s in frames[t]]
 
     def run_pass(adjoint, guide):
-        return (adjoint_pass if adjoint else primal_pass)(guide or {})
+        previous = guide or {}
+        segments = {}
+        def fit(samples, name):
+            if not samples:
+                return None
+            weights = [s.weight for s in samples]
+            if return_info:
+                segments[name] = dict(times_fs=[[v * step_fs if v is not None else None for v in s.delays]
+                                                for s in samples], weights=weights, pathways=[s.path for s in samples])
+            return per_draw(lambda xs: comb_multi.build_observability_from_states(
+                xs, prep['mode_counts'], weights=weights, bundle_rank=bundle_rank, backbone_bt=backbone_bt,
+                backbone_bundle_rank=bundle_rank, leg_metrics=metrics, adjoint_guide=not adjoint,
+            ), [s.state for s in samples])
+
+        info = dict(segments=segments, pilot_ranks=list(pilots), detector_ranks=list(ranks), bundle_rank=bundle_rank)
+        if not adjoint:
+            pump_frames = pump(sorted(pump_times), pilots, previous.get('pump'), False)
+            p1 = [_Snapshot(pump_frames[t], (t, None, None), w) for t, w in pump_times.items()]
+            p2, incoming = [], {s: [] for s in sectors}
+            for paths in families:
+                if not paths:
+                    continue
+                ref = paths[0]
+                seeds = [s._replace(state=ref.wait.apply(flip(s.state, True) if ref.pump == BRA_UP else s.state, mu2))
+                         for s in _thin(p1, t2_pilot_samples)]
+                times = wait_times if ref.ground_wait else wait_times.keys() | wait_interior.keys()
+                frames = pilot_frames(seeds, times, 1, previous.get('wait'), ground_wait=ref.ground_wait)
+                for path in paths:
+                    def orient(s):
+                        return s._replace(state=s.state if path.pump == ref.pump else flip(s.state, True),
+                                          path=path_names[path])
+                    if not ref.ground_wait:
+                        p2.extend(orient(s) for s in weighted(frames, wait_interior))
+                    transition = [s._replace(state=path.probe.apply(s.state, mu3))
+                                  for s in map(orient, weighted(frames, wait_times))]
+                    # Choose representative incoming histories per pathway before t3 propagation.
+                    incoming[path.detector].extend(_thin(transition, t2_pilot_samples))
+            detection = {}
+            for s, seeds in incoming.items():
+                df = pilot_frames(seeds, detect_interior, 2, previous.get('detection', {}).get(s))
+                detection[s] = fit(weighted(df, detect_interior), f'detection_{s+1}_{s}')
+            return dict(pump=fit(p1, 'pump_1_0') if t1[-1] else None,
+                        wait=fit(p2, 'wait_1_1') if t2[-1] else None, detection=detection, info=info)
+
+        pg = previous.get('detection', {})
+        det = {s: detector(s, pg.get(s)) for s in sectors}
+        q3 = {s: [_Snapshot(det[s][t], (None, None, t), w) for t, w in detect_times.items()] for s in sectors}
+        def waiting_suffixes():
+            q2, q1 = [], []
+            for ground_wait in (False, True):
+                paths = families[int(ground_wait)]
+                suffixes = dict.fromkeys((p.probe, p.detector) for p in paths)
+                for pulse, sector in suffixes:
+                    seeds = [s._replace(state=pulse.apply(s.state, mu3, adjoint=True)) for s in q3[sector]]
+                    times = wait_times if ground_wait else wait_times.keys() | wait_interior.keys()
+                    frames = pilot_frames(_thin(seeds, t2_pilot_samples), times, 1, previous.get('wait'),
+                                          backward=True, ground_wait=ground_wait)
+                    for path in (p for p in paths if (p.probe, p.detector) == (pulse, sector)):
+                        if not ground_wait:
+                            q2.extend(s._replace(state=s.state if path.pump == paths[0].pump else flip(s.state, False),
+                                                 path=path_names[path]) for s in weighted(frames, wait_interior))
+                        q1.append((path, weighted(frames, wait_times)))
+            return q1, q2
+
+        # mu2 only acts after the adjoint waiting interval. Cache its input across orientations.
+        q1, q2 = _reuse(cache, ('suffix', mu3.tobytes(), mu4.tobytes()), not previous, waiting_suffixes)
+        wait_guide = fit(q2, 'wait_1_1') if t2[-1] else None
+        pump_samples = []
+        if t1[-1]:
+            seeds = []
+            for path, suffix in q1:
+                for s in _thin(suffix, t2_pilot_samples):
+                    x = path.wait.apply(s.state, mu2, adjoint=True)
+                    seeds.append(s._replace(state=flip(x, False) if path.pump == BRA_UP else x, path=path_names[path]))
+            pump_samples = weighted(pilot_frames(seeds, pump_interior, 0, previous.get('pump'),
+                                                 backward=True), pump_interior)
+        info['detector_times_fs'] = [t * step_fs for t in t3]
+        # Final detector trajectories are themselves the t3 readout. Compress an
+        # additional copy into cut weights only when a later forward pass consumes it.
+        another_forward = previous and previous['info']['remaining_passes'] > 1
+        detection = {s: fit(q3[s], f'detection_{s+1}_{s}') for s in sectors} if another_forward else {}
+        return dict(detectors=det, pump=fit(pump_samples, 'pump_1_0'), wait=wait_guide,
+                    detection=detection, info=info)
 
     if active:
         guides = build_observability(run_pass, observability=observability, dual_iters=dual_iters)
@@ -429,7 +471,7 @@ def solve_2des(
             width = min(len(t1), t1_batch_size)
             seeds = [frames[t] for t in delays + [delays[-1]] * (width - len(delays))]
             chunk = {}
-            for path, t, state in prefixes(seeds, t2, t2, ranks, guides.get('wait'), key=start):
+            for path, t, state in prefixes(seeds, ranks, guides.get('wait'), key=start):
                 values = per_draw(lambda bra, ket: comb_multi.detector_inner(bra, *ket, batched=width > 1),
                                   packed[path.detector], state)
                 rows = values if width > 1 else values[..., None, :]
@@ -439,7 +481,13 @@ def solve_2des(
                 if not np.isfinite(rows).all():
                     raise FloatingPointError(f'Nonfinite {name} response at waiting time {t2[time_index] * step_fs:g} fs.')
                 response[name][..., start:start + len(delays), time_index, :] = PATHWAYS[name].sign * rows
-    return *(np.asarray(times, dtype=primal_arms[0].real.dtype) * step_fs for times in (t1, t2, t3)), response, w_ref
+    result = (*(np.asarray(times, dtype=primal_arms[0].real.dtype) * step_fs for times in (t1, t2, t3)), response, w_ref)
+    if return_info:
+        info = guides['info'] if active else dict(passes=[], dual_iters=0, observability=observability)
+        model = _reuse(cache, 'model_digest', True, lambda: provenance(h, bath, shifts, w_ref))
+        return (*result, dict(info, model=model, targets=provenance(mu),
+                              basis=basis, pathways=list(active)))
+    return result
 
 
 def isotropic_2des(hamiltonian, bath, dipole_vectors, n1, n2, n3, step_fs, *, polarization='parallel', **kwargs):
@@ -474,17 +522,20 @@ def isotropic_2des(hamiltonian, bath, dipole_vectors, n1, n2, n3, step_fs, *, po
 
     active = [t for t in terms if _nonzero(t[1])] or terms[:1]
     cache = {}
-    out_avg = None
+    out_avg, orientations = None, []
     for weight, dip in active:
-        t1, t2, t3, res, w_ref = solve_2des(
+        t1, t2, t3, res, w_ref, *info = solve_2des(
             hamiltonian, bath, dip, n1, n2, n3, step_fs, _cache=cache, **kwargs,
         )
+        if info:
+            orientations.append(dict(weight=weight, **info[0]))
         if out_avg is None:
             out_avg = {k: weight * v for k, v in res.items()}
         else:
             for k in out_avg:
                 out_avg[k] += weight * res[k]
-    return t1, t2, t3, out_avg, w_ref
+    result = (t1, t2, t3, out_avg, w_ref)
+    return (*result, dict(orientations=orientations)) if orientations else result
 
 
 def spectrum_2des(t1, t3, responses, w_ref=0.0, *, pad_factor=4, gamma_fs=0.0):

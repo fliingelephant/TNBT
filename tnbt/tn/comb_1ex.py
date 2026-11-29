@@ -10,7 +10,7 @@ import numpy as np
 from tnbt import bath, bt
 from tnbt.basis import evaluation_rows
 from tnbt.evolve import tdvp, tebd
-from tnbt.observability import trajectories
+from tnbt.observability import provenance, quadrature, sampling_info, trajectories
 from tnbt.tn import arm as arm_ops, comb
 
 SWAP = (0, 2, 1, 3)
@@ -1539,7 +1539,7 @@ def sweep_arms(roots, arms, gates, transfers, bundles, rank, exact, arm_exacts, 
 
 
 def build_future(
-    raw_gates, leg_metrics, step, step_fs, *, observables, max_lags=75, stop_tol=1e-2,
+    raw_gates, leg_metrics, step, step_fs, *, observables, max_lags=75, stop_tol=0., lag_weights=None,
     dual_arm_rank=6, dual_back_rank=6, bundle_rank=16, backbone_bt=True,
     backbone_bundle_rank=16, seed=0, adjoint=True, guide=None, basis='bargmann',
 ):
@@ -1595,22 +1595,28 @@ def build_future(
             roots, arms, dt_signed, n_sites - 1, dual_back_rank,
             exact='e0', back_bundle=g_back, arm_transfers=arm_transfers,
         )
-        grams = root_grams(roots, dual_arm_rank)
-        signal = comb.memory_weight(arms, grams, vac_frames) if stop_tol > 0 else 0.
-        return (roots, arms, arm_transfers), grams, signal
+        return roots, arms, arm_transfers
 
-    samples = trajectories(states, advance, max_lags=max_lags, stop_tol=stop_tol)
+    def snapshot(roots, arms):
+        centers = strip_global_identity(roots, arms, init_vecs) if adjoint else roots
+        grams = root_grams(centers, dual_arm_rank)
+        signal = comb.memory_weight(arms, grams, vac_frames) if stop_tol > 0 else 0.
+        return centers, grams, signal
+
+    measure = quadrature(range(1, max_lags + 1) if max_lags else [0]) if lag_weights is None else lag_weights
+    sampled = []
+    samples = trajectories(states, advance, snapshot, measure, stop_tol=stop_tol, sampled=sampled)
     guide = comb.fit_samples(
         samples, n_sites, bundle_rank, lambda roots, overlaps: compress_backbone(
             comb.project_sectors(roots, overlaps), backbone_bundle_rank, seed),
         arm_bt=has_bath, backbone_bt=with_backbone, metrics=leg_metrics, primal=not adjoint, seed=seed,
-        strip=partial(strip_global_identity, id_vecs=init_vecs) if adjoint else None,
     )
     guide['frame'] = ('single-exciton', basis, site_dims, tuple(leg_metrics))
-    used = guide['sample_count'] // len(init_nets)
-    lags_used = [used] * len(init_nets)
+    lags_used = [sum(k > 0 for k in sampled)] * len(init_nets)
     guide['info'] = dict(basis=basis, observables=len(init_nets), lags_used=lags_used,
+                         targets=provenance(observables), step_fs=step_fs,
                          arm_bt=has_bath, bundle_rank=guide['bundle_rank'], backbone_bt=with_backbone,
                          backbone_bundle_rank=backbone_bundle_rank if with_backbone else None,
-                         bundle_terms_per_site=sum(lags_used))
+                         bundle_terms_per_site=guide['sample_count'], pilot_ranks=[dual_arm_rank, dual_back_rank],
+                         **sampling_info(sampled, measure, step_fs, stop_tol))
     return guide

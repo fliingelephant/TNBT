@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from tnbt import bath as bath_mod
-from tnbt.observability import build_observability, exact_constraint
+from tnbt.observability import build_observability, exact_constraint, lag_measure, provenance
 from tnbt.tn import arm as arm_ops, comb, comb_1ex, comb_pauli
 
 
@@ -23,7 +23,7 @@ def _promote(tree, precision):
     return jax.tree.map(lambda a: jnp.asarray(a, dtype=jnp.result_type(a, precision)), tree)
 
 
-def _guide(run_pass, mode, iterations, cached, targets, arms, backbone, frame):
+def _guide(run_pass, mode, iterations, cached, targets, arms, backbone, frame, model, prep):
     """Resolve one source of cut weights before allocating pilot trajectories."""
     if cached is not None:
         if mode != 'full':
@@ -46,12 +46,20 @@ def _guide(run_pass, mode, iterations, cached, targets, arms, backbone, frame):
         if back is not None and (not backbone or len(back[0]) != n_sites):
             raise ValueError('Cached backbone guide does not match the selected cuts.')
         comb.validate_guide(cached)
-        return cached
+        application = provenance(*model)
+        training = cached['info'].get('model')
+        reuse = 'external_model_unspecified' if training is None else 'same_model' if training == application else 'transferred'
+        info = dict(cached['info'], guide_source='supplied', application_model=application, model_reuse=reuse)
+        return dict(cached, info=info)
     if mode == 'full' and not (arms or backbone):
         return dict(bundles=None, back_bundle=None, info=dict(observability=mode, dual_iters=0, arm_bt=False, backbone_bt=False, bundle_rank=None))
     if mode == 'full' and (targets is None or isinstance(targets, (int, np.integer)) or len(targets) == 0):
         raise ValueError("observability='full' requires an explicit non-empty sequence of observables.")
-    return build_observability(run_pass, observability=mode, dual_iters=iterations)
+    guide = build_observability(run_pass, observability=mode, dual_iters=iterations)
+    if mode == 'full':
+        guide['info'].update(guide_source='trained', model=provenance(*model),
+                             preparation=provenance(prep))
+    return guide
 
 
 @jax.jit
@@ -110,8 +118,10 @@ def solve(
     krylov_dim=6,
     expander=comb_1ex.expand_bond_cbe,
     observables=None,
-    max_lags=75,
-    stop_tol=1e-2,
+    max_lags=None,
+    guide_times_fs=None,
+    guide_weights=None,
+    stop_tol=0.,
     dual_arm_rank=6,
     dual_back_rank=6,
     bundle_rank=16,
@@ -126,7 +136,9 @@ def solve(
     """Evolve a single-exciton open quantum system on `comb_1ex`.
 
     `custom_metric` supplies the Gaussian bath norm and boundary coordinates
-    under the LocalMetric contract.
+    under the LocalMetric contract. guide_times_fs selects lags on the integration grid.
+    Their trapezoid weights can be replaced with guide_weights. The default uses the
+    entire finite horizon, including the immediate output.
     """
     back_exact = exact_constraint(observability)
     n_sites, hamiltonian, rho0, bath_spec, dt_out, t_max = _unpack_case(case)
@@ -173,11 +185,10 @@ def solve(
     raw_gates_list = gates_for(adjoint=False)
 
     def run_pass(adjoint, guide):
-        # The pilot uses the physical horizon of the forward experiment.
-        lags = max_lags if adjoint else min(max_lags, max(1, int(round(t_max / step_fs))))
+        measure = lag_measure(t_max, step_fs, max_lags, guide_times_fs, guide_weights)
         return comb_1ex.build_future(
             gates_for(adjoint=True) if adjoint else raw_gates_list, leg_metrics, step_backbone, step_fs,
-            observables=_promote(observables, precision) if adjoint else (rho0,), max_lags=lags, stop_tol=stop_tol,
+            observables=_promote(observables, precision) if adjoint else (rho0,), lag_weights=measure, stop_tol=stop_tol,
             dual_arm_rank=dual_arm_rank, dual_back_rank=dual_back_rank, bundle_rank=bundle_rank,
             backbone_bt=backbone_bt, backbone_bundle_rank=backbone_bundle_rank,
             seed=seed, adjoint=adjoint, guide=guide, basis=basis,
@@ -186,7 +197,8 @@ def solve(
     site_dims = tuple((g.shape[-1],) * g.shape[0] for g in raw_gates_list)
     arm_cuts = any(site_dims)
     fut = _guide(run_pass, observability, dual_iters, future_metric, observables,
-                 arm_cuts, backbone_bt and n_sites > 1, ('single-exciton', basis, site_dims, tuple(leg_metrics)))
+                 arm_cuts, backbone_bt and n_sites > 1, ('single-exciton', basis, site_dims, tuple(leg_metrics)),
+                 (hamiltonian, bath_spec, custom_gates), rho0)
 
     bundles, back_bundle = fut['bundles'], fut['back_bundle']
     schedule = output_schedule(t_max, dt_out, step_fs)
@@ -337,8 +349,10 @@ def solve_manybody(
     dual_iters=0,
     arm_bt=True,
     backbone_bt=True,
-    max_lags=60,
-    stop_tol=1e-2,
+    max_lags=None,
+    guide_times_fs=None,
+    guide_weights=None,
+    stop_tol=0.,
     dual_arm_rank=6,
     dual_back_rank=12,
     bundle_rank=12,
@@ -359,6 +373,8 @@ def solve_manybody(
     of weight w by gamma**(2*w). The default is gamma = 1/sqrt(max(2, N)).
     With gamma = 1 this is the Hilbert–Schmidt norm up to a common factor.
     All three observability modes use the same base norm at fixed gamma.
+    Both pilots use guide_times_fs and guide_weights on the same finite grid.
+    With no explicit selection the grid covers the full experiment including zero.
     Conditional arm cuts use the local bath geometry. For Gaussian arms,
     custom_metric specifies that geometry independently of the electronic
     gamma. Guide fitting uses physical Hilbert–Schmidt system marginals.
@@ -416,19 +432,21 @@ def solve_manybody(
 
     arm_cuts = arm_bt and has_bath
     backbone_cuts = backbone_bt and n_sites > 1
-    options = dict(max_lags=max_lags, stop_tol=stop_tol, dual_arm_rank=dual_arm_rank,
+    options = dict(stop_tol=stop_tol, dual_arm_rank=dual_arm_rank,
                    dual_back_rank=dual_back_rank, bundle_rank=bundle_rank, arm_bt=arm_cuts,
                    backbone_bt=backbone_cuts, backbone_bundle_rank=backbone_bundle_rank,
                    k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=n_substeps, seed=seed, gamma=gamma)
     def run_pass(adjoint, guide):
+        measure = lag_measure(t_max, step, max_lags, guide_times_fs, guide_weights)
         mpo = mpo_adj if adjoint else mpo_fwd
         targets = _promote(observables, precision) if adjoint else (init_roots,)
         if is_coupled:
             return comb_pauli.build_coupled_future(n_sites, mpo, built, step, observables=targets,
-                adjoint=adjoint, guide=guide, arm_krylov_dim=arm_krylov_dim,
+                adjoint=adjoint, guide=guide, arm_krylov_dim=arm_krylov_dim, lag_weights=measure,
                 branch_step=coupled_adjoint if adjoint else coupled_forward, **options)
         return comb_pauli.build_future(n_sites, mpo, site_params, shared_bath, step, degree=degree,
-            observables=targets, basis=basis, adjoint_bath=adjoint, guide=guide, custom_metric=custom_metric, **options)
+            observables=targets, basis=basis, adjoint_bath=adjoint, guide=guide, custom_metric=custom_metric,
+            lag_weights=measure, **options)
 
     if is_coupled:
         frame = ('pauli', 'coupled', (built['dims'],) * n_sites, built['t_vecs'], gamma)
@@ -437,7 +455,7 @@ def solve_manybody(
         dims = tuple((bath_mod.local_dim(basis, degree),) * m for m in counts)
         frame = ('pauli', basis, dims, leg_metrics, gamma)
     fut = _guide(run_pass, observability, dual_iters, future_metric, observables,
-                 arm_cuts, backbone_cuts, frame)
+                 arm_cuts, backbone_cuts, frame, (mpo_fwd, mpo_adj, bath), init_roots)
 
     wall_bt = time.perf_counter() - t_bt_s
     bundles, back_bundle = fut['bundles'], fut['back_bundle']

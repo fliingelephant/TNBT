@@ -17,7 +17,7 @@ from jax import lax
 from tnbt import bath, bt
 from tnbt.basis import LocalMetric, evaluation_rows, pullback_leg
 from tnbt.evolve import tdvp
-from tnbt.observability import trajectories
+from tnbt.observability import provenance, quadrature, sampling_info, trajectories
 from tnbt.tn import arm as arm_ops, comb
 
 _INV_SQRT2 = 1.0 / math.sqrt(2.0)
@@ -1038,28 +1038,38 @@ def normalized_ensemble(observables, adjoint):
 
 
 def _train_pauli(states, active_idx, advance, n_sites, *, arm_bt, backbone_bt, strip,
-                 observables, max_lags, stop_tol, bundle_rank, backbone_bundle_rank,
-                 seed, adjoint, basis, metrics, compress_arm, frame, gamma):
-    samples = trajectories(states, advance, max_lags=max_lags, stop_tol=stop_tol)
+                 observables, max_lags, lag_weights, step, stop_tol, bundle_rank, backbone_bundle_rank,
+                 seed, adjoint, basis, metrics, compress_arm, frame, gamma, vac_frames, pilot_ranks):
+    def snapshot(roots, arms):
+        centers = strip(roots, arms) if strip is not None else roots
+        grams, vacs = root_grams(tuple(centers), pilot_ranks[0] if arms else 1,
+                                 primal=not adjoint, gamma=gamma)
+        signal = (comb.memory_weight(arms, grams, vac_frames) if arms else sum(vacs)) if stop_tol else 0.
+        return centers, grams, signal
+
+    measure = quadrature(range(1, max_lags + 1) if max_lags else [0]) if lag_weights is None else lag_weights
+    sampled = []
+    samples = trajectories(states, advance, snapshot, measure, stop_tol=stop_tol, sampled=sampled)
     fut = comb.fit_samples(samples, n_sites, bundle_rank, partial(_project_and_compress_backbone,
         backbone_bundle_rank=backbone_bundle_rank, n_sites=n_sites, seed=seed, adjoint_guide=not adjoint, gamma=gamma),
-        arm_bt=arm_bt, backbone_bt=backbone_bt, strip=strip, metrics=metrics,
+        arm_bt=arm_bt, backbone_bt=backbone_bt, metrics=metrics,
         primal=not adjoint, compress_arm=compress_arm, seed=seed)
     fut['frame'] = frame
-    used = fut['sample_count'] // len(states) if states else 0
     lags_used = [0] * len(observables)
     for idx in active_idx:
-        lags_used[idx] = used
+        lags_used[idx] = sum(k > 0 for k in sampled)
     fut['info'] = dict(basis=basis, observables=len(observables), lags_used=lags_used,
-                       arm_bt=arm_bt, backbone_bt=backbone_bt,
+                       targets=provenance(observables), step_fs=step,
+                       arm_bt=arm_bt, backbone_bt=backbone_bt, pilot_ranks=list(pilot_ranks),
                        bundle_rank=fut['bundle_rank'],
-                       backbone_bundle_rank=backbone_bundle_rank if backbone_bt else None)
+                       backbone_bundle_rank=backbone_bundle_rank if backbone_bt else None,
+                       **sampling_info(sampled, measure, step, stop_tol))
     return fut
 
 
 def build_future(
     n_sites, mpo_adj, site_params, shared_bath, step_fs, *,
-    degree=4, observables=None, max_lags=60, stop_tol=1e-2,
+    degree=4, observables=None, max_lags=60, stop_tol=0., lag_weights=None,
     dual_arm_rank=6, dual_back_rank=12, bundle_rank=12,
     arm_bt=True, backbone_bt=True, backbone_bundle_rank=16,
     k_exp=4, krylov_dim=10, n_substeps=1, seed=0,
@@ -1112,11 +1122,7 @@ def build_future(
             )
         roots = electronic(roots, duration=step_fs, center=n_sites - 1 if has_bath else 0,
                            n_substeps=sub_full, arm_transfers=transfers, arm_support=comb.arm_support(arms))
-        grams, vacs = root_grams(tuple(roots), dual_arm_rank if has_bath else 1, primal=not adjoint_bath, gamma=gamma)
-        weight = 0.
-        if stop_tol > 0:
-            weight = comb.memory_weight(arms, grams, vac_frames) if has_bath else sum(vacs)
-        return (roots, arms, transfers), grams, weight
+        return roots, arms, transfers
 
     states, active_idx = [], []
     for idx, obs_eff in normalized_ensemble(observables, adjoint_bath):
@@ -1145,6 +1151,7 @@ def build_future(
                         max_lags=max_lags, stop_tol=stop_tol, bundle_rank=bundle_rank,
                         backbone_bundle_rank=backbone_bundle_rank, seed=seed, adjoint=adjoint_bath,
                         basis=basis, metrics=leg_metrics, compress_arm=comb.compress_gaussian_arm, gamma=gamma,
+                        lag_weights=lag_weights, step=step_fs, vac_frames=vac_frames, pilot_ranks=(dual_arm_rank, dual_back_rank),
                         frame=('pauli', basis, site_dims or ((),) * n_sites, tuple(leg_metrics) if has_bath else (), gamma))
 
 
@@ -1183,7 +1190,7 @@ def sweep_coupled_arms(roots, arms, transfers, branch_step, trace_vecs, *, arm_r
 
 def build_coupled_future(
     n_sites, mpo, built, dt, *, branch_step,
-    observables=None, max_lags=30, stop_tol=1e-2,
+    observables=None, max_lags=30, stop_tol=0., lag_weights=None,
     dual_arm_rank=8, dual_back_rank=12,
     bundle_rank=12, arm_bt=True, backbone_bt=True, backbone_bundle_rank=16,
     k_exp=4, krylov_dim=10, arm_krylov_dim=10, n_substeps=1,
@@ -1232,13 +1239,12 @@ def build_coupled_future(
             back_bundle=g_back, arm_transfers=at_b, exact='e0', arm_support=comb.arm_support(a_b),
             conserve_trace=not adjoint,
         )
-        grams, _ = root_grams(tuple(r_b), dual_arm_rank, primal=not adjoint, gamma=gamma)
-        signal = comb.memory_weight(a_b, grams, [(vac_rows, None)] * n_sites) if stop_tol > 0 else 0.
-        return (r_b, a_b, at_b), grams, signal
+        return r_b, a_b, at_b
 
     return _train_pauli(states, active_idx, advance, n_sites, arm_bt=arm_bt, backbone_bt=with_back_bt,
                         strip=partial(strip_global_identity, id_vecs=[built['e_ids']] * n_sites) if adjoint else None, observables=observables,
                         max_lags=max_lags, stop_tol=stop_tol, bundle_rank=bundle_rank,
                         backbone_bundle_rank=backbone_bundle_rank, seed=seed, adjoint=adjoint,
                         basis='coupled', metrics=(), compress_arm=comb.compress_coupled_arm, gamma=gamma,
+                        lag_weights=lag_weights, step=dt, vac_frames=[(vac_rows, None)] * n_sites, pilot_ranks=(dual_arm_rank, dual_back_rank),
                         frame=('pauli', 'coupled', (built['dims'],) * n_sites, built['t_vecs'], gamma))

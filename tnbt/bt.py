@@ -643,7 +643,17 @@ cut_anchored = _check_weight(_cut_anchored)
 # ---------------------------------------------------------------------------
 # Sample ensembles and retained-space square roots
 
-_EXACT_SVD_THRESHOLD = 256
+def _sketch_width(rows, cols, rank, exact):
+    """Size of a cheaper oversampled range, or zero for a direct factorization."""
+    short, long = sorted((rows, cols))
+    width = rank + _OVERSAMPLE
+    if exact is True or width >= short:
+        return 0
+    # Bidiagonalizing the full matrix versus five rectangular products and
+    # the thin QR/SVDs of the trial space, counted in real multiply-add work.
+    dense = 4 * long * short**2
+    sampled = 10 * rows * cols * width + 4 * (3 * rows + 2 * cols) * width**2 + 20 * width**3
+    return width if exact is False or sampled < dense else 0
 
 
 def _gram_sqrt_factor(left_gram):
@@ -693,39 +703,43 @@ def _normal_probe(key, shape, dtype):
 
 def sketch_basis(tails, left_gram, cap, *, key=None, test=None, exact=None,
                  return_head=True, left_factor=None, pad_head=False):
-    """Square-root SVD compression of `tails (terms, bond, cols)` under PSD `left_gram` (or `left_factor`).
+    """Compress X = stack(C_t A_t) directly in square-root coordinates.
 
-    Directly decomposes `X = stack_t(C_t A_t)` (`C_t^H C_t = G_t`) without forming `X^H X`.
-    Always computes the exact L1 observability head `R` on the retained subspace `V` via thin QR
-    of `X V = stack_t(C_t overlap_t)`, eliminating both randomized-sketch singular-value bias
-    and Gram-squaring precision loss across all arms and backbones.
+    A right trial space Z is obtained from orthogonalized forward and adjoint
+    products. The SVD of X Z gives both the retained right frame and its exact
+    measurement weights in that space. A left rotation of the samples changes
+    neither the covariance nor the seeded trial space.
     """
     terms, _, cols = tails.shape
     c_fac = _gram_sqrt_factor(left_gram) if left_factor is None else left_factor
     rows = terms * c_fac.shape[1]
     rank = min(cap, cols)
     x_mat = jnp.einsum('tab,tbc->tac', c_fac, tails).reshape(rows, cols)
-
     if cols <= cap:
-        basis = jnp.eye(cols, dtype=tails.dtype)
-        overlap = tails
+        basis, overlap = jnp.eye(cols, dtype=tails.dtype), tails
+        if return_head:
+            _, head = qr(x_mat)
     else:
-        use_exact = (exact is True) or (exact is None and min(rows, cols) <= _EXACT_SVD_THRESHOLD)
-        if use_exact or cols <= rank + _OVERSAMPLE:
-            basis, _ = _thin_right_svd(x_mat, rank)
-        else:
+        width = _sketch_width(rows, cols, rank, exact)
+        if width:
             if test is None:
-                sketch_dim = min(cols, rank + _OVERSAMPLE)
-                test = _normal_probe(key, (cols, sketch_dim), x_mat.dtype)
-            q_l, _ = qr(x_mat @ test)
-            b_mat = q_l.conj().T @ x_mat
-            basis, _ = _thin_right_svd(b_mat, rank)
+                test = _normal_probe(jax.random.key(0) if key is None else key, (cols, width), x_mat.dtype)
+            trial = test
+            # Two reorthogonalized subspace iterations sharpen the retained
+            # spectrum without forming either normal matrix.
+            for _ in range(2):
+                left, _ = qr(x_mat @ trial)
+                trial, _ = qr(x_mat.conj().T @ left)
+            right, singular = _thin_right_svd(x_mat @ trial, rank)
+            basis = right @ trial.conj().T
+        else:
+            basis, singular = _thin_right_svd(x_mat, rank)
         overlap = jnp.einsum('tac,kc->tak', tails, basis.conj())
+        if return_head:
+            head = jnp.diag(singular).astype(basis.dtype)[:min(rows, rank)]
 
     if not return_head:
         return basis, overlap
-    y_mat = jnp.einsum('tab,tbk->tak', c_fac, overlap).reshape(rows, rank)
-    _, head = qr(y_mat)
     if pad_head and head.shape[0] < rank:
         head = jnp.pad(head, ((0, rank - head.shape[0]), (0, 0)))
     return basis, head, overlap
@@ -824,9 +838,9 @@ def compress_chain(chains, grams, cap, *, seed=0, metric=None, adjoint_guide=Fal
     if packed:
         length, terms, bond, dim, _ = chains.shape
         dtype = jnp.result_type(chains, boundary)
-        if exact is None:
-            exact = min(terms * bond, dim * cap) <= _EXACT_SVD_THRESHOLD
-        probes = None if exact else _normal_probe(jax.random.key(seed), (length, dim * cap, cap + _OVERSAMPLE), dtype)
+        width = _sketch_width(terms * bond, dim * cap, cap, exact)
+        exact = not width
+        probes = _normal_probe(jax.random.key(seed), (length, dim * cap, width), dtype) if width else None
         cores, heads, overlap = _fit_packed(chains, boundary, probes, cap, exact, from_gram)
     else:
         keys = (None,) * len(chains) if exact else tuple(jax.random.key(seed + 37 * i) for i in range(len(chains)))

@@ -746,7 +746,9 @@ def sketch_basis(tails, left_gram, cap, *, key=None, test=None, exact=None,
         if width:
             if test is None:
                 test = _normal_probe(jax.random.key(0) if key is None else key, (cols, width), x_mat.dtype)
-            trial = test
+            # Thin QR completes a user-supplied trial with fewer than rank
+            # columns. The retained frame keeps its prescribed interface width.
+            trial = jnp.pad(test, ((0, 0), (0, rank - test.shape[1]))) if test.shape[1] < rank else test
             # Two reorthogonalized subspace iterations sharpen the retained
             # spectrum without forming either normal matrix.
             for _ in range(2):

@@ -32,3 +32,13 @@ def test_skinny_guide_uses_rank_sized_svd_and_physical_head():
         v2, h2, _ = bt.sketch_basis(z, None, **opts)
         np.testing.assert_allclose(v @ v.conj().T, v2.conj().T @ v2, atol=3e-12)
         np.testing.assert_allclose(np.abs(h2.diagonal())/scale, np.abs(head.diagonal()), atol=6e-15)
+
+
+def test_explicit_narrow_probe_completes_the_requested_frame():
+    x = jnp.asarray(np.random.default_rng(7).standard_normal((4, 12, 60)))
+    g = jnp.broadcast_to(jnp.eye(12), (4, 12, 12))
+    v, head, overlap = bt.sketch_basis(x, g, 8, test=jnp.eye(60, 3), exact=False)
+    assert v.shape == (8, 60)
+    np.testing.assert_allclose(v @ v.T, np.eye(8), atol=1e-14)
+    b = overlap.reshape(48, 8)
+    np.testing.assert_allclose(head.T @ head, b.T @ b, atol=1e-12)

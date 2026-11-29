@@ -671,10 +671,10 @@ def _sketch_width(rows, cols, rank, exact):
     width = rank + _OVERSAMPLE
     if exact is True or width >= short:
         return 0
-    # Bidiagonalizing the full matrix versus five rectangular products and
+    # Bidiagonalizing the full matrix versus three rectangular products and
     # the thin QR/SVDs of the trial space, counted in real multiply-add work.
     dense = 4 * long * short**2
-    sampled = 10 * rows * cols * width + 4 * (3 * rows + 2 * cols) * width**2 + 20 * width**3
+    sampled = 6 * rows * cols * width + 4 * (2 * rows + cols) * width**2 + 22 * width**3
     return width if exact is False or sampled < dense else 0
 
 
@@ -749,11 +749,10 @@ def sketch_basis(tails, left_gram, cap, *, key=None, test=None, exact=None,
             # Thin QR completes a user-supplied trial with fewer than rank
             # columns. The retained frame keeps its prescribed interface width.
             trial = jnp.pad(test, ((0, 0), (0, rank - test.shape[1]))) if test.shape[1] < rank else test
-            # Two reorthogonalized subspace iterations sharpen the retained
-            # spectrum without forming either normal matrix.
-            for _ in range(2):
-                left, _ = qr(x_mat @ trial)
-                trial, _ = qr(x_mat.conj().T @ left)
+            # Sample the range, pull it back to the right, and evaluate
+            # the original square-root measurement on that orthonormal trial.
+            left, _ = qr(x_mat @ trial)
+            trial, _ = qr(x_mat.conj().T @ left)
             right, singular = _thin_right_svd(x_mat @ trial, rank)
             basis = right @ trial.conj().T
         else:

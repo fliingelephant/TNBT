@@ -49,7 +49,9 @@ def _guide(run_pass, mode, iterations, cached, targets, arms, backbone, frame, m
         application = provenance(*model)
         training = cached['info'].get('model')
         reuse = 'external_model_unspecified' if training is None else 'same_model' if training == application else 'transferred'
-        info = dict(cached['info'], guide_source='supplied', application_model=application, model_reuse=reuse)
+        info = dict(cached['info'], guide_source='supplied', application_model=application,
+                    application_preparation=provenance(prep), training_step_fs=cached['info'].get('step_fs'),
+                    model_reuse=reuse)
         return dict(cached, info=info)
     if mode == 'full' and not (arms or backbone):
         return dict(bundles=None, back_bundle=None, info=dict(observability=mode, dual_iters=0, arm_bt=False, backbone_bt=False, bundle_rank=None))
@@ -275,9 +277,8 @@ def solve(
             rhos.append(np.asarray(rho))
 
     info = {
-        'step_fs': step_fs, 'degree': degree, 'arm_rank': arm_rank, 'back_rank': back_rank,
-        'shared_bath': shared_bath, 'basis': basis,
-        **fut['info'],
+        **fut['info'], 'step_fs': step_fs, 'degree': degree, 'arm_rank': arm_rank,
+        'back_rank': back_rank, 'shared_bath': shared_bath, 'basis': basis,
     }
     return info if emit is not None else (np.asarray(times), np.stack(rhos), info)
 

@@ -54,7 +54,11 @@ def test_cached_guide_matches_target_geometry_and_controls():
 
     comb_1ex.build_future(gates, metrics, guided_step, 4., observables=observables, guide=guide, **weights)
     reference = solve(case, observables=observables, **kw, **weights)[1]
-    np.testing.assert_allclose(solve(case, future_metric=guide, **kw)[1], reference, atol=1e-14)
+    _, supplied, info = solve(case, future_metric=guide, **kw)
+    np.testing.assert_allclose(supplied, reference, atol=1e-14)
+    assert 'application_preparation' in info
+    _, _, transferred = solve(case | {'t_max': 0.}, future_metric=guide, **(kw | {'step_fs': 2.}))
+    assert transferred['training_step_fs'] == 4. and transferred['step_fs'] == 2.
     with pytest.raises(ValueError, match='future_metric'):
         solve(case, future_metric=guide, observability='none', **kw)
     with pytest.raises(ValueError, match='dimensions'):

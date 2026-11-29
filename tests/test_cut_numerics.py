@@ -37,10 +37,11 @@ def test_scalar_and_batched_captured_rectangular_svd(key, cap):
             assert error <= np.linalg.norm(expected[cap:]) + tol * scale
 
 
-def test_rectangular_svd_at_extreme_uniform_scales():
+@pytest.mark.parametrize('m,n', [(11, 7), (40, 24), (24, 40), (48, 8), (24, 192)])
+def test_rectangular_svd_at_extreme_uniform_scales(m, n):
     rng = np.random.default_rng(195)
-    u, _ = np.linalg.qr(rng.normal(size=(11, 3)) + 1j * rng.normal(size=(11, 3)))
-    v, _ = np.linalg.qr(rng.normal(size=(7, 3)) + 1j * rng.normal(size=(7, 3)))
+    u, _ = np.linalg.qr(rng.normal(size=(m, 3)) + 1j * rng.normal(size=(m, 3)))
+    v, _ = np.linalg.qr(rng.normal(size=(n, 3)) + 1j * rng.normal(size=(n, 3)))
     singular = np.array([3., 1., 0.0625])
     base = (u * singular) @ v.conj().T
     scales = np.array([1.e-200, 1., 1.e200])
@@ -54,9 +55,21 @@ def test_rectangular_svd_at_extreme_uniform_scales():
     for i, (matrix, scale) in enumerate(zip(matrices, scales)):
         for frame, values in (scalar(matrix), (batched[0][i], batched[1][i])):
             projector = np.asarray(frame).conj().T @ frame
-            np.testing.assert_allclose(np.asarray(values) / scale, singular, atol=2.e-14, rtol=0)
+            # The original 11 x 7 bound is retained. The new rectangles allow the
+            # dimension-scaled backward error of an orthogonal factorization.
+            tol = max(2.e-14, max(m, n) * np.finfo(float).eps * singular[0])
+            np.testing.assert_allclose(np.asarray(values) / scale, singular, atol=tol, rtol=0)
             np.testing.assert_allclose(projector, v @ v.conj().T, atol=3.e-14, rtol=0)
             np.testing.assert_allclose(base @ projector, base, atol=2.e-14, rtol=0)
+
+
+def test_rectangular_svd_completes_requested_null_directions():
+    x = np.random.default_rng(113).standard_normal((8, 48))
+    right, values = jax.jit(jax.vmap(lambda a: bt._thin_right_svd(a, 35)))(jnp.asarray([x, -x]))
+    for v, s in zip(np.asarray(right), np.asarray(values)):
+        np.testing.assert_allclose(v @ v.T, np.eye(35), atol=2e-14)
+        np.testing.assert_allclose(x @ v.T @ v, x, atol=2e-14)
+        np.testing.assert_allclose(s[8:], 0, atol=2e-14)
 
 
 @pytest.mark.parametrize('dtype,exponent', [(np.float32, 22), (np.float64, 155),

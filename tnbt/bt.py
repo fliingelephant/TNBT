@@ -47,12 +47,13 @@ def _component_size(x):
     return jnp.maximum(jnp.abs(x.real), jnp.abs(x.imag)) if jnp.iscomplexobj(x) else jnp.abs(x)
 
 
-def _householder_qr(matrix):
+def _householder_qr(matrix, q_columns=None):
     """Pure-JAX reduced Householder QR (real/complex, any shape, GPU/vmap-native)."""
     m, n = matrix.shape
     k = min(m, n)
+    width = k if q_columns is None else q_columns
     if k == 0:
-        return jnp.zeros((m, 0), dtype=matrix.dtype), jnp.zeros((0, n), dtype=matrix.dtype)
+        return jnp.eye(m, width, dtype=matrix.dtype), jnp.zeros((0, n), dtype=matrix.dtype)
     rows = jnp.arange(m)
 
     # A unitary update bounds each column by its original 2-norm. All lanes
@@ -76,7 +77,11 @@ def _householder_qr(matrix):
         v = direction.at[j].add(phase)
         # Leave a triangular column in its original phase.
         v = jnp.where(jnp.any((rows > j) & (col != 0)), v, 0)
-        v *= lax.rsqrt(2 * (1 + modulus))
+        # Unit leading entry and LAPACK's tau avoid a rounded sqrt(2) in an
+        # exact coordinate interchange. Half updates keep 2 P A representable.
+        tau = 1 + modulus
+        v /= tau
+        half = .5 * tau
 
         if guard:
             active = jnp.where(v[:, None] != 0, r, 0)
@@ -85,25 +90,26 @@ def _householder_qr(matrix):
             small = jnp.max(amplitude, axis=0) < finfo.tiny * headroom
             scale = jnp.where(small, finfo.tiny, jnp.where(largest_term > limit, headroom, 1.)).astype(r.real.dtype)
             scaled = active / scale
-            projection = jnp.outer(v, v.conj() @ scaled)
+            projection = jnp.outer(v, half * (v.conj() @ scaled))
             # Round a tiny update in raised units. For large inputs, restore
             # only the projection, preserving the original small entries of R.
             change = projection * scale
             updated = jnp.where(small, ((scaled - projection) - projection) * scale, (r - change) - change)
         else:
-            projection = jnp.outer(v, v.conj() @ r)
+            projection = jnp.outer(v, half * (v.conj() @ r))
             updated = (r - projection) - projection
-        return jnp.where(v[:, None] == 0, r, updated), v
+        return jnp.where(v[:, None] == 0, r, updated), (v, tau)
 
     def reduce(guard):
         return lax.scan(partial(eliminate, guard=guard), matrix, jnp.arange(k))
 
     r, reflectors = lax.cond(ordinary, lambda _: reduce(False), lambda _: reduce(True), None)
 
-    def accumulate(q, v):
-        return q - 2 * jnp.outer(v, v.conj() @ q), None
+    def accumulate(q, reflector):
+        v, tau = reflector
+        return q - jnp.outer(v, tau * (v.conj() @ q)), None
 
-    q, _ = lax.scan(accumulate, jnp.eye(m, k, dtype=matrix.dtype), reflectors, reverse=True)
+    q, _ = lax.scan(accumulate, jnp.eye(m, width, dtype=matrix.dtype), reflectors, reverse=True)
     return q, jnp.triu(r[:k, :])
 
 
@@ -650,23 +656,32 @@ def _gram_sqrt_factor(left_gram):
 def _thin_right_svd(x_mat, rank):
     """Exact leading `rank` right singular vectors and singular values of `x_mat` (no `X^H X`)."""
     rows, cols = x_mat.shape
-    if rows < rank:
+    backend = jax.default_backend()
+    # CUDA batches Jacobi factorizations through 32 x 32. Keep any surplus
+    # null vectors in the QR completion outside this small square problem.
+    small_cuda = backend == 'gpu' and min(rows, cols) <= 32 < max(rows, cols)
+    if rows == 0:
+        return jnp.eye(rank, cols, dtype=x_mat.dtype), jnp.zeros(rank, dtype=x_mat.real.dtype)
+    if rows < rank and not small_cuda:
         x_mat = jnp.pad(x_mat, ((0, rank - rows), (0, 0)))
         rows = rank
-    if jax.default_backend() != 'cpu':
-        _, sv, vh = lax.linalg.svd(x_mat, full_matrices=False)
-        return vh[:rank], sv[:rank]
-    alg = lax.linalg.SvdAlgorithm.QR
-    if rows > 2 * cols:
-        _, r_mat = qr(x_mat)
-        _, sv, vh = lax.linalg.svd(r_mat, full_matrices=False, algorithm=alg)
-        return vh[:rank], sv[:rank]
-    if cols > 2 * rows:
-        q_t, r_t = qr(x_mat.conj().T)
-        _, sv, vh_r = lax.linalg.svd(r_t.conj().T, full_matrices=False, algorithm=alg)
-        return vh_r[:rank] @ q_t.conj().T, sv[:rank]
+    reduce = small_cuda or (backend == 'cpu' and max(rows, cols) > 2 * min(rows, cols))
+    alg = lax.linalg.SvdAlgorithm.QR if backend == 'cpu' else None
+    lift = None
+    if reduce and rows > cols:
+        _, x_mat = qr(x_mat)
+    elif reduce:
+        adjoint = x_mat.conj().T
+        lift, r = _householder_qr(adjoint, rank) if rows < rank else qr(adjoint)
+        x_mat = r.conj().T
     _, sv, vh = lax.linalg.svd(x_mat, full_matrices=False, algorithm=alg)
-    return vh[:rank], sv[:rank]
+    right = vh[:rank]
+    if lift is not None:
+        right = right @ lift[:, :rows].conj().T
+        if rows < rank:
+            right = jnp.concatenate((right, lift[:, rows:].conj().T))
+            sv = jnp.pad(sv, (0, rank - rows))
+    return right, sv[:rank]
 
 
 def _normal_probe(key, shape, dtype):

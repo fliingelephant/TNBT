@@ -23,12 +23,20 @@ def _apply(matrix, vector):
     return (matrix @ vector[..., None])[..., 0]
 
 
+def unit_norm(vector):
+    """Return row-wise unit vectors and lengths, scaling before the sum of squares."""
+    size = jnp.maximum(jnp.abs(vector.real), jnp.abs(vector.imag)) if jnp.iscomplexobj(vector) else jnp.abs(vector)
+    scale = jnp.max(size, axis=-1, keepdims=True, initial=0.)
+    scaled = vector / jnp.where(scale == 0, 1, scale)
+    length = jnp.linalg.norm(scaled, axis=-1, keepdims=True)
+    return scaled / jnp.where(length == 0, 1, length), (scale * length)[..., 0]
+
+
 def _unit(vector):
     """Unit local vector, with None encoding the exact first basis vector."""
     if vector is None or vector.size == 0:
         return None
-    norm = jnp.linalg.norm(vector, axis=-1, keepdims=True)
-    unit = vector / jnp.where(norm > 0, norm, 1)
+    unit, _ = unit_norm(vector)
     if not isinstance(unit, jax.core.Tracer) and bool(
         jnp.all(unit[..., 0] == 1) & jnp.all(unit[..., 1:] == 0)
     ):
@@ -75,7 +83,7 @@ class LocalMetric:
         trace = self._dual_trace_raw()
         if trace is None or n_modes == 0:
             return jnp.asarray(0.)
-        norms = jnp.linalg.norm(trace, axis=-1)
+        _, norms = unit_norm(trace)
         return jnp.broadcast_to(jnp.log(norms), (n_modes,)).sum()
 
 
@@ -83,7 +91,7 @@ def normalized_maps(metric, n_modes):
     """Use the same unit-norm bath seed for all primal samples at a site."""
     if metric is None or metric.is_ortho:
         return None, None
-    scale = jnp.linalg.norm(_apply(metric.to_ortho, metric.init_vec), axis=-1)[..., None, None]
+    scale = unit_norm(_apply(metric.to_ortho, metric.init_vec))[1][..., None, None]
     shape = (n_modes, *metric.to_ortho.shape[-2:])
     return (jnp.broadcast_to(metric.to_ortho / scale, shape),
             jnp.broadcast_to(metric.from_ortho * scale, shape))

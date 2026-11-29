@@ -164,8 +164,7 @@ def bundle_overlap(bundle, arm, *, a_dim=None, dtype=None):
         b, a = data
         reading = bt.contract('lpk,kr->lpr', b, v)
         overlap = bt.contract('lpr,spr->ls', reading, a.conj())
-        norm = jnp.linalg.norm(overlap)
-        return overlap / jnp.where(norm > 0, norm, 1), None
+        return bt.unit_norm(overlap.ravel())[0].reshape(overlap.shape), None
 
     if isinstance(arm, jax.Array):
         overlap, _ = lax.scan(step, tip, (bundle, arm), reverse=True)
@@ -282,7 +281,7 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
             if inverse is not None:
                 trace = trace @ inverse
             t = jnp.zeros((physical, right), dtype=trace.dtype).at[:, 0].set(
-                jnp.where(jnp.isfinite(log_trace), trace, 0))
+                jnp.where(log_trace == -jnp.inf, 0, trace))
             left, q, tau = bt._cut_anchored(matrix, t.reshape(-1), cap, weight=weight, active=True)
             log_trace = log_trace + jnp.log(tau)
         tensor = q.reshape(q.shape[0], physical, right)
@@ -290,8 +289,7 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
             tensor = bt.contract('pq,lqb->lpb', inverse, tensor)
         if reading is not None:
             overlap = bt.contract('lpr,spr->ls', reading, tensor.conj())
-            norm = jnp.linalg.norm(overlap)
-            overlap = overlap / jnp.where(norm > 0, norm, 1)
+            overlap = bt.unit_norm(overlap.ravel())[0].reshape(overlap.shape)
         if packed:
             tensor = jnp.pad(tensor, ((0, cap - tensor.shape[0]), (0, 0), (0, cap - right)))
         return (unpack(left), overlap, log_trace), tensor

@@ -218,8 +218,10 @@ def solve_2des(
                                             site_energy_shifts=shifts, dtype=jnp.result_type(h, mu, 0j))
         metrics = pre['leg_metrics']
         vacuum = comb_multi.vacuum_network(n_sites, dtype=pre['boundaries'][0][0].dtype)
-        # Hermitian conjugation in storage coefficients is S^{-1} conjugate(S).
-        conjugations = {s: m.from_ortho @ m.to_ortho.conj() for s, m in enumerate(metrics)
+        # Native bath coefficients conjugate componentwise. Duals are stored in
+        # the orthonormal frame z = S^{-H} z_native, so their dagger is S^{-H} S^T K.
+        conjugations = {s: m.from_ortho.conj().swapaxes(-1, -2) @ m.to_ortho.swapaxes(-1, -2)
+                        for s, m in enumerate(metrics)
                         if pre['mode_counts'][s] and not m.is_ortho and jnp.iscomplexobj(m.to_ortho)}
         ground = {}
         if families[1]:
@@ -250,7 +252,7 @@ def solve_2des(
 
     def flip(state, primal):
         r, a = comb_multi.adjoint_state(*state)
-        if primal:
+        if not primal:
             for s, mat in conjugations.items():
                 a[s] = jnp.einsum('...pq,...lqr->...lpr', mat, a[s])
         return r, a

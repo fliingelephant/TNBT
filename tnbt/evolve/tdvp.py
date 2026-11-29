@@ -24,11 +24,10 @@ _CBE_OVERSAMPLE = 4
 def _lanczos_expm(matvec, x0, dt, dim, *, skew, integrate=False):
     """Lanczos with full reorthogonalization in the real or complex inner product."""
     xs, tree = jax.tree.flatten(x0)
-    norm = jnp.sqrt(sum(jnp.vdot(x, x).real for x in xs))
+    v0, norm = bt.unit_factors(xs, return_norm=True)
     dt = jnp.asarray(dt, dtype=jnp.result_type(norm, 1j if jnp.iscomplexobj(dt) else 0.))
     tol = dim * jnp.finfo(norm.dtype).eps
     zero = jnp.zeros_like(norm)
-    v0 = [x / jnp.where(norm > 0, norm, 1) for x in xs]
 
     def apply(v):
         return jax.tree.leaves(matvec(jax.tree.unflatten(tree, v)))
@@ -53,7 +52,7 @@ def _lanczos_expm(matvec, x0, dt, dim, *, skew, integrate=False):
     def advance(carry, j):
         v, prev, beta, op_scale, basis = carry
         w = apply(v)
-        op_scale = jnp.maximum(op_scale, jnp.sqrt(diagonal(w, w)))
+        op_scale = jnp.maximum(op_scale, bt.unit_factors(w, return_norm=True)[1])
         coeff = beta if skew else -beta
         w = [a + coeff * b for a, b in zip(w, prev)]
         alpha = zero if skew else diagonal(v, w)
@@ -62,9 +61,9 @@ def _lanczos_expm(matvec, x0, dt, dim, *, skew, integrate=False):
         overlaps = sum(jnp.tensordot(q.conj(), a, axes=a.ndim) for q, a in zip(basis, w))
         overlaps = (overlaps.real if skew else overlaps) * (jnp.arange(dim) <= j)
         w = [a - jnp.tensordot(overlaps, q, axes=1) for a, q in zip(w, basis)]
-        beta = jnp.sqrt(diagonal(w, w))
+        unit, beta = bt.unit_factors(w, return_norm=True)
         active = beta > tol * op_scale
-        next_v = [jnp.where(active, a / jnp.where(active, beta, 1), 0) for a in w]
+        next_v = [jnp.where(active, a, 0) for a in unit]
         beta = jnp.where(active, beta, 0)
         basis = [q.at[j + 1].set(a) for q, a in zip(basis, next_v)]
         return (next_v, v, beta, op_scale, basis), (alpha, beta)
@@ -94,12 +93,12 @@ def lanczos_hermitian_expm(h_matvec, x0, dt, krylov_dim, *, integrate=False):
     return _lanczos_expm(h_matvec, state, dt, krylov_dim, skew=False, integrate=integrate)
 
 
-def arnoldi_expm(matvec, x0, dt, krylov_dim=10):
-    """Non-Hermitian real/complex Arnoldi `exp(dt * L) x0` on an array."""
-    norm0 = jnp.linalg.norm(x0)
+def arnoldi_expm(matvec, x0, dt, krylov_dim=10, *, conserve=False):
+    """Apply exp(dt L). An increment in range(L) preserves every left invariant."""
+    start = matvec(x0) if conserve else x0
+    v0, norm0 = bt.unit_norm(start.ravel())
+    v0 = v0.reshape(x0.shape)
     dt = jnp.asarray(dt, dtype=jnp.result_type(norm0, 1j if jnp.iscomplexobj(dt) else 0.))
-    safe_n0 = jnp.where(norm0 > 0.0, norm0, 1.0)
-    v0 = jnp.where(norm0 > 0.0, x0 / safe_n0, jnp.zeros_like(x0))
     k_max = min(int(krylov_dim), int(x0.size))
     basis = jnp.zeros((k_max,) + x0.shape, dtype=x0.dtype).at[0].set(v0)
     hess = jnp.zeros((k_max, k_max), dtype=x0.dtype)
@@ -110,7 +109,7 @@ def arnoldi_expm(matvec, x0, dt, krylov_dim=10):
     def step(carry, j):
         v_cur, op_scale, basis_buf, h_buf = carry
         w = matvec(v_cur)
-        op_scale = jnp.maximum(op_scale, jnp.linalg.norm(w))
+        op_scale = jnp.maximum(op_scale, bt.unit_norm(w.ravel())[1])
         mask = jnp.arange(k_max) <= j
         h1 = jnp.tensordot(basis_buf.conj(), w, axes=(flat_axes, vec_axes)) * mask
         w = w - jnp.tensordot(h1, basis_buf, axes=1)
@@ -118,10 +117,9 @@ def arnoldi_expm(matvec, x0, dt, krylov_dim=10):
         w = w - jnp.tensordot(h2, basis_buf, axes=1)
         h_buf = h_buf.at[:, j].set(h1 + h2)
 
-        beta = jnp.linalg.norm(w)
+        unit, beta = bt.unit_norm(w.ravel())
         active = (beta > tol * op_scale) & (j + 1 < k_max)
-        safe_b = jnp.where(active, beta, 1.0)
-        v_next = jnp.where(active, w / safe_b, jnp.zeros_like(w))
+        v_next = jnp.where(active, unit.reshape(w.shape), 0.)
         next_idx = jnp.minimum(j + 1, k_max - 1)
         basis_buf = lax.cond(
             j + 1 < k_max, lambda b: b.at[next_idx].set(v_next), lambda b: b, basis_buf,
@@ -132,6 +130,11 @@ def arnoldi_expm(matvec, x0, dt, krylov_dim=10):
         return (v_next, op_scale, basis_buf, h_buf), None
 
     (_, _, basis, hess), _ = lax.scan(step, (v0, jnp.zeros_like(norm0), basis, hess), jnp.arange(k_max))
+    if conserve:
+        # exp([[dt H, dt e1], [0, 0]]) contains dt phi_1(dt H) e1, including singular H.
+        augmented = jnp.pad(dt * hess, ((0, 1), (0, 1))).at[0, -1].set(dt)
+        weights = jsp_linalg.expm(augmented)[:-1, -1]
+        return x0 + norm0 * jnp.tensordot(weights, basis, axes=1)
     coeffs = jsp_linalg.expm(dt * hess)[:, 0]
     return norm0 * jnp.tensordot(coeffs, basis, axes=1)
 

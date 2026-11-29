@@ -1036,32 +1036,43 @@ def apply_tdvp(roots, mpo, duration_fs, center, cap=16, *, probes, k_exp=2, kryl
     )
 
 
+def _restore_scale(value, log_scale):
+    """Combine the physical exponent with the magnitude before exponentiating."""
+    size = bt._component_size(value)
+    unit = value / jnp.where(size == 0, 1, size)
+    return unit * jnp.exp(jnp.log(size) + log_scale)
+
+
 @jax.jit
-def _arm_overlap(bra_arm, ket_arm, metric_mats=None, log_scale=0.0):
-    if bra_arm.shape[0] == 0:
-        return jnp.zeros((bra_arm.shape[1], ket_arm.shape[1]), dtype=jnp.result_type(bra_arm, ket_arm)).at[0, 0].set(1.0)
+def _scaled_arm_overlap(bra_arm, ket_arm, metric_mats, log_scale):
+    ov = jnp.zeros((bra_arm.shape[1], ket_arm.shape[1]), dtype=jnp.result_type(bra_arm, ket_arm)).at[0, 0].set(1)
+    log_scale = jnp.asarray(log_scale, ov.real.dtype)
+    if not len(bra_arm):
+        return ov, log_scale
     if metric_mats is not None:
         sub = 'pq,mlqr->mlpr' if metric_mats.ndim == 2 else 'mpq,mlqr->mlpr'
         ket_arm = jnp.einsum(sub, metric_mats, ket_arm)
-    ov0 = jnp.zeros((bra_arm.shape[1], ket_arm.shape[1]), dtype=jnp.result_type(bra_arm, ket_arm)).at[0, 0].set(1.0)
-    log0 = jnp.asarray(log_scale, dtype=ov0.real.dtype)
 
     def step(carry, data):
-        ov, log_acc = carry
-        b_t, k_t = data
-        val = jnp.einsum('bdk,adk->ba', b_t.conj(), jnp.einsum('adr,kr->adk', k_t, ov))
-        nrm = jnp.linalg.norm(val)
-        safe = jnp.where(nrm > 0.0, nrm, 1.0)
-        nxt = jnp.where(nrm > 0.0, val / safe, 0.0)
-        log_next = jnp.where(nrm > 0.0, log_acc + jnp.log(safe), -jnp.inf)
-        return (nxt, log_next), None
+        env, exponent = carry
+        bra, ket = data
+        bra, bscale = bt.scale_factors(bra)
+        ket, kscale = bt.scale_factors(ket)
+        val = jnp.einsum('bdk,adk->ba', bra.conj(), jnp.einsum('adr,kr->adk', ket, env))
+        val, scale = bt.scale_factors(val)
+        return (val, exponent + jnp.log(bscale) + jnp.log(kscale) + jnp.log(scale)), None
 
-    (ov, log_acc), _ = lax.scan(step, (ov0, log0), (bra_arm, ket_arm), reverse=True)
-    return ov * jnp.exp(log_acc)
+    return lax.scan(step, (ov, log_scale), (bra_arm, ket_arm), reverse=True)[0]
+
+
+def _arm_overlap(bra_arm, ket_arm, metric_mats=None, log_scale=0.):
+    return _restore_scale(*_scaled_arm_overlap(bra_arm, ket_arm, metric_mats, log_scale))
 
 
 @jax.jit
 def _root_overlap(env, bra_root, ket_root, arm_ov):
+    bra_root, bscale = bt.scale_factors(bra_root)
+    ket_root, kscale = bt.scale_factors(ket_root)
     nxt = {}
     for (l, r), ket in ket_root.items():
         if l in env and (l, r) in bra_root:
@@ -1070,17 +1081,33 @@ def _root_overlap(env, bra_root, ket_root, arm_ov):
             value = jnp.einsum('ji,bic->bjc', arm_ov, value)
             value = jnp.einsum('bjd,bjc->dc', bra.conj(), value)
             nxt[r] = nxt.get(r, 0) + value
-    return nxt
+    if not nxt:
+        return nxt, jnp.zeros_like(bscale)
+    nxt, scale = bt.scale_factors(nxt)
+    return nxt, jnp.log(bscale) + jnp.log(kscale) + jnp.log(scale)
+
+
+def _inner(bra_roots, bra_arms, ket_roots, ket_arms, mats, scales, *, detector_batch=False, ket_batch=False):
+    arm_kernel = _kernel(_kernel(_scaled_arm_overlap, detector_batch, (0, None, None, None)),
+                         ket_batch, (None, 0, None, None))
+    root_kernel = _kernel(_kernel(_root_overlap, detector_batch, (0, 0, None, 0)),
+                          ket_batch, (0, None, 0, 0))
+    local = next(iter(ket_roots[0].values()))
+    shape = local.shape[:-3] + ((bra_arms[0].shape[0],) if detector_batch else ())
+    env = {(0, 0): jnp.ones(shape + (1, 1), dtype=local.dtype)}
+    log_scale = jnp.zeros(shape, dtype=local.real.dtype)
+    for i, (bra, ket) in enumerate(zip(bra_roots, ket_roots, strict=True)):
+        ov, arm_log = arm_kernel(bra_arms[i], ket_arms[i], None if mats is None else mats[i],
+                                 0. if scales is None else scales[i])
+        env, root_log = root_kernel(env, bra, ket, ov[..., :next(iter(bra.values())).shape[-2],
+                                                     :next(iter(ket.values())).shape[-2]])
+        log_scale = log_scale + arm_log + root_log
+    total = sum((v[..., 0, 0] for v in env.values()), jnp.zeros(shape, dtype=local.dtype))
+    return _restore_scale(total, log_scale)
 
 
 def comb_inner(bra_roots, bra_arms, ket_roots, ket_arms, pair_mats=None, log_scales=None):
-    env = {(0, 0): jnp.ones((1, 1), dtype=ket_arms[0].dtype)}
-    for s, (b, k) in enumerate(zip(bra_arms, ket_arms)):
-        ov = _arm_overlap(b, k, None if pair_mats is None else pair_mats[s],
-                          0.0 if log_scales is None else log_scales[s])
-        env = _root_overlap(env, bra_roots[s], ket_roots[s], ov[:next(iter(bra_roots[s].values())).shape[-2],
-                                                                :next(iter(ket_roots[s].values())).shape[-2]])
-    return sum(v[0, 0] for v in env.values())
+    return _inner(bra_roots, bra_arms, ket_roots, ket_arms, pair_mats, log_scales)
 
 
 def stack_states(states, arm_rank=1, *, back_rank=0, canonicalize_seeds=True):
@@ -1134,18 +1161,7 @@ def prepare_bra_batch(states, pair_mats=None, log_scales=None):
 def detector_inner(detectors, ket_roots, ket_arms, *, batched=False):
     """Contract all detectors against one ket or a batch of pump-delay kets."""
     roots, arms, scales = detectors
-    n_det = arms[0].shape[0]
-    local = next(iter(ket_roots[0].values()))
-    shape = local.shape[:-3] + (n_det,)
-    env = {(0, 0): jnp.ones(shape + (1, 1), dtype=local.dtype)}
-    # The detector axis is shared across all ket states in the outer vmap.
-    arm_kernel = _kernel(_kernel(_arm_overlap, True, (0, None, None, None)), batched, (None, 0, None, None))
-    root_kernel = _kernel(_kernel(_root_overlap, True, (0, 0, None, 0)), batched, (0, None, 0, 0))
-    for s, bra in enumerate(roots):
-        ov = arm_kernel(arms[s], ket_arms[s], None, scales[s])
-        env = root_kernel(env, bra, ket_roots[s], ov[..., :next(iter(bra.values())).shape[-2],
-                                                     :next(iter(ket_roots[s].values())).shape[-2]])
-    return sum((v[..., 0, 0] for v in env.values()), jnp.zeros(shape, dtype=local.dtype))
+    return _inner(roots, arms, ket_roots, ket_arms, None, scales, detector_batch=True, ket_batch=batched)
 
 
 @jax.jit

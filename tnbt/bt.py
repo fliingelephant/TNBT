@@ -206,23 +206,24 @@ def _cut_unconstrained(matrix, cap, weight):
     return frame @ r.conj().T, q.conj().T
 
 
-def unit_norm(vector):
-    """Unit vector and norm, scaled before squaring. Zero maps to zero."""
-    scale = jnp.max(jnp.abs(vector), axis=-1, keepdims=True, initial=0.)
-    scaled = vector / jnp.where(scale > 0, scale, 1)
-    length = jnp.linalg.norm(scaled, axis=-1, keepdims=True)
-    return scaled / jnp.where(length > 0, length, 1), (scale * length)[..., 0]
+unit_norm = basis.unit_norm
 
 
-def unit_factors(factors):
-    """Normalize a collection of guide factors by their joint Frobenius norm."""
+def scale_factors(factors):
+    """Remove one common magnitude from all blocks without squaring their entries."""
     parts = jax.tree.leaves(factors)
-    if not parts:
-        return factors
-    scale = jnp.max(jnp.stack([jnp.max(jnp.abs(a), initial=0.) for a in parts]))
-    scaled = jax.tree.map(lambda a: a / jnp.where(scale > 0, scale, 1), factors)
+    scale = jnp.max(jnp.stack([jnp.max(_component_size(x), initial=0.) for x in parts]))
+    return jax.tree.map(lambda x: x / jnp.where(scale == 0, 1, scale), factors), scale
+
+
+def unit_factors(factors, *, return_norm=False):
+    """Normalize blocks jointly, retaining all relative phases and magnitudes."""
+    if not jax.tree.leaves(factors):
+        return (factors, 0.) if return_norm else factors
+    scaled, scale = scale_factors(factors)
     length = jnp.sqrt(sum(jnp.vdot(a, a).real for a in jax.tree.leaves(scaled)))
-    return jax.tree.map(lambda a: a / jnp.where(length > 0, length, 1), scaled)
+    units = jax.tree.map(lambda a: a / jnp.where(length == 0, 1, length), scaled)
+    return (units, scale * length) if return_norm else units
 
 
 class TraceFrame(NamedTuple):

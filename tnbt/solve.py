@@ -254,6 +254,8 @@ def solve(
                 roots, arms, frame, rows[offset],
                 rotations[round(entrance, 12)], rotations[round(offset / 2, 12)],
             )
+        if not np.isfinite(np.asarray(rho)).all():
+            raise FloatingPointError(f"Nonfinite single-exciton density at {time_fs:g} fs.")
         if emit is not None:
             emit(time_fs, rho)
         else:
@@ -294,7 +296,7 @@ def _manybody_step_jit(
     if has_bath:
         r_cur = comb_pauli._tdvp_core(
             r_cur, mpo_fwd, half_step, 0, back_rank, k_exp, krylov_dim, sub_half, True,
-            back_tensors, back_heads, at_cur, back_exact, comb.arm_support(a_cur), right_trial,
+            back_tensors, back_heads, at_cur, back_exact, comb.arm_support(a_cur), right_trial, conserve_trace=back_exact is not None,
         )
         r_cur, a_cur, at_cur, log_taus = comb_pauli._arm_sweep_trace(
             r_cur, a_cur, at_cur, gates, bundles, arm_rank,
@@ -303,12 +305,12 @@ def _manybody_step_jit(
         )
         r_cur = comb_pauli._tdvp_core(
             r_cur, mpo_fwd, half_step, n_sites - 1, back_rank, k_exp, krylov_dim, sub_half, True,
-            back_tensors, back_heads, at_cur, back_exact, comb.arm_support(a_cur),
+            back_tensors, back_heads, at_cur, back_exact, comb.arm_support(a_cur), conserve_trace=back_exact is not None,
         )
     else:
         r_cur = comb_pauli._tdvp_core(
             r_cur, mpo_fwd, full_step, 0, back_rank, k_exp, krylov_dim, n_substeps, True,
-            back_tensors, back_heads, at_cur, back_exact, right_trial=right_trial,
+            back_tensors, back_heads, at_cur, back_exact, right_trial=right_trial, conserve_trace=back_exact is not None,
         )
         log_taus = None
     frame = comb_pauli.reduced_frame(r_cur, a_cur, trace_vecs, log_taus if back_exact is not None else None,
@@ -458,7 +460,7 @@ def solve_manybody(
                 roots, mpo_fwd, 0.5 * step, 0, back_rank,
                 k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=sub_half,
                 back_bundle=back_bundle, arm_transfers=arm_transfers, exact=back_exact,
-                arm_support=comb.arm_support(arms), right_trial=right_trial,
+                arm_support=comb.arm_support(arms), right_trial=right_trial, conserve_trace=back_exact is not None,
             )
             log_taus = comb_pauli.sweep_coupled_arms(
                 roots, arms, arm_transfers, coupled_forward, arm_t_vecs,
@@ -468,7 +470,7 @@ def solve_manybody(
                 roots, mpo_fwd, 0.5 * step, n_sites - 1, back_rank,
                 k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=sub_half,
                 back_bundle=back_bundle, arm_transfers=arm_transfers, exact=back_exact,
-                arm_support=comb.arm_support(arms),
+                arm_support=comb.arm_support(arms), conserve_trace=back_exact is not None,
             )
             frame = comb_pauli.reduced_frame(roots, arms, trace_vecs, log_taus if back_exact is not None else None,
                                              to_storage=to_storage)
@@ -518,6 +520,8 @@ def solve_manybody(
         t = index * step
         tr, values = jax.device_get((comb_pauli.trace_frame(frame), observe(frame)))
         tr = float(tr)
+        if not np.isfinite(tr) or any(not np.isfinite(v).all() for v in jax.tree.leaves(values)):
+            raise FloatingPointError(f"Nonfinite many-body readout at {t:g} fs.")
         width = max(r.shape[-1] for r in roots)
         times.append(t)
         traces.append(tr)

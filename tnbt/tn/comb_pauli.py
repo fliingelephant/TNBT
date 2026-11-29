@@ -649,8 +649,8 @@ def update_right_env(right_env, root, w_site):
     return jnp.einsum('xqaz,ywqaz->xwy', root, t2)
 
 
-@partial(jax.jit, static_argnames=('krylov_dim',))
-def evolve_site(root, left_env, w_site, right_env, dt, krylov_dim=10):
+@partial(jax.jit, static_argnames=('krylov_dim', 'conserve_trace'))
+def evolve_site(root, left_env, w_site, right_env, dt, krylov_dim=10, conserve_trace=False):
     """Apply the local exponential. Reuse a partial MPO contraction when it saves work."""
     left, physical, _, right = root.shape
     wl, wr = w_site.shape[:2]
@@ -675,11 +675,13 @@ def evolve_site(root, left_env, w_site, right_env, dt, krylov_dim=10):
         def action(x):
             y = jnp.einsum('ypab,wqpzb->ywqaz', x, operator)
             return jnp.einsum('xwy,ywqaz->xqaz', left_env, y)
-    return tdvp.arnoldi_expm(action, root, dt, krylov_dim)
+    # Both canonical environments pin the product trace in their first coordinate.
+    velocity = (lambda x: action(x).at[(0,) * x.ndim].set(0)) if conserve_trace else action
+    return tdvp.arnoldi_expm(velocity, root, dt, krylov_dim, conserve=conserve_trace)
 
 
-@partial(jax.jit, static_argnames=('krylov_dim',))
-def evolve_bond(bond, left_env, right_env, dt, krylov_dim=10):
+@partial(jax.jit, static_argnames=('krylov_dim', 'conserve_trace'))
+def evolve_bond(bond, left_env, right_env, dt, krylov_dim=10, conserve_trace=False):
     """Reuse the effective bond generator when forming it amortizes over Krylov vectors."""
     l, r = bond.shape
     w = left_env.shape[1]
@@ -692,7 +694,9 @@ def evolve_bond(bond, left_env, right_env, dt, krylov_dim=10):
         def action(x):
             y = jnp.einsum('xwy,yb->xwb', left_env, x)
             return jnp.einsum('xwb,zwb->xz', y, right_env)
-    return tdvp.arnoldi_expm(action, bond, dt, krylov_dim)
+    # Both canonical environments pin the product trace in their first coordinate.
+    velocity = (lambda x: action(x).at[(0,) * x.ndim].set(0)) if conserve_trace else action
+    return tdvp.arnoldi_expm(velocity, bond, dt, krylov_dim, conserve=conserve_trace)
 
 
 @partial(jax.jit, static_argnames=('cap', 'k_exp', 'exact'))
@@ -728,7 +732,7 @@ def _backbone_carry(reading, root_site):
 
 
 def _tdvp_core(roots, mpo, duration, center, cap, k_exp, krylov_dim, n_substeps, use_cbe,
-               back_tensors, back_heads, arm_transfers, exact, arm_support=None, right_trial=False):
+               back_tensors, back_heads, arm_transfers, exact, arm_support=None, right_trial=False, conserve_trace=False):
     """Bind dense MPO contractions to the shared one-site sweep.
 
     Online isometries use the Euclidean norm of the evolution coordinates.
@@ -806,8 +810,8 @@ def _tdvp_core(roots, mpo, duration, center, cap, k_exp, krylov_dim, n_substeps,
         shift_left_fn=transport_left,
         update_left_env_fn=lambda s, e, r: update_left_env(e, r, s[1]),
         update_right_env_fn=lambda s, e, r: update_right_env(e, r, s[1]),
-        evolve_site_fn=lambda s, r, el, er, dt: evolve_site(r, el, s[1], er, dt, krylov_dim),
-        evolve_bond_fn=lambda _, b, el, er, dt: evolve_bond(b, el, er, dt, krylov_dim),
+        evolve_site_fn=lambda s, r, el, er, dt: evolve_site(r, el, s[1], er, dt, krylov_dim, conserve_trace),
+        evolve_bond_fn=lambda _, b, el, er, dt: evolve_bond(b, el, er, dt, krylov_dim, conserve_trace),
         split_or_expand_right_fn=(partial(split, extra=k_exp) if expand
                                   else lambda _, l, r, el, er: split_right(l, exact=exact)),
         return_cut_fn=return_cut,
@@ -822,17 +826,18 @@ def _tdvp_core(roots, mpo, duration, center, cap, k_exp, krylov_dim, n_substeps,
 
 _apply_tdvp_jit = jax.jit(
     _tdvp_core,
-    static_argnames=('center', 'cap', 'k_exp', 'krylov_dim', 'n_substeps', 'use_cbe', 'exact', 'right_trial'),
+    static_argnames=('center', 'cap', 'k_exp', 'krylov_dim', 'n_substeps', 'use_cbe', 'exact', 'right_trial', 'conserve_trace'),
 )
 
 
 def apply_tdvp(roots, mpo, duration, center, cap=16, *, k_exp=4, krylov_dim=10,
-               n_substeps=1, use_cbe=True, back_bundle=None, arm_transfers=None, exact='e0', arm_support=None, right_trial=False):
+               n_substeps=1, use_cbe=True, back_bundle=None, arm_transfers=None, exact='e0', arm_support=None, right_trial=False,
+               conserve_trace=False):
     tensors, heads = back_bundle if back_bundle is not None else (None, None)
     return list(_apply_tdvp_jit(
         tuple(roots), tuple(mpo), duration,
         center, cap, k_exp, krylov_dim, n_substeps, use_cbe,
-        tensors, heads, arm_transfers, exact, arm_support, right_trial,
+        tensors, heads, arm_transfers, exact, arm_support, right_trial, conserve_trace,
     ))
 
 
@@ -1098,7 +1103,7 @@ def build_future(
     g_back = guide['back_bundle'] if guide is not None else None
     g_back_arm_bases = guide.get('back_arm_bases') if guide is not None else None
     electronic = partial(apply_tdvp, mpo=mpo_adj, cap=dual_back_rank, k_exp=k_exp,
-                         krylov_dim=krylov_dim, back_bundle=g_back)
+                         krylov_dim=krylov_dim, back_bundle=g_back, conserve_trace=not adjoint_bath)
     def advance(roots, arms, transfers):
         if has_bath:
             roots, arms, transfers, _ = _arm_sweep_trace(
@@ -1211,6 +1216,7 @@ def build_coupled_future(
             r_b, mpo, 0.5 * dt, 0, dual_back_rank,
             k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=sub_half,
             back_bundle=g_back, arm_transfers=at_b, exact='e0', arm_support=comb.arm_support(a_b),
+            conserve_trace=not adjoint,
         )
         states.append([r_b, a_b, at_b])
         active_idx.append(idx)
@@ -1224,6 +1230,7 @@ def build_coupled_future(
             r_b, mpo, dt, n_sites - 1, dual_back_rank,
             k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=sub_full,
             back_bundle=g_back, arm_transfers=at_b, exact='e0', arm_support=comb.arm_support(a_b),
+            conserve_trace=not adjoint,
         )
         grams, _ = root_grams(tuple(r_b), dual_arm_rank, primal=not adjoint, gamma=gamma)
         signal = comb.memory_weight(a_b, grams, [(vac_rows, None)] * n_sites) if stop_tol > 0 else 0.

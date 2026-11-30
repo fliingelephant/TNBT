@@ -1,0 +1,4270 @@
+{
+  "ed-mixed-d3": {
+    "ED_method": "real symmetric eigensystem, unsymmetrized Lehmann sum",
+    "ED_wall_s": 4.8474755603820086,
+    "arm_rank": 32,
+    "back_rank": 64,
+    "bond_modes": [
+      [
+        10.0,
+        23.0,
+        3
+      ]
+    ],
+    "case": "mixed-ring",
+    "current": "uniform phase derivative, meV",
+    "dimension": 2187,
+    "hopping_meV": -55.0,
+    "host": "cpu1-11",
+    "local_modes": [
+      [
+        32.0,
+        29.0,
+        3
+      ]
+    ],
+    "log_z_error": 0.00018635325965377092,
+    "max_channel_error_over_C0": {
+      "ee": 2.5699856761570454e-05,
+      "ep": 5.501048550030953e-06,
+      "pe": 5.501048550259772e-06,
+      "pp": 2.4773457738210855e-05
+    },
+    "max_imag_error_over_C0": 1.1877505590007106e-05,
+    "max_real_error_over_C0": 1.7258607434284794e-05,
+    "observability": "none",
+    "periodic": true,
+    "sites": 3,
+    "slurm_job": "14244449",
+    "step_fs": 0.25,
+    "temperature_K": 300.0,
+    "thermal_steps": 64,
+    "tnbt_diagnostics": {
+      "arm_rank": 32,
+      "back_rank": 64,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm"
+      ],
+      "dual_arm_rank": 6,
+      "dual_back_rank": 8,
+      "final_arm_width": {
+        "e": 9,
+        "p": 9
+      },
+      "final_backbone_sector_width": {
+        "e": 64,
+        "p": 64
+      },
+      "guide_rank": 8,
+      "guide_samples": 6,
+      "norm_drift": {
+        "e": -1.889932654819404e-12,
+        "p": -3.1065150452036505e-12
+      },
+      "observability": "none",
+      "real_cut_audit": {
+        "e": {
+          "arm": [
+            0,
+            0.0
+          ],
+          "backbone": [
+            1152,
+            3.1232149879415543e-13
+          ]
+        },
+        "p": {
+          "arm": [
+            0,
+            0.0
+          ],
+          "backbone": [
+            1152,
+            4.3504832088974205e-13
+          ]
+        }
+      },
+      "step_fs": 0.25,
+      "steps": 16,
+      "thermal_cut_audit": {
+        "arm": [
+          0,
+          0.0
+        ],
+        "backbone": [
+          2237,
+          1.5211937185721263e-16
+        ]
+      },
+      "thermal_last_step_energy_mev": -107.59365729935465,
+      "thermal_steps": 64,
+      "thermal_top_occupation": [
+        [
+          0.07093388313418086
+        ],
+        [
+          0.22955582628748666
+        ],
+        [
+          0.07093448227986258
+        ],
+        [
+          0.22955458839333215
+        ],
+        [
+          0.07093069159896509
+        ],
+        [
+          0.22955519125548463
+        ]
+      ],
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 1155.422295069322,
+        "source_s": 7.12806155346334,
+        "thermal_s": 874.7924979496747
+      }
+    },
+    "tnbt_wall_s": 2037.9675003439188
+  },
+  "ed192": {
+    "ED_dtype": "complex128",
+    "ED_method": "real symmetric eigensystem, unsymmetrized Lehmann sum",
+    "ED_static_and_spectral_checks": {
+      "C0_trace_vs_Lehmann_relative": 2.946415747680174e-16,
+      "Gibbs_commutator_Frobenius_over_Hnorm_rhonorm": 1.9113989727678558e-15,
+      "Gibbs_energy_parts_meV": {
+        "electronic": -106.03198561407531,
+        "holstein": -13.555342519921993,
+        "peierls": -25.51106809840521,
+        "phonon": 35.20328833688242
+      },
+      "Gibbs_energy_trace_meV": -109.8951078955201,
+      "Gibbs_trace_error": 0.0,
+      "direct_trace_C0_meV2": 1543.3916657705354,
+      "nondegenerate_energy_pairs": 18272,
+      "positive_frequency_convention": "S(\u03c9) = \u222b exp(+i\u03c9t) C(t) dt; E_n > E_m gives +\u03c9",
+      "spectral_KMS_L1_over_downward_weight": 1.2818730068059808e-15,
+      "spectral_KMS_max_weight_residual_over_C0": 1.52859703706552e-19
+    },
+    "ED_wall_s": 0.03680466488003731,
+    "arm_rank": 32,
+    "back_rank": 144,
+    "bond_modes": [
+      [
+        10.0,
+        23.0,
+        2
+      ]
+    ],
+    "case": "mixed-ring",
+    "current": "uniform phase derivative, meV",
+    "device": "cpu",
+    "dimension": 192,
+    "dual_arm_rank": 6,
+    "dual_back_rank": 8,
+    "guide_rank": 8,
+    "guide_samples": 6,
+    "hopping_meV": -55.0,
+    "host": "cpu1-81",
+    "jax_version": "0.12.1",
+    "local_modes": [
+      [
+        32.0,
+        29.0,
+        2
+      ]
+    ],
+    "log_z_error": 0.0001186869906497634,
+    "max_channel_error_over_C0": {
+      "ee": 3.033275871636213e-05,
+      "ep": 2.6316145941687473e-06,
+      "pe": 2.631614594058257e-06,
+      "pp": 2.0112547416619934e-05
+    },
+    "max_imag_error_over_C0": 1.1105993521557116e-05,
+    "max_real_error_over_C0": 2.1000658092698255e-05,
+    "numpy_version": "2.5.5",
+    "observability": "none",
+    "periodic": true,
+    "python": "3.12.13",
+    "readout": "symmetric",
+    "revision": "90b32c6",
+    "rms_imag_error_over_C0": 7.387719636502162e-06,
+    "rms_real_error_over_C0": 1.9324363040498796e-05,
+    "scipy_version": "1.18.1",
+    "sites": 3,
+    "slurm_job": "14244652",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-90b32c6/tnbt",
+    "step_fs": 0.25,
+    "temperature_K": 300.0,
+    "thermal_energy_error_meV": -0.0008535377947822553,
+    "thermal_energy_part_errors_meV": {
+      "electronic": 0.0008511876313974653,
+      "holstein": -0.0011876379099540202,
+      "peierls": -0.0006328602926970461,
+      "phonon": 0.00011577277646068751
+    },
+    "thermal_steps": 64,
+    "tnbt_C0_vs_direct_trace_relative": 2.1000658092992893e-05,
+    "tnbt_diagnostics": {
+      "arm_rank": 32,
+      "back_rank": 144,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm",
+        "largest_intermediate_trace_rank_above_cap"
+      ],
+      "dual_arm_rank": 6,
+      "dual_back_rank": 8,
+      "final_arm_width": {
+        "e": 4,
+        "p": 4
+      },
+      "final_backbone_sector_width": {
+        "e": 64,
+        "p": 64
+      },
+      "forward_horizon_fs": 2.0,
+      "forward_updates": 16,
+      "guide_horizon_fs": 0.0,
+      "guide_rank": 8,
+      "guide_samples": 6,
+      "guide_updates": 0.0,
+      "norm_drift": {
+        "e": 3.019806626980426e-14,
+        "p": 5.329070518200751e-15
+      },
+      "normalized_hilbert_trace_drift": {
+        "e": 1.5307156044958916e-14,
+        "p": 1.6428921214528496e-14
+      },
+      "observability": "none",
+      "physical_lag_steps": 16,
+      "readout": "symmetric",
+      "real_cut_audit": {
+        "e": {
+          "arm": [
+            0,
+            0.0,
+            0
+          ],
+          "backbone": [
+            0,
+            0.0,
+            0
+          ]
+        },
+        "p": {
+          "arm": [
+            0,
+            0.0,
+            0
+          ],
+          "backbone": [
+            0,
+            0.0,
+            0
+          ]
+        }
+      },
+      "step_fs": 0.25,
+      "steps": 8,
+      "thermal_arm_rank": 32,
+      "thermal_back_rank": 144,
+      "thermal_cut_audit": {
+        "arm": [
+          0,
+          0.0,
+          0
+        ],
+        "backbone": [
+          0,
+          0.0,
+          0
+        ]
+      },
+      "thermal_energy_mev": -109.89596143331488,
+      "thermal_energy_parts_mev": {
+        "electronic": -106.03113442644391,
+        "holstein": -13.556530157831947,
+        "peierls": -25.511700958697908,
+        "phonon": 35.203404109658884
+      },
+      "thermal_last_step_energy_mev": -109.53586646731422,
+      "thermal_stationarity_one_step_hs": 1.7475276038602598e-05,
+      "thermal_steps": 64,
+      "thermal_top_occupation": [
+        [
+          0.23733673702767313
+        ],
+        [
+          0.4139724505239364
+        ],
+        [
+          0.2373373240861
+        ],
+        [
+          0.4139717033954108
+        ],
+        [
+          0.23733352038042252
+        ],
+        [
+          0.41397199626511355
+        ]
+      ],
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 23.48414544388652,
+        "source_s": 0.28269531577825546,
+        "stationarity_s": 1.3652616757899523,
+        "thermal_s": 27.722543934360147
+      }
+    },
+    "tnbt_wall_s": 52.877904092893004
+  },
+  "ed64": {
+    "ED_dtype": "complex128",
+    "ED_method": "real symmetric eigensystem, unsymmetrized Lehmann sum",
+    "ED_static_and_spectral_checks": {
+      "C0_trace_vs_Lehmann_relative": 2.253359208556794e-15,
+      "Gibbs_commutator_Frobenius_over_Hnorm_rhonorm": 2.5507727461512058e-15,
+      "Gibbs_energy_parts_meV": {
+        "electronic": -238.08913321562076,
+        "holstein": 1.7763568394002505e-15,
+        "peierls": -24.935826086305333,
+        "phonon": 11.023732724275202
+      },
+      "Gibbs_energy_trace_meV": -252.00122657765087,
+      "Gibbs_trace_error": 2.220446049250313e-16,
+      "direct_trace_C0_meV2": 2421.7036457904937,
+      "nondegenerate_energy_pairs": 1976,
+      "positive_frequency_convention": "S(\u03c9) = \u222b exp(+i\u03c9t) C(t) dt; E_n > E_m gives +\u03c9",
+      "spectral_KMS_L1_over_downward_weight": 8.776527829809997e-16,
+      "spectral_KMS_max_weight_residual_over_C0": 8.022824330595681e-20
+    },
+    "ED_wall_s": 0.012628085911273956,
+    "arm_rank": 32,
+    "back_rank": 144,
+    "bond_modes": [
+      [
+        6.19920992166,
+        24.79683968664,
+        2
+      ]
+    ],
+    "case": "author-peierls",
+    "current": "uniform phase derivative, meV",
+    "device": "cpu",
+    "dimension": 64,
+    "dual_arm_rank": 6,
+    "dual_back_rank": 8,
+    "guide_rank": 8,
+    "guide_samples": 6,
+    "hopping_meV": -120.0,
+    "host": "cpu1-81",
+    "jax_version": "0.12.1",
+    "local_modes": [],
+    "log_z_error": 3.926591899983123e-05,
+    "max_channel_error_over_C0": {
+      "ee": 4.698484043638187e-05,
+      "ep": 2.9740950239712176e-05,
+      "pe": 2.9740950239688703e-05,
+      "pp": 5.3360164917396665e-06
+    },
+    "max_imag_error_over_C0": 0.00010761898655363615,
+    "max_real_error_over_C0": 0.00010917207401563588,
+    "numpy_version": "2.5.5",
+    "observability": "none",
+    "periodic": true,
+    "python": "3.12.13",
+    "readout": "direct",
+    "revision": "90b32c6",
+    "rms_imag_error_over_C0": 7.39787694640943e-05,
+    "rms_real_error_over_C0": 8.044479094416257e-05,
+    "scipy_version": "1.18.1",
+    "sites": 4,
+    "slurm_job": "14244652",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-90b32c6/tnbt",
+    "step_fs": 0.25,
+    "temperature_K": 300.0,
+    "thermal_energy_error_meV": 0.0002893794097644786,
+    "thermal_energy_part_errors_meV": {
+      "electronic": 0.00047833829012233764,
+      "holstein": -1.7763568394002505e-15,
+      "peierls": -0.00019008407963383434,
+      "phonon": 1.1251992937388877e-06
+    },
+    "thermal_steps": 64,
+    "tnbt_C0_vs_direct_trace_relative": 0.00010917207401788923,
+    "tnbt_diagnostics": {
+      "arm_rank": 32,
+      "back_rank": 144,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm",
+        "largest_intermediate_trace_rank_above_cap"
+      ],
+      "dual_arm_rank": 6,
+      "dual_back_rank": 8,
+      "final_arm_width": {
+        "e": 4,
+        "p": 4
+      },
+      "final_backbone_sector_width": {
+        "e": 32,
+        "p": 32
+      },
+      "forward_horizon_fs": 4.0,
+      "forward_updates": 32,
+      "guide_horizon_fs": 0.0,
+      "guide_rank": 8,
+      "guide_samples": 6,
+      "guide_updates": 0.0,
+      "norm_drift": {
+        "e": -1.6653345369377348e-14,
+        "p": -1.8762769116165146e-14
+      },
+      "normalized_hilbert_trace_drift": {
+        "e": 2.8198550221290067e-15,
+        "p": 3.765971528420045e-14
+      },
+      "observability": "none",
+      "physical_lag_steps": 16,
+      "readout": "direct",
+      "real_cut_audit": {
+        "e": {
+          "arm": [
+            0,
+            0.0,
+            0
+          ],
+          "backbone": [
+            0,
+            0.0,
+            0
+          ]
+        },
+        "p": {
+          "arm": [
+            0,
+            0.0,
+            0
+          ],
+          "backbone": [
+            0,
+            0.0,
+            0
+          ]
+        }
+      },
+      "step_fs": 0.25,
+      "steps": 16,
+      "thermal_arm_rank": 32,
+      "thermal_back_rank": 144,
+      "thermal_cut_audit": {
+        "arm": [
+          0,
+          0.0,
+          0
+        ],
+        "backbone": [
+          0,
+          0.0,
+          0
+        ]
+      },
+      "thermal_energy_mev": -252.0009371982411,
+      "thermal_energy_parts_mev": {
+        "electronic": -238.08865487733064,
+        "holstein": 0.0,
+        "peierls": -24.936016170384967,
+        "phonon": 11.023733849474496
+      },
+      "thermal_last_step_energy_mev": -251.8577709519439,
+      "thermal_stationarity_one_step_hs": 1.3579414378892451e-05,
+      "thermal_steps": 64,
+      "thermal_top_occupation": [
+        [],
+        [
+          0.4445622037074635
+        ],
+        [],
+        [
+          0.4445618934583457
+        ],
+        [],
+        [
+          0.4445622037074621
+        ],
+        [],
+        [
+          0.44456189345833885
+        ]
+      ],
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 3.058465415611863,
+        "source_s": 0.035440217703580856,
+        "stationarity_s": 0.09715293161571026,
+        "thermal_s": 2.826555896550417
+      }
+    },
+    "tnbt_wall_s": 6.024257350713015
+  },
+  "ed64-binding-full": {
+    "ED_dtype": "complex128",
+    "ED_method": "real symmetric eigensystem, unsymmetrized Lehmann sum",
+    "ED_static_and_spectral_checks": {
+      "C0_trace_vs_Lehmann_relative": 2.253359208556794e-15,
+      "Gibbs_commutator_Frobenius_over_Hnorm_rhonorm": 2.5507727461512058e-15,
+      "Gibbs_energy_parts_meV": {
+        "electronic": -238.08913321562076,
+        "holstein": 1.7763568394002505e-15,
+        "peierls": -24.935826086305333,
+        "phonon": 11.023732724275202
+      },
+      "Gibbs_energy_trace_meV": -252.00122657765087,
+      "Gibbs_trace_error": 2.220446049250313e-16,
+      "direct_trace_C0_meV2": 2421.7036457904937,
+      "nondegenerate_energy_pairs": 1976,
+      "positive_frequency_convention": "S(\u03c9) = \u222b exp(+i\u03c9t) C(t) dt; E_n > E_m gives +\u03c9",
+      "spectral_KMS_L1_over_downward_weight": 8.776527829809997e-16,
+      "spectral_KMS_max_weight_residual_over_C0": 8.022824330595681e-20
+    },
+    "ED_wall_s": 0.012585677206516266,
+    "arm_rank": 2,
+    "back_rank": 6,
+    "bond_modes": [
+      [
+        6.19920992166,
+        24.79683968664,
+        2
+      ]
+    ],
+    "case": "author-peierls",
+    "current": "uniform phase derivative, meV",
+    "device": "cpu",
+    "dimension": 64,
+    "dual_arm_rank": 4,
+    "dual_back_rank": 8,
+    "guide_rank": 4,
+    "guide_samples": 3,
+    "hopping_meV": -120.0,
+    "host": "cpu1-81",
+    "jax_version": "0.12.1",
+    "local_modes": [],
+    "log_z_error": 6.150630903078991e-05,
+    "max_channel_error_over_C0": {
+      "ee": 0.0019754373259510253,
+      "ep": 0.00243299443550403,
+      "pe": 0.0023846399798037226,
+      "pp": 0.005474892816795233
+    },
+    "max_imag_error_over_C0": 0.010273782728714792,
+    "max_real_error_over_C0": 0.006197904608114589,
+    "numpy_version": "2.5.5",
+    "observability": "full",
+    "periodic": true,
+    "python": "3.12.13",
+    "readout": "direct",
+    "revision": "90b32c6",
+    "rms_imag_error_over_C0": 0.008038997281893934,
+    "rms_real_error_over_C0": 0.004438888177750215,
+    "scipy_version": "1.18.1",
+    "sites": 4,
+    "slurm_job": "14244652",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-90b32c6/tnbt",
+    "step_fs": 0.5,
+    "temperature_K": 300.0,
+    "thermal_energy_error_meV": 0.008306130931345024,
+    "thermal_energy_part_errors_meV": {
+      "electronic": 0.0016342628570669149,
+      "holstein": -1.7763568394002505e-15,
+      "peierls": 0.0015181788192215606,
+      "phonon": 0.005153689255056548
+    },
+    "thermal_steps": 32,
+    "tnbt_C0_vs_direct_trace_relative": 0.000102815645892597,
+    "tnbt_diagnostics": {
+      "arm_rank": 2,
+      "back_rank": 6,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm",
+        "largest_intermediate_trace_rank_above_cap"
+      ],
+      "dual_arm_rank": 4,
+      "dual_back_rank": 8,
+      "final_arm_width": {
+        "e": 2,
+        "p": 2
+      },
+      "final_backbone_sector_width": {
+        "e": 6,
+        "p": 6
+      },
+      "forward_horizon_fs": 4.0,
+      "forward_updates": 16,
+      "guide_horizon_fs": 4.0,
+      "guide_rank": 4,
+      "guide_samples": 3,
+      "guide_updates": 16,
+      "norm_drift": {
+        "e": -0.01161568901768395,
+        "p": -0.014617787833012486
+      },
+      "normalized_hilbert_trace_drift": {
+        "e": 6.887835617912363e-15,
+        "p": 8.370250902877338e-15
+      },
+      "observability": "full",
+      "physical_lag_steps": 8,
+      "readout": "direct",
+      "real_cut_audit": {
+        "e": {
+          "arm": [
+            96,
+            0.002689920540657531,
+            1
+          ],
+          "backbone": [
+            112,
+            0.0009286995544564025,
+            0
+          ]
+        },
+        "p": {
+          "arm": [
+            96,
+            0.0026069139042520506,
+            1
+          ],
+          "backbone": [
+            112,
+            0.0003706668895225862,
+            0
+          ]
+        }
+      },
+      "step_fs": 0.5,
+      "steps": 8,
+      "thermal_arm_rank": 2,
+      "thermal_back_rank": 6,
+      "thermal_cut_audit": {
+        "arm": [
+          192,
+          4.480814331111214e-08,
+          0
+        ],
+        "backbone": [
+          214,
+          1.879183694992585e-09,
+          0
+        ]
+      },
+      "thermal_energy_mev": -251.99292044671952,
+      "thermal_energy_parts_mev": {
+        "electronic": -238.0874989527637,
+        "holstein": 0.0,
+        "peierls": -24.93430790748611,
+        "phonon": 11.028886413530259
+      },
+      "thermal_last_step_energy_mev": -251.70791196586643,
+      "thermal_stationarity_one_step_hs": 0.0008808161046392109,
+      "thermal_steps": 32,
+      "thermal_top_occupation": [
+        [],
+        [
+          0.4447675472238865
+        ],
+        [],
+        [
+          0.444792950795456
+        ],
+        [],
+        [
+          0.444768841562662
+        ],
+        [],
+        [
+          0.44475001938524067
+        ]
+      ],
+      "timings": {
+        "guide_fit_s": 8.709688456729054,
+        "guide_propagation_s": 7.304107468575239,
+        "realtime_s": 10.231487549841404,
+        "source_s": 0.008440857753157616,
+        "stationarity_s": 0.02950720675289631,
+        "thermal_s": 0.5031318683177233
+      }
+    },
+    "tnbt_wall_s": 26.79287309385836
+  },
+  "ed64-binding-none": {
+    "ED_dtype": "complex128",
+    "ED_method": "real symmetric eigensystem, unsymmetrized Lehmann sum",
+    "ED_static_and_spectral_checks": {
+      "C0_trace_vs_Lehmann_relative": 2.253359208556794e-15,
+      "Gibbs_commutator_Frobenius_over_Hnorm_rhonorm": 2.5507727461512058e-15,
+      "Gibbs_energy_parts_meV": {
+        "electronic": -238.08913321562076,
+        "holstein": 1.7763568394002505e-15,
+        "peierls": -24.935826086305333,
+        "phonon": 11.023732724275202
+      },
+      "Gibbs_energy_trace_meV": -252.00122657765087,
+      "Gibbs_trace_error": 2.220446049250313e-16,
+      "direct_trace_C0_meV2": 2421.7036457904937,
+      "nondegenerate_energy_pairs": 1976,
+      "positive_frequency_convention": "S(\u03c9) = \u222b exp(+i\u03c9t) C(t) dt; E_n > E_m gives +\u03c9",
+      "spectral_KMS_L1_over_downward_weight": 8.776527829809997e-16,
+      "spectral_KMS_max_weight_residual_over_C0": 8.022824330595681e-20
+    },
+    "ED_wall_s": 0.012599298730492592,
+    "arm_rank": 2,
+    "back_rank": 6,
+    "bond_modes": [
+      [
+        6.19920992166,
+        24.79683968664,
+        2
+      ]
+    ],
+    "case": "author-peierls",
+    "current": "uniform phase derivative, meV",
+    "device": "cpu",
+    "dimension": 64,
+    "dual_arm_rank": 4,
+    "dual_back_rank": 8,
+    "guide_rank": 4,
+    "guide_samples": 3,
+    "hopping_meV": -120.0,
+    "host": "cpu1-81",
+    "jax_version": "0.12.1",
+    "local_modes": [],
+    "log_z_error": 6.150630903078991e-05,
+    "max_channel_error_over_C0": {
+      "ee": 0.0003335265119421172,
+      "ep": 0.0001751753214359104,
+      "pe": 0.00018294854052368467,
+      "pp": 7.24897054105091e-05
+    },
+    "max_imag_error_over_C0": 0.00017848911675330114,
+    "max_real_error_over_C0": 0.0006690892117137587,
+    "numpy_version": "2.5.5",
+    "observability": "none",
+    "periodic": true,
+    "python": "3.12.13",
+    "readout": "direct",
+    "revision": "90b32c6",
+    "rms_imag_error_over_C0": 0.00012456508973170046,
+    "rms_real_error_over_C0": 0.00043566958583217505,
+    "scipy_version": "1.18.1",
+    "sites": 4,
+    "slurm_job": "14244652",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-90b32c6/tnbt",
+    "step_fs": 0.5,
+    "temperature_K": 300.0,
+    "thermal_energy_error_meV": 0.008306130931345024,
+    "thermal_energy_part_errors_meV": {
+      "electronic": 0.0016342628570669149,
+      "holstein": -1.7763568394002505e-15,
+      "peierls": 0.0015181788192215606,
+      "phonon": 0.005153689255056548
+    },
+    "thermal_steps": 32,
+    "tnbt_C0_vs_direct_trace_relative": 0.000102815645892597,
+    "tnbt_diagnostics": {
+      "arm_rank": 2,
+      "back_rank": 6,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm",
+        "largest_intermediate_trace_rank_above_cap"
+      ],
+      "dual_arm_rank": 4,
+      "dual_back_rank": 8,
+      "final_arm_width": {
+        "e": 2,
+        "p": 2
+      },
+      "final_backbone_sector_width": {
+        "e": 6,
+        "p": 6
+      },
+      "forward_horizon_fs": 4.0,
+      "forward_updates": 16,
+      "guide_horizon_fs": 0.0,
+      "guide_rank": 4,
+      "guide_samples": 3,
+      "guide_updates": 0.0,
+      "norm_drift": {
+        "e": -2.619217671351315e-05,
+        "p": -5.1320652295072655e-05
+      },
+      "normalized_hilbert_trace_drift": {
+        "e": 1.0317149514105159e-05,
+        "p": 0.0006950919020613608
+      },
+      "observability": "none",
+      "physical_lag_steps": 8,
+      "readout": "direct",
+      "real_cut_audit": {
+        "e": {
+          "arm": [
+            96,
+            6.740497911791345e-07,
+            0
+          ],
+          "backbone": [
+            112,
+            4.1818766730343655e-07,
+            0
+          ]
+        },
+        "p": {
+          "arm": [
+            96,
+            1.3641814456787694e-06,
+            0
+          ],
+          "backbone": [
+            112,
+            3.06492291519374e-06,
+            0
+          ]
+        }
+      },
+      "step_fs": 0.5,
+      "steps": 8,
+      "thermal_arm_rank": 2,
+      "thermal_back_rank": 6,
+      "thermal_cut_audit": {
+        "arm": [
+          192,
+          4.480814331111214e-08,
+          0
+        ],
+        "backbone": [
+          214,
+          1.879183694992585e-09,
+          0
+        ]
+      },
+      "thermal_energy_mev": -251.99292044671952,
+      "thermal_energy_parts_mev": {
+        "electronic": -238.0874989527637,
+        "holstein": 0.0,
+        "peierls": -24.93430790748611,
+        "phonon": 11.028886413530259
+      },
+      "thermal_last_step_energy_mev": -251.70791196586643,
+      "thermal_stationarity_one_step_hs": 0.0008808161046392109,
+      "thermal_steps": 32,
+      "thermal_top_occupation": [
+        [],
+        [
+          0.4447675472238865
+        ],
+        [],
+        [
+          0.444792950795456
+        ],
+        [],
+        [
+          0.444768841562662
+        ],
+        [],
+        [
+          0.44475001938524067
+        ]
+      ],
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 0.4384179674088955,
+        "source_s": 0.008218647912144661,
+        "stationarity_s": 0.028967496007680893,
+        "thermal_s": 0.5011533815413713
+      }
+    },
+    "tnbt_wall_s": 0.981137290596962
+  },
+  "ed64-binding-trace_only": {
+    "ED_dtype": "complex128",
+    "ED_method": "real symmetric eigensystem, unsymmetrized Lehmann sum",
+    "ED_static_and_spectral_checks": {
+      "C0_trace_vs_Lehmann_relative": 2.253359208556794e-15,
+      "Gibbs_commutator_Frobenius_over_Hnorm_rhonorm": 2.5507727461512058e-15,
+      "Gibbs_energy_parts_meV": {
+        "electronic": -238.08913321562076,
+        "holstein": 1.7763568394002505e-15,
+        "peierls": -24.935826086305333,
+        "phonon": 11.023732724275202
+      },
+      "Gibbs_energy_trace_meV": -252.00122657765087,
+      "Gibbs_trace_error": 2.220446049250313e-16,
+      "direct_trace_C0_meV2": 2421.7036457904937,
+      "nondegenerate_energy_pairs": 1976,
+      "positive_frequency_convention": "S(\u03c9) = \u222b exp(+i\u03c9t) C(t) dt; E_n > E_m gives +\u03c9",
+      "spectral_KMS_L1_over_downward_weight": 8.776527829809997e-16,
+      "spectral_KMS_max_weight_residual_over_C0": 8.022824330595681e-20
+    },
+    "ED_wall_s": 0.012612646445631981,
+    "arm_rank": 2,
+    "back_rank": 6,
+    "bond_modes": [
+      [
+        6.19920992166,
+        24.79683968664,
+        2
+      ]
+    ],
+    "case": "author-peierls",
+    "current": "uniform phase derivative, meV",
+    "device": "cpu",
+    "dimension": 64,
+    "dual_arm_rank": 4,
+    "dual_back_rank": 8,
+    "guide_rank": 4,
+    "guide_samples": 3,
+    "hopping_meV": -120.0,
+    "host": "cpu1-81",
+    "jax_version": "0.12.1",
+    "local_modes": [],
+    "log_z_error": 6.150630903078991e-05,
+    "max_channel_error_over_C0": {
+      "ee": 0.0019420168289215828,
+      "ep": 0.002347631598548246,
+      "pe": 0.0024262354430062178,
+      "pp": 0.005451753121497458
+    },
+    "max_imag_error_over_C0": 0.010244290000317798,
+    "max_real_error_over_C0": 0.006120549788828346,
+    "numpy_version": "2.5.5",
+    "observability": "trace_only",
+    "periodic": true,
+    "python": "3.12.13",
+    "readout": "direct",
+    "revision": "90b32c6",
+    "rms_imag_error_over_C0": 0.007970619926427662,
+    "rms_real_error_over_C0": 0.0044359824568664125,
+    "scipy_version": "1.18.1",
+    "sites": 4,
+    "slurm_job": "14244652",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-90b32c6/tnbt",
+    "step_fs": 0.5,
+    "temperature_K": 300.0,
+    "thermal_energy_error_meV": 0.008306130931345024,
+    "thermal_energy_part_errors_meV": {
+      "electronic": 0.0016342628570669149,
+      "holstein": -1.7763568394002505e-15,
+      "peierls": 0.0015181788192215606,
+      "phonon": 0.005153689255056548
+    },
+    "thermal_steps": 32,
+    "tnbt_C0_vs_direct_trace_relative": 0.000102815645892597,
+    "tnbt_diagnostics": {
+      "arm_rank": 2,
+      "back_rank": 6,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm",
+        "largest_intermediate_trace_rank_above_cap"
+      ],
+      "dual_arm_rank": 4,
+      "dual_back_rank": 8,
+      "final_arm_width": {
+        "e": 2,
+        "p": 2
+      },
+      "final_backbone_sector_width": {
+        "e": 6,
+        "p": 6
+      },
+      "forward_horizon_fs": 4.0,
+      "forward_updates": 16,
+      "guide_horizon_fs": 0.0,
+      "guide_rank": 4,
+      "guide_samples": 3,
+      "guide_updates": 0.0,
+      "norm_drift": {
+        "e": -0.011430064550790764,
+        "p": -0.014476034251345693
+      },
+      "normalized_hilbert_trace_drift": {
+        "e": 1.6845536556063148e-15,
+        "p": 4.027062020782807e-15
+      },
+      "observability": "trace_only",
+      "physical_lag_steps": 8,
+      "readout": "direct",
+      "real_cut_audit": {
+        "e": {
+          "arm": [
+            96,
+            0.0026897895774607994,
+            1
+          ],
+          "backbone": [
+            112,
+            0.0007284279912684877,
+            0
+          ]
+        },
+        "p": {
+          "arm": [
+            96,
+            0.0026077104463989587,
+            1
+          ],
+          "backbone": [
+            112,
+            6.003313137381561e-05,
+            0
+          ]
+        }
+      },
+      "step_fs": 0.5,
+      "steps": 8,
+      "thermal_arm_rank": 2,
+      "thermal_back_rank": 6,
+      "thermal_cut_audit": {
+        "arm": [
+          192,
+          4.480814331111214e-08,
+          0
+        ],
+        "backbone": [
+          214,
+          1.879183694992585e-09,
+          0
+        ]
+      },
+      "thermal_energy_mev": -251.99292044671952,
+      "thermal_energy_parts_mev": {
+        "electronic": -238.0874989527637,
+        "holstein": 0.0,
+        "peierls": -24.93430790748611,
+        "phonon": 11.028886413530259
+      },
+      "thermal_last_step_energy_mev": -251.70791196586643,
+      "thermal_stationarity_one_step_hs": 0.0008808161046392109,
+      "thermal_steps": 32,
+      "thermal_top_occupation": [
+        [],
+        [
+          0.4447675472238865
+        ],
+        [],
+        [
+          0.444792950795456
+        ],
+        [],
+        [
+          0.444768841562662
+        ],
+        [],
+        [
+          0.44475001938524067
+        ]
+      ],
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 4.008548991754651,
+        "source_s": 0.008406553417444229,
+        "stationarity_s": 0.028885232284665108,
+        "thermal_s": 0.49990462325513363
+      }
+    },
+    "tnbt_wall_s": 4.5505559872835875
+  },
+  "hf200-a8b12": {
+    "args": {
+      "arm_rank": 8,
+      "back_rank": 12,
+      "checkpoint": "benchmarks/rubrene/runs/hf200-a8b12.checkpoint.npz",
+      "checkpoint_every": 25,
+      "dt_fs": 1.0,
+      "dt_out_fs": 1.0,
+      "levels": [
+        12,
+        6,
+        4,
+        3,
+        3,
+        4,
+        3,
+        3,
+        4
+      ],
+      "save": "benchmarks/rubrene/runs/hf200-a8b12.npz",
+      "sites": 200,
+      "t_max_fs": 450.0,
+      "temp": 300.0
+    },
+    "bath_input": "huang2026_tableIII_modes.csv",
+    "checkpoint_name": "hf200-a8b12.checkpoint.npz",
+    "checkpoint_present_on_start": false,
+    "complete": true,
+    "cost": {
+      "wall_s": 1862.7496278956532
+    },
+    "cost_scope": "final solver invocation",
+    "cpus_per_task": "2",
+    "device": "cpu",
+    "diagnostics": {
+      "active_teeth": 200,
+      "arm_rank": 8,
+      "back_rank": 12,
+      "checkpoint_writes": 20,
+      "cut_audit": {
+        "arm": [
+          1123336,
+          5.7364324686851476e-05,
+          0
+        ],
+        "backbone": [
+          185642,
+          0.0002836407901263284,
+          0
+        ]
+      },
+      "initial_site": 99,
+      "max_norm_gain": 0.0,
+      "max_norm_loss": 0.7495921716163128,
+      "max_population_sum_vs_norm_squared": 1.7763568394002505e-14,
+      "readout_s": 28.941345799714327,
+      "resume_steps": [],
+      "step_fs": 1.0,
+      "steps": 450
+    },
+    "hopping_meV": 83.0,
+    "hostname": "cpu1-11",
+    "initial_site_zero_based": 99,
+    "jax_version": "0.12.1",
+    "machine": "x86_64",
+    "model": "one hole, open chain, independent undamped site-local quantum oscillators",
+    "normalization": "normalized fields divide each population row by the measured squared state norm",
+    "numpy_version": "2.5.5",
+    "omp_threads": "2",
+    "openblas_threads": "2",
+    "peak_rss_MiB": 718.95703125,
+    "population_convention": "populations and unprefixed moments use raw unnormalized projector weights",
+    "precision": "float64/complex128",
+    "preparation": "localized site projector times free thermal phonons",
+    "propagation_backend": "host NumPy/SciPy",
+    "python": "3.12.13",
+    "reorganization_sum_cm_inv": 588.3059999999999,
+    "representation": "one-hole finite-Fock purification",
+    "revision": "3e113fd",
+    "scipy_version": "1.18.1",
+    "scores": {
+      "max_edge_population": 3.2931369562961634e-14,
+      "max_mirror_asymmetry": 0.0026312961397509382,
+      "max_negative_population_mass": -0.0,
+      "max_norm_squared_drift": 0.7495921716163128,
+      "max_population_sum_vs_norm_squared": 1.7763568394002505e-14,
+      "max_trace_error": 0.749592171616312,
+      "min_population": 0.0,
+      "normalized_window_mobility_cm2_per_Vs": {
+        "0-50": {
+          "mu_centered": 43.65943947485351,
+          "mu_second_moment": 43.65943971218364
+        },
+        "100-150": {
+          "mu_centered": 92.73886610261987,
+          "mu_second_moment": 92.73887143564036
+        },
+        "150-200": {
+          "mu_centered": 100.20000550012763,
+          "mu_second_moment": 100.2000331676962
+        },
+        "200-250": {
+          "mu_centered": 101.86374955450259,
+          "mu_second_moment": 101.86388821743093
+        },
+        "250-300": {
+          "mu_centered": 96.86764118217351,
+          "mu_second_moment": 96.86775314602127
+        },
+        "300-350": {
+          "mu_centered": 91.38106670545892,
+          "mu_second_moment": 91.38087396808746
+        },
+        "350-400": {
+          "mu_centered": 91.44964836140471,
+          "mu_second_moment": 91.45068001459154
+        },
+        "400-450": {
+          "mu_centered": 99.352117028029,
+          "mu_second_moment": 99.35630588418546
+        },
+        "50-100": {
+          "mu_centered": 79.28389608188623,
+          "mu_second_moment": 79.28389597041269
+        }
+      },
+      "window_mobility_cm2_per_Vs": {
+        "0-50": {
+          "mu_centered": 42.85893134684462,
+          "mu_second_moment": 42.85893157555151
+        },
+        "100-150": {
+          "mu_centered": 52.939754930266645,
+          "mu_second_moment": 52.93975782696947
+        },
+        "150-200": {
+          "mu_centered": 37.077786589794975,
+          "mu_second_moment": 37.07779644884582
+        },
+        "200-250": {
+          "mu_centered": 22.036133641806426,
+          "mu_second_moment": 22.03616790885871
+        },
+        "250-300": {
+          "mu_centered": 7.89172726148532,
+          "mu_second_moment": 7.891735195392256
+        },
+        "300-350": {
+          "mu_centered": -3.305228541852326,
+          "mu_second_moment": -3.305271227891652
+        },
+        "350-400": {
+          "mu_centered": -10.509126586880198,
+          "mu_second_moment": -10.509034382722007
+        },
+        "400-450": {
+          "mu_centered": -13.331493727734244,
+          "mu_second_moment": -13.331265243104976
+        },
+        "50-100": {
+          "mu_centered": 63.866575777389514,
+          "mu_second_moment": 63.866575643524996
+        }
+      }
+    },
+    "site2_per_fs_to_cm2_per_Vs": 99.98472154391085,
+    "slurm_job": "14244694",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-3e113fd/tnbt",
+    "source": "arXiv:2609.28318, SI Tables III\u2013IV and section V.B",
+    "spa_R1_reference_cm2_per_Vs": 44.61201818479276,
+    "spacing_angstrom": 7.19,
+    "step_wall_scope": "propagation only, excluding readout and checkpoint I/O",
+    "temperature_K": 300.0,
+    "thermal_force_variance_cm_inv_squared": 703996.4454698884,
+    "x64": true
+  },
+  "hf200-a8b12.spa": {
+    "last_shared_fs": 450.0,
+    "max_tn_raw_population_sum_error": 0.749592171616312,
+    "paired_secant_uncertainty": "paired endpoints for each source trajectory, jackknife for the ensemble variance",
+    "reference_trajectories": 100,
+    "shared_samples": 451,
+    "source_doi": "10.5281/zenodo.22928242",
+    "source_files": [
+      "huang2026_spa_populations.npz",
+      "huang2026_spa_moments.csv",
+      "huang2026_spa_mobility_statistics.csv"
+    ],
+    "source_mobility_300_350_fs": {
+      "ensemble_variance_jackknife_se_cm2_Vs": 0.5000298993457174,
+      "ensemble_variance_mobility_cm2_Vs": 44.75520651195029,
+      "published_mobility_cm2_Vs": 44.61201818479288,
+      "published_se_cm2_Vs": 0.5006283939413158,
+      "second_moment_mobility_cm2_Vs": 44.75645644755279,
+      "second_moment_se_cm2_Vs": 0.5006181042666397,
+      "trajectory_variance_mobility_cm2_Vs": 44.61201818479288,
+      "trajectory_variance_se_cm2_Vs": 0.5006283939413156
+    },
+    "source_provenance": "huang2026_spa_provenance.json",
+    "spa_boltzmann_eV_per_K": 8.6173303e-05,
+    "spa_population_normalization": "source removes negative roundoff in (-1e-10,0) then normalizes each trajectory at each time before averaging",
+    "spa_site2_per_fs_to_cm2_per_Vs": 99.98475591293821,
+    "temperature_K": 300.0,
+    "tn_damping_record": "zero linewidth array",
+    "tn_measurement": "hf200-a8b12.npz",
+    "tn_mobility_window_measured": true,
+    "tn_normalization_denominator": "measured squared purification norm",
+    "tn_normalized": {
+      "last_population_half_L1": 0.2851195796686379,
+      "max_absolute_ensemble_variance_difference_sites2": 189.39049883812913,
+      "max_absolute_second_moment_difference_sites2": 189.38299527082611,
+      "max_population_half_L1": 0.2851195796686379,
+      "mobility_300_350_fs_cm2_Vs": {
+        "ensemble_variance": 91.38109811704207,
+        "ensemble_variance_minus_spa": 46.62589160509178,
+        "ensemble_variance_tn_conversion": 91.38106670545905,
+        "second_moment": 91.38090537960434,
+        "second_moment_minus_spa": 46.62444893205155,
+        "second_moment_tn_conversion": 91.38087396808757
+      }
+    },
+    "tn_parameters": {
+      "arm_rank": 8,
+      "back_rank": 12,
+      "checkpoint": "benchmarks/rubrene/runs/hf200-a8b12.checkpoint.npz",
+      "checkpoint_every": 25,
+      "dt_fs": 1.0,
+      "dt_out_fs": 1.0,
+      "levels": [
+        12,
+        6,
+        4,
+        3,
+        3,
+        4,
+        3,
+        3,
+        4
+      ],
+      "save": "benchmarks/rubrene/runs/hf200-a8b12.npz",
+      "sites": 200,
+      "t_max_fs": 450.0,
+      "temp": 300.0
+    },
+    "tn_population_clipping": false,
+    "tn_raw": {
+      "last_population_half_L1": 0.3766253898356939,
+      "max_absolute_ensemble_variance_difference_sites2": 109.29081970593873,
+      "max_absolute_second_moment_difference_sites2": 109.30081288906169,
+      "max_population_half_L1": 0.3766253898356939,
+      "mobility_300_350_fs_cm2_Vs": {
+        "ensemble_variance": -3.305229678000871,
+        "ensemble_variance_minus_spa": -48.06043618995116,
+        "ensemble_variance_tn_conversion": -3.3052285418523835,
+        "second_moment": -3.30527236405487,
+        "second_moment_minus_spa": -48.061728811607665,
+        "second_moment_tn_conversion": -3.305271227891709
+      }
+    },
+    "tn_representation": "one-hole finite-Fock purification",
+    "tn_revision": "3e113fd",
+    "tn_site2_per_fs_to_cm2_per_Vs": 99.98472154391085
+  },
+  "huang200-tebd-pilot": {
+    "args": {
+      "arm_rank": 12,
+      "back_rank": 16,
+      "backbone_bundle_rank": 16,
+      "basis": "bargmann",
+      "bundle_rank": 16,
+      "checkpoint_every": 5,
+      "degree": 6,
+      "dt_fs": 1.0,
+      "dt_out_fs": 1.0,
+      "dual_arm_rank": 6,
+      "dual_back_rank": 6,
+      "dual_iters": 0,
+      "electronic_substeps": 1,
+      "guide_horizon_fs": 32.0,
+      "guide_samples": 9,
+      "k_exp": 2,
+      "krylov_dim": 6,
+      "observability": "trace_only",
+      "propagator": "tebd",
+      "restart_dir": null,
+      "save": "benchmarks/rubrene/runs/huang200-tebd-pilot.npz",
+      "seed": 0,
+      "sites": 200,
+      "t_max_fs": 20.0,
+      "temp": 300.0
+    },
+    "attempts": [
+      {
+        "device": "cpu",
+        "hostname": "cpu1-53",
+        "previous_samples": 0,
+        "slurm_job": "14244555"
+      }
+    ],
+    "backend": "cpu",
+    "bath_input": "huang2026_tableIII_modes.csv",
+    "complete": true,
+    "cost": {
+      "wall_s": 1966.2554137762636
+    },
+    "cost_scope": "final solver invocation",
+    "density_dtype": "complex128",
+    "device": "cpu",
+    "device_peak_bytes_in_use": null,
+    "elapsed_s": 1966.2717096917331,
+    "electronic_integrator": {
+      "method": "tebd",
+      "slack": 2,
+      "substeps": 1
+    },
+    "guide_targets": [],
+    "hopping_meV": 83.0,
+    "hostname": "cpu1-53",
+    "info": {
+      "arm_rank": 12,
+      "back_rank": 16,
+      "basis": "bargmann",
+      "degree": 6,
+      "dual_iters": 0,
+      "observability": "trace_only",
+      "passes": [],
+      "shared_bath": true,
+      "step_fs": 1.0
+    },
+    "initial_site_zero_based": 99,
+    "jax_version": "0.12.1",
+    "jaxlib_version": "0.12.1",
+    "machine": "x86_64",
+    "model": "one hole, open chain, independent undamped site-local quantum oscillators",
+    "numpy_version": "2.5.5",
+    "peak_rss_MiB": 1176.609375,
+    "preparation": "localized site projector times free thermal phonons",
+    "python": "3.12.13",
+    "reorganization_sum_cm_inv": 588.3059999999999,
+    "revision": "90b32c6",
+    "scores": {
+      "max_edge_population": 4.533238818682043e-07,
+      "max_hermiticity_error": 8.355534721610418e-17,
+      "max_mirror_asymmetry": 0.0024938266992235447,
+      "max_negative_population_mass": 1.6792172148022706e-06,
+      "max_trace_error": 1.1257661469699087e-13,
+      "min_population": -1.9112858153838562e-08,
+      "min_sampled_density_eigenvalue": -1.9589741089583835e-08,
+      "window_mobility_cm2_per_Vs": {}
+    },
+    "site2_per_fs_to_cm2_per_Vs": 99.98472154391085,
+    "slurm_job": "14244555",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-90b32c6/tnbt",
+    "source": "arXiv:2609.28318, SI Tables III\u2013IV and section V.B",
+    "spa_R1_reference_cm2_per_Vs": 44.61201818479276,
+    "spacing_angstrom": 7.19,
+    "thermal_force_variance_cm_inv_squared": 703996.4454698884,
+    "x64": true
+  },
+  "huang300-d6-a12-b16-dt1": {
+    "args": {
+      "arm_rank": 12,
+      "back_rank": 16,
+      "backbone_bundle_rank": 16,
+      "basis": "bargmann",
+      "bundle_rank": 16,
+      "checkpoint_every": 5,
+      "degree": 6,
+      "dt_fs": 1.0,
+      "dt_out_fs": 1.0,
+      "dual_arm_rank": 6,
+      "dual_back_rank": 6,
+      "dual_iters": 0,
+      "guide_horizon_fs": 32.0,
+      "guide_samples": 9,
+      "k_exp": 2,
+      "krylov_dim": 6,
+      "observability": "trace_only",
+      "save": "benchmarks/rubrene/runs/huang300-d6-a12-b16-dt1.npz",
+      "seed": 0,
+      "sites": 200,
+      "t_max_fs": 450.0,
+      "temp": 300.0
+    },
+    "backend": "cpu",
+    "bath_input": "huang2026_tableIII_modes.csv",
+    "complete": true,
+    "cost": {
+      "wall_s": 4821.996013682336
+    },
+    "density_dtype": "complex128",
+    "device": "cpu",
+    "device_peak_bytes_in_use": null,
+    "elapsed_s": 4822.081325344741,
+    "guide_targets": [],
+    "hopping_meV": 83.0,
+    "hostname": "cpu1-53",
+    "info": {
+      "arm_rank": 12,
+      "back_rank": 16,
+      "basis": "bargmann",
+      "degree": 6,
+      "dual_iters": 0,
+      "observability": "trace_only",
+      "passes": [],
+      "shared_bath": true,
+      "step_fs": 1.0
+    },
+    "initial_site_zero_based": 99,
+    "jax_version": "0.12.1",
+    "jaxlib_version": "0.12.1",
+    "machine": "x86_64",
+    "model": "one hole, open chain, independent site-local quantum oscillators",
+    "numpy_version": "2.5.5",
+    "peak_rss_MiB": 1883.62109375,
+    "preparation": "localized site projector times free thermal phonons",
+    "python": "3.12.13",
+    "reorganization_sum_cm_inv": 588.3059999999999,
+    "revision": "09cf624+huang-first-run",
+    "scores": {
+      "max_edge_population": 7.925941804780149e-05,
+      "max_hermiticity_error": 1.1188630228279524e-16,
+      "max_mirror_asymmetry": 0.0049224429236696815,
+      "max_negative_population_mass": 0.010878660578026448,
+      "max_trace_error": 3.297362383136715e-12,
+      "min_population": -0.00028778269383499536,
+      "min_sampled_density_eigenvalue": -0.006118510645707956,
+      "window_mobility_cm2_per_Vs": {
+        "0-50": {
+          "mu_centered": 26.679100770798026,
+          "mu_second_moment": 26.724233676343477
+        },
+        "100-150": {
+          "mu_centered": 87.26732683350401,
+          "mu_second_moment": 88.21652787846047
+        },
+        "150-200": {
+          "mu_centered": 69.41287943002312,
+          "mu_second_moment": 70.20295537799497
+        },
+        "200-250": {
+          "mu_centered": 50.04638826047797,
+          "mu_second_moment": 51.1014058061523
+        },
+        "250-300": {
+          "mu_centered": 62.39991189680809,
+          "mu_second_moment": 62.8930559783326
+        },
+        "300-350": {
+          "mu_centered": 50.11029940082705,
+          "mu_second_moment": 50.76108005349457
+        },
+        "350-400": {
+          "mu_centered": 40.30227042741822,
+          "mu_second_moment": 41.01427433010845
+        },
+        "400-450": {
+          "mu_centered": 45.52246635448823,
+          "mu_second_moment": 45.97568718914928
+        },
+        "50-100": {
+          "mu_centered": 57.2578543568447,
+          "mu_second_moment": 57.92393747482463
+        }
+      }
+    },
+    "site2_per_fs_to_cm2_per_Vs": 99.98472154391085,
+    "slurm_job": "14244172",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/tnbt",
+    "source": "arXiv:2609.28318, SI Tables III\u2013IV and section V.B",
+    "spa_R1_reference_cm2_per_Vs": 44.61201818479276,
+    "spacing_angstrom": 7.19,
+    "thermal_force_variance_cm_inv_squared": 703996.4454698884,
+    "x64": true
+  },
+  "huang300-d6-a12-b16-dt1.spa": {
+    "last_shared_fs": 450.0,
+    "max_tn_raw_population_sum_error": 3.297362383136715e-12,
+    "paired_secant_uncertainty": "paired endpoints for each source trajectory, jackknife for the ensemble variance",
+    "reference_trajectories": 100,
+    "shared_samples": 451,
+    "source_doi": "10.5281/zenodo.22928242",
+    "source_files": [
+      "huang2026_spa_populations.npz",
+      "huang2026_spa_moments.csv",
+      "huang2026_spa_mobility_statistics.csv"
+    ],
+    "source_mobility_300_350_fs": {
+      "ensemble_variance_jackknife_se_cm2_Vs": 0.5000298993457174,
+      "ensemble_variance_mobility_cm2_Vs": 44.75520651195029,
+      "published_mobility_cm2_Vs": 44.61201818479288,
+      "published_se_cm2_Vs": 0.5006283939413158,
+      "second_moment_mobility_cm2_Vs": 44.75645644755279,
+      "second_moment_se_cm2_Vs": 0.5006181042666397,
+      "trajectory_variance_mobility_cm2_Vs": 44.61201818479288,
+      "trajectory_variance_se_cm2_Vs": 0.5006283939413156
+    },
+    "source_provenance": "huang2026_spa_provenance.json",
+    "spa_boltzmann_eV_per_K": 8.6173303e-05,
+    "spa_population_normalization": "source removes negative roundoff in (-1e-10,0) then normalizes each trajectory at each time before averaging",
+    "spa_site2_per_fs_to_cm2_per_Vs": 99.98475591293821,
+    "temperature_K": 300.0,
+    "tn_damping_record": "original Table III input declaration",
+    "tn_measurement": "huang300-d6-a12-b16-dt1.npz",
+    "tn_mobility_window_measured": true,
+    "tn_normalization_denominator": "sum of electronic populations (density trace)",
+    "tn_normalized": {
+      "last_population_half_L1": 0.061954252427142004,
+      "max_absolute_ensemble_variance_difference_sites2": 38.920741696720995,
+      "max_absolute_second_moment_difference_sites2": 41.002990834874424,
+      "max_population_half_L1": 0.11254042179749739,
+      "mobility_300_350_fs_cm2_Vs": {
+        "ensemble_variance": 50.11031662565725,
+        "ensemble_variance_minus_spa": 5.3551101137069566,
+        "ensemble_variance_tn_conversion": 50.11029940060301,
+        "second_moment": 50.76109750202035,
+        "second_moment_minus_spa": 6.004641054467555,
+        "second_moment_tn_conversion": 50.761080053264955
+      }
+    },
+    "tn_parameters": {
+      "arm_rank": 12,
+      "back_rank": 16,
+      "backbone_bundle_rank": 16,
+      "basis": "bargmann",
+      "bundle_rank": 16,
+      "checkpoint_every": 5,
+      "degree": 6,
+      "dt_fs": 1.0,
+      "dt_out_fs": 1.0,
+      "dual_arm_rank": 6,
+      "dual_back_rank": 6,
+      "dual_iters": 0,
+      "guide_horizon_fs": 32.0,
+      "guide_samples": 9,
+      "k_exp": 2,
+      "krylov_dim": 6,
+      "observability": "trace_only",
+      "save": "benchmarks/rubrene/runs/huang300-d6-a12-b16-dt1.npz",
+      "seed": 0,
+      "sites": 200,
+      "t_max_fs": 450.0,
+      "temp": 300.0
+    },
+    "tn_population_clipping": false,
+    "tn_raw": {
+      "last_population_half_L1": 0.061954252427428226,
+      "max_absolute_ensemble_variance_difference_sites2": 38.92074169715954,
+      "max_absolute_second_moment_difference_sites2": 41.002990835328035,
+      "max_population_half_L1": 0.11254042179749872,
+      "mobility_300_350_fs_cm2_Vs": {
+        "ensemble_variance": 50.11031662588129,
+        "ensemble_variance_minus_spa": 5.355110113930998,
+        "ensemble_variance_tn_conversion": 50.11029940082706,
+        "second_moment": 50.76109750224996,
+        "second_moment_minus_spa": 6.004641054697167,
+        "second_moment_tn_conversion": 50.76108005349456
+      }
+    },
+    "tn_representation": "bargmann",
+    "tn_revision": "09cf624+huang-first-run",
+    "tn_site2_per_fs_to_cm2_per_Vs": 99.98472154391085
+  },
+  "li20-nine-first": {
+    "arithmetic_cost_scope": "JAX operations only when enabled; wall time includes host operations",
+    "arm_rank": 6,
+    "back_rank": 8,
+    "backend": "cpu",
+    "case": "li2020-nine",
+    "checkpoint_every": 8,
+    "checkpoint_name": "li20-nine-first.checkpoint.npz",
+    "cost": {
+      "wall_s": 172.91512317955494
+    },
+    "cpus_per_task": "1",
+    "current_components": false,
+    "deltaV_meV": 0.0,
+    "device": "cpu",
+    "device_peak_bytes_in_use": null,
+    "diagnostics": {
+      "arm_rank": 6,
+      "back_rank": 8,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm"
+      ],
+      "dual_arm_rank": 6,
+      "dual_back_rank": 8,
+      "final_arm_width": {
+        "total": 6
+      },
+      "final_backbone_sector_width": {
+        "total": 8
+      },
+      "guide_rank": 8,
+      "guide_samples": 4,
+      "norm_drift": {
+        "total": -0.8761129221789993
+      },
+      "observability": "none",
+      "real_cut_audit": {
+        "total": {
+          "arm": [
+            90720,
+            0.0001884507479545099
+          ],
+          "backbone": [
+            51840,
+            0.0035698172731966306
+          ]
+        }
+      },
+      "step_fs": 1.2094421632932,
+      "steps": 120,
+      "thermal_cut_audit": {
+        "arm": [
+          5670,
+          4.6757630836050545e-08
+        ],
+        "backbone": [
+          3257,
+          1.202868231815182e-07
+        ]
+      },
+      "thermal_last_step_energy_mev": 710.1279497668643,
+      "thermal_steps": 16,
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 160.93132511526346,
+        "source_s": 0.24323108792304993,
+        "thermal_s": 9.748268896713853
+      }
+    },
+    "dual_arm_rank": 6,
+    "dual_back_rank": 8,
+    "ensemble": "canonical one-hole Gibbs",
+    "guide_rank": 8,
+    "guide_samples": 4,
+    "hopping_meV": 83.0,
+    "hostname": "cpu1-1",
+    "installed_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "jax_version": "0.12.1",
+    "local_modes_per_site": [
+      [
+        10.414672668388821,
+        10.042260861855386,
+        12
+      ],
+      [
+        26.532618464704854,
+        10.065806640630203,
+        6
+      ],
+      [
+        78.23402921134937,
+        19.672858402849144,
+        4
+      ],
+      [
+        124.23216683006666,
+        24.821624140289792,
+        3
+      ],
+      [
+        149.40095911200632,
+        22.651644996558197,
+        3
+      ],
+      [
+        167.25468368638715,
+        52.39819249531136,
+        4
+      ],
+      [
+        169.11444666288514,
+        22.055530903175978,
+        3
+      ],
+      [
+        190.1917603965292,
+        38.69598277659514,
+        3
+      ],
+      [
+        197.6308123025212,
+        61.66750186418702,
+        4
+      ]
+    ],
+    "locked_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "machine": "x86_64",
+    "mode_columns": [
+      "energy_meV",
+      "coupling_meV",
+      "fock_levels"
+    ],
+    "modes_per_bond": [],
+    "observability": "none",
+    "peak_rss_MiB": 197.4140625,
+    "periodic": true,
+    "precision": "float64/complex128",
+    "propagation_backend": "NumPy/SciPy on host; weighted balanced cuts call JAX",
+    "python": "3.12.13",
+    "reference": "10.1021/acs.jpclett.0c01072",
+    "revision": "338da6b+transport-80763e03",
+    "sample_au": 50.0,
+    "scores": {
+      "figure2_digitized_cm2_Vs": 46.1,
+      "tableS1_cm2_Vs": 47.0
+    },
+    "sites": 21,
+    "slurm_job": "14244447",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/li-pilot-src/tnbt",
+    "spacing_angstrom": 7.19,
+    "step_au": 50.0,
+    "t_max_au": 6000.0,
+    "temperature_K": 300.0,
+    "thermal_steps": 16,
+    "x64": true
+  },
+  "li21-fast-parity": {
+    "arithmetic_cost_scope": "JAX operations only when enabled; wall time includes host operations",
+    "arm_rank": 10,
+    "back_rank": 16,
+    "backend": "cpu",
+    "case": "li2021-mixed",
+    "checkpoint_every": 25,
+    "checkpoint_name": "li21-fast-parity.checkpoint.npz",
+    "cost": {
+      "wall_s": 169.95551802031696
+    },
+    "cpus_per_task": "2",
+    "current_components": false,
+    "deltaV_meV": 40,
+    "device": "cpu",
+    "device_peak_bytes_in_use": null,
+    "diagnostics": {
+      "arm_rank": 10,
+      "back_rank": 16,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm",
+        "largest_intermediate_trace_rank_above_cap"
+      ],
+      "dual_arm_rank": 6,
+      "dual_back_rank": 8,
+      "final_arm_width": {
+        "total": 10
+      },
+      "final_backbone_sector_width": {
+        "total": 16
+      },
+      "forward_horizon_fs": 9.6755373063456,
+      "forward_updates": 16,
+      "guide_horizon_fs": 0.0,
+      "guide_rank": 8,
+      "guide_samples": 4,
+      "guide_updates": 0.0,
+      "norm_drift": {
+        "total": -0.002999667730875677
+      },
+      "normalized_hilbert_trace_drift": {
+        "total": 1.687786389954731e-31
+      },
+      "observability": "none",
+      "physical_lag_steps": 16,
+      "readout": "direct",
+      "real_cut_audit": {
+        "total": {
+          "arm": [
+            6688,
+            5.506524271466591e-07,
+            0
+          ],
+          "backbone": [
+            14976,
+            0.00019747739540270726,
+            0
+          ]
+        }
+      },
+      "step_fs": 0.6047210816466,
+      "steps": 16,
+      "thermal_arm_rank": 10,
+      "thermal_back_rank": 16,
+      "thermal_cut_audit": {
+        "arm": [
+          6300,
+          3.0795323260790575e-10,
+          0
+        ],
+        "backbone": [
+          14082,
+          5.081555432442571e-08,
+          0
+        ]
+      },
+      "thermal_energy_mev": 593.7182153210446,
+      "thermal_energy_parts_mev": {
+        "electronic": -145.49582422694215,
+        "holstein": -82.98123971665397,
+        "peierls": -70.32969652997373,
+        "phonon": 892.5249757946144
+      },
+      "thermal_last_step_energy_mev": 612.787818189342,
+      "thermal_stationarity_one_step_hs": 0.0024133895418256977,
+      "thermal_steps": 32,
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 105.2481304127723,
+        "source_s": 2.9695128612220287,
+        "stationarity_s": 6.8403058387339115,
+        "thermal_s": 54.17119365371764
+      }
+    },
+    "dual_arm_rank": 6,
+    "dual_back_rank": 8,
+    "ensemble": "canonical one-hole Gibbs",
+    "guide_rank": 8,
+    "guide_samples": 4,
+    "hopping_meV": -90.0,
+    "hostname": "cpu1-1",
+    "installed_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "jax_version": "0.12.1",
+    "local_modes_per_site": [
+      [
+        26.0,
+        21.58,
+        12
+      ],
+      [
+        124.0,
+        32.24,
+        5
+      ],
+      [
+        167.0,
+        56.78,
+        5
+      ],
+      [
+        198.0,
+        73.26,
+        5
+      ]
+    ],
+    "locked_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "machine": "x86_64",
+    "mode_columns": [
+      "energy_meV",
+      "coupling_meV",
+      "fock_levels"
+    ],
+    "modes_per_bond": [
+      [
+        6.199209921660013,
+        13.817485977282418,
+        40
+      ]
+    ],
+    "observability": "none",
+    "peak_rss_MiB": 622.3671875,
+    "periodic": true,
+    "precision": "float64/complex128",
+    "propagation_backend": "NumPy/SciPy on host; weighted balanced cuts call JAX",
+    "python": "3.12.13",
+    "readout": "direct",
+    "reference": "10.1038/s41467-021-24520-y",
+    "revision": "43e3fc4",
+    "sample_au": 50.0,
+    "scores": {
+      "C0_absolute_error_over_reference_C0": 0.00014879292135900967,
+      "all_figure1_cm2_Vs": {
+        "Holstein": 67.10202060711,
+        "Holstein_Peierls": 5.851910467313,
+        "Matthiessen": 5.012409289665,
+        "Peierls": 5.417054227104
+      },
+      "computed_C0_real_ratio_to_reference": 0.999851207078641,
+      "figure1_cm2_Vs": 5.851910467313,
+      "final_max_normalized_trace_drift": 1.687786389954731e-31,
+      "final_max_relative_norm_drift": 0.002999667730875677,
+      "matched_time_points": 9,
+      "max_imag_error_over_C0": 0.0008880856168655242,
+      "max_real_error_over_C0": 0.0012924461071447482,
+      "max_real_intermediate_trace_rank_above_cap": 0,
+      "max_real_relative_discarded_squared_norm": 0.00019747739540270726,
+      "real_rank_limited_arm_blocks": 6688,
+      "real_rank_limited_backbone_blocks": 14976,
+      "reference_C0_over_R2_au": 2.622820571817e-05,
+      "rms_complex_error_over_C0": 0.0009781144016606654,
+      "rms_imag_error_over_C0": 0.0006131159528624111,
+      "rms_real_error_over_C0": 0.0007621001319259953,
+      "total_source_time_points": 41
+    },
+    "sites": 21,
+    "slurm_job": "14244876",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-43e3fc4/tnbt",
+    "spacing_angstrom": 7.2,
+    "step_au": 25.0,
+    "t_max_au": 400.0,
+    "temperature_K": 300.0,
+    "thermal_arm_rank": 10,
+    "thermal_back_rank": 16,
+    "thermal_steps": 32,
+    "x64": true
+  },
+  "li21-mixed40-a6b8-full": {
+    "arithmetic_cost_scope": "JAX operations only when enabled; wall time includes host operations",
+    "arm_rank": 6,
+    "back_rank": 8,
+    "backend": "cpu",
+    "case": "li2021-mixed",
+    "checkpoint_every": 8,
+    "checkpoint_name": "li21-mixed40-a6b8-full.checkpoint.npz",
+    "cost": {
+      "wall_s": 434.15043348632753
+    },
+    "cpus_per_task": "1",
+    "current_components": false,
+    "deltaV_meV": 40,
+    "device": "cpu",
+    "device_peak_bytes_in_use": null,
+    "diagnostics": {
+      "arm_rank": 6,
+      "back_rank": 8,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm",
+        "largest_intermediate_trace_rank_above_cap"
+      ],
+      "dual_arm_rank": 4,
+      "dual_back_rank": 6,
+      "final_arm_width": {
+        "total": 6
+      },
+      "final_backbone_sector_width": {
+        "total": 8
+      },
+      "forward_horizon_fs": 48.377686531728,
+      "forward_updates": 40,
+      "guide_horizon_fs": 48.377686531727996,
+      "guide_rank": 6,
+      "guide_samples": 4,
+      "guide_updates": 40,
+      "norm_drift": {
+        "total": -0.9784977027817683
+      },
+      "normalized_hilbert_trace_drift": {
+        "total": 9.547455507199478e-24
+      },
+      "observability": "full",
+      "physical_lag_steps": 40,
+      "readout": "direct",
+      "real_cut_audit": {
+        "total": {
+          "arm": [
+            16720,
+            0.0028317048726141936,
+            0
+          ],
+          "backbone": [
+            37440,
+            0.01598731423196731,
+            0
+          ]
+        }
+      },
+      "step_fs": 1.2094421632932,
+      "steps": 40,
+      "thermal_arm_rank": 6,
+      "thermal_back_rank": 8,
+      "thermal_cut_audit": {
+        "arm": [
+          3154,
+          6.326832751134293e-08,
+          0
+        ],
+        "backbone": [
+          6825,
+          7.332835765714021e-06,
+          0
+        ]
+      },
+      "thermal_energy_mev": 579.6375722157945,
+      "thermal_energy_parts_mev": {
+        "electronic": -145.59469584877363,
+        "holstein": -83.35075009424992,
+        "peierls": -66.92245677981029,
+        "phonon": 875.5054749386284
+      },
+      "thermal_last_step_energy_mev": 616.1287699686505,
+      "thermal_stationarity_one_step_hs": 0.01812175506423761,
+      "thermal_steps": 16,
+      "timings": {
+        "guide_fit_s": 10.610944751650095,
+        "guide_propagation_s": 110.35607715882361,
+        "realtime_s": 290.19195672124624,
+        "source_s": 1.0448447726666927,
+        "stationarity_s": 2.3469617888331413,
+        "thermal_s": 17.572631487622857
+      }
+    },
+    "dual_arm_rank": 4,
+    "dual_back_rank": 6,
+    "ensemble": "canonical one-hole Gibbs",
+    "guide_rank": 6,
+    "guide_samples": 4,
+    "hopping_meV": -90.0,
+    "hostname": "cpu1-106",
+    "installed_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "jax_version": "0.12.1",
+    "local_modes_per_site": [
+      [
+        26.0,
+        21.58,
+        8
+      ],
+      [
+        124.0,
+        32.24,
+        4
+      ],
+      [
+        167.0,
+        56.78,
+        4
+      ],
+      [
+        198.0,
+        73.26,
+        4
+      ]
+    ],
+    "locked_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "machine": "x86_64",
+    "mode_columns": [
+      "energy_meV",
+      "coupling_meV",
+      "fock_levels"
+    ],
+    "modes_per_bond": [
+      [
+        6.199209921660013,
+        13.817485977282418,
+        24
+      ]
+    ],
+    "observability": "full",
+    "peak_rss_MiB": 961.6015625,
+    "periodic": true,
+    "precision": "float64/complex128",
+    "propagation_backend": "NumPy/SciPy on host; weighted balanced cuts call JAX",
+    "python": "3.12.13",
+    "readout": "direct",
+    "reference": "10.1038/s41467-021-24520-y",
+    "revision": "90b32c6",
+    "sample_au": 50.0,
+    "scores": {
+      "C0_absolute_error_over_reference_C0": 0.050096932147984705,
+      "all_figure1_cm2_Vs": {
+        "Holstein": 67.10202060711,
+        "Holstein_Peierls": 5.851910467313,
+        "Matthiessen": 5.012409289665,
+        "Peierls": 5.417054227104
+      },
+      "computed_C0_real_ratio_to_reference": 0.9499030678520153,
+      "figure1_cm2_Vs": 5.851910467313,
+      "final_max_normalized_trace_drift": 9.547455507199478e-24,
+      "final_max_relative_norm_drift": 0.9784977027817683,
+      "matched_time_points": 41,
+      "max_imag_error_over_C0": 0.05464812206980296,
+      "max_real_error_over_C0": 0.050096932147984705,
+      "max_real_intermediate_trace_rank_above_cap": 0,
+      "max_real_relative_discarded_squared_norm": 0.01598731423196731,
+      "real_rank_limited_arm_blocks": 16720,
+      "real_rank_limited_backbone_blocks": 37440,
+      "reference_C0_over_R2_au": 2.622820571817e-05,
+      "rms_complex_error_over_C0": 0.036272221250999846,
+      "rms_imag_error_over_C0": 0.025431247110185573,
+      "rms_real_error_over_C0": 0.025863598065662925,
+      "total_source_time_points": 41
+    },
+    "sites": 21,
+    "slurm_job": "14244540",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-90b32c6/tnbt",
+    "spacing_angstrom": 7.2,
+    "step_au": 50.0,
+    "t_max_au": 2000.0,
+    "temperature_K": 300.0,
+    "thermal_arm_rank": 6,
+    "thermal_back_rank": 8,
+    "thermal_steps": 16,
+    "x64": true
+  },
+  "li21-mixed40-a6b8-none": {
+    "arithmetic_cost_scope": "JAX operations only when enabled; wall time includes host operations",
+    "arm_rank": 6,
+    "back_rank": 8,
+    "backend": "cpu",
+    "case": "li2021-mixed",
+    "checkpoint_every": 8,
+    "checkpoint_name": "li21-mixed40-a6b8-none.checkpoint.npz",
+    "cost": {
+      "wall_s": 114.77343162707984
+    },
+    "cpus_per_task": "1",
+    "current_components": false,
+    "deltaV_meV": 40,
+    "device": "cpu",
+    "device_peak_bytes_in_use": null,
+    "diagnostics": {
+      "arm_rank": 6,
+      "back_rank": 8,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm",
+        "largest_intermediate_trace_rank_above_cap"
+      ],
+      "dual_arm_rank": 4,
+      "dual_back_rank": 6,
+      "final_arm_width": {
+        "total": 6
+      },
+      "final_backbone_sector_width": {
+        "total": 8
+      },
+      "forward_horizon_fs": 48.377686531728,
+      "forward_updates": 40,
+      "guide_horizon_fs": 0.0,
+      "guide_rank": 6,
+      "guide_samples": 4,
+      "guide_updates": 0.0,
+      "norm_drift": {
+        "total": -0.7126124648642416
+      },
+      "normalized_hilbert_trace_drift": {
+        "total": 1.0964830963292605e-23
+      },
+      "observability": "none",
+      "physical_lag_steps": 40,
+      "readout": "direct",
+      "real_cut_audit": {
+        "total": {
+          "arm": [
+            16720,
+            0.00014962070296626855,
+            0
+          ],
+          "backbone": [
+            37440,
+            0.005901327301971956,
+            0
+          ]
+        }
+      },
+      "step_fs": 1.2094421632932,
+      "steps": 40,
+      "thermal_arm_rank": 6,
+      "thermal_back_rank": 8,
+      "thermal_cut_audit": {
+        "arm": [
+          3154,
+          6.326832751134293e-08,
+          0
+        ],
+        "backbone": [
+          6825,
+          7.332835765714021e-06,
+          0
+        ]
+      },
+      "thermal_energy_mev": 579.6375722157945,
+      "thermal_energy_parts_mev": {
+        "electronic": -145.59469584877363,
+        "holstein": -83.35075009424992,
+        "peierls": -66.92245677981029,
+        "phonon": 875.5054749386284
+      },
+      "thermal_last_step_energy_mev": 616.1287699686505,
+      "thermal_stationarity_one_step_hs": 0.01812175506423761,
+      "thermal_steps": 16,
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 92.9309311285615,
+        "source_s": 1.0429682210087776,
+        "stationarity_s": 2.3389249239116907,
+        "thermal_s": 17.530731718987226
+      }
+    },
+    "dual_arm_rank": 4,
+    "dual_back_rank": 6,
+    "ensemble": "canonical one-hole Gibbs",
+    "guide_rank": 6,
+    "guide_samples": 4,
+    "hopping_meV": -90.0,
+    "hostname": "cpu1-106",
+    "installed_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "jax_version": "0.12.1",
+    "local_modes_per_site": [
+      [
+        26.0,
+        21.58,
+        8
+      ],
+      [
+        124.0,
+        32.24,
+        4
+      ],
+      [
+        167.0,
+        56.78,
+        4
+      ],
+      [
+        198.0,
+        73.26,
+        4
+      ]
+    ],
+    "locked_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "machine": "x86_64",
+    "mode_columns": [
+      "energy_meV",
+      "coupling_meV",
+      "fock_levels"
+    ],
+    "modes_per_bond": [
+      [
+        6.199209921660013,
+        13.817485977282418,
+        24
+      ]
+    ],
+    "observability": "none",
+    "peak_rss_MiB": 223.42578125,
+    "periodic": true,
+    "precision": "float64/complex128",
+    "propagation_backend": "NumPy/SciPy on host; weighted balanced cuts call JAX",
+    "python": "3.12.13",
+    "readout": "direct",
+    "reference": "10.1038/s41467-021-24520-y",
+    "revision": "90b32c6",
+    "sample_au": 50.0,
+    "scores": {
+      "C0_absolute_error_over_reference_C0": 0.050096932147984705,
+      "all_figure1_cm2_Vs": {
+        "Holstein": 67.10202060711,
+        "Holstein_Peierls": 5.851910467313,
+        "Matthiessen": 5.012409289665,
+        "Peierls": 5.417054227104
+      },
+      "computed_C0_real_ratio_to_reference": 0.9499030678520153,
+      "figure1_cm2_Vs": 5.851910467313,
+      "final_max_normalized_trace_drift": 1.0964830963292605e-23,
+      "final_max_relative_norm_drift": 0.7126124648642416,
+      "matched_time_points": 41,
+      "max_imag_error_over_C0": 0.06263518432216915,
+      "max_real_error_over_C0": 0.06184000712319208,
+      "max_real_intermediate_trace_rank_above_cap": 0,
+      "max_real_relative_discarded_squared_norm": 0.005901327301971956,
+      "real_rank_limited_arm_blocks": 16720,
+      "real_rank_limited_backbone_blocks": 37440,
+      "reference_C0_over_R2_au": 2.622820571817e-05,
+      "rms_complex_error_over_C0": 0.03696702238224348,
+      "rms_imag_error_over_C0": 0.025622396377489438,
+      "rms_real_error_over_C0": 0.026646829974391075,
+      "total_source_time_points": 41
+    },
+    "sites": 21,
+    "slurm_job": "14244540",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-90b32c6/tnbt",
+    "spacing_angstrom": 7.2,
+    "step_au": 50.0,
+    "t_max_au": 2000.0,
+    "temperature_K": 300.0,
+    "thermal_arm_rank": 6,
+    "thermal_back_rank": 8,
+    "thermal_steps": 16,
+    "x64": true
+  },
+  "li21-mixed40-a6b8-trace_only": {
+    "arithmetic_cost_scope": "JAX operations only when enabled; wall time includes host operations",
+    "arm_rank": 6,
+    "back_rank": 8,
+    "backend": "cpu",
+    "case": "li2021-mixed",
+    "checkpoint_every": 8,
+    "checkpoint_name": "li21-mixed40-a6b8-trace_only.checkpoint.npz",
+    "cost": {
+      "wall_s": 179.79679083637893
+    },
+    "cpus_per_task": "1",
+    "current_components": false,
+    "deltaV_meV": 40,
+    "device": "cpu",
+    "device_peak_bytes_in_use": null,
+    "diagnostics": {
+      "arm_rank": 6,
+      "back_rank": 8,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm",
+        "largest_intermediate_trace_rank_above_cap"
+      ],
+      "dual_arm_rank": 4,
+      "dual_back_rank": 6,
+      "final_arm_width": {
+        "total": 6
+      },
+      "final_backbone_sector_width": {
+        "total": 8
+      },
+      "forward_horizon_fs": 48.377686531728,
+      "forward_updates": 40,
+      "guide_horizon_fs": 0.0,
+      "guide_rank": 6,
+      "guide_samples": 4,
+      "guide_updates": 0.0,
+      "norm_drift": {
+        "total": -0.791328239098675
+      },
+      "normalized_hilbert_trace_drift": {
+        "total": 5.303192896975185e-24
+      },
+      "observability": "trace_only",
+      "physical_lag_steps": 40,
+      "readout": "direct",
+      "real_cut_audit": {
+        "total": {
+          "arm": [
+            16720,
+            0.0003165825838233882,
+            0
+          ],
+          "backbone": [
+            37440,
+            0.00645405270175492,
+            0
+          ]
+        }
+      },
+      "step_fs": 1.2094421632932,
+      "steps": 40,
+      "thermal_arm_rank": 6,
+      "thermal_back_rank": 8,
+      "thermal_cut_audit": {
+        "arm": [
+          3154,
+          6.326832751134293e-08,
+          0
+        ],
+        "backbone": [
+          6825,
+          7.332835765714021e-06,
+          0
+        ]
+      },
+      "thermal_energy_mev": 579.6375722157945,
+      "thermal_energy_parts_mev": {
+        "electronic": -145.59469584877363,
+        "holstein": -83.35075009424992,
+        "peierls": -66.92245677981029,
+        "phonon": 875.5054749386284
+      },
+      "thermal_last_step_energy_mev": 616.1287699686505,
+      "thermal_stationarity_one_step_hs": 0.01812175506423761,
+      "thermal_steps": 16,
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 157.912664340809,
+        "source_s": 1.043657973408699,
+        "stationarity_s": 2.344414731487632,
+        "thermal_s": 17.578763531520963
+      }
+    },
+    "dual_arm_rank": 4,
+    "dual_back_rank": 6,
+    "ensemble": "canonical one-hole Gibbs",
+    "guide_rank": 6,
+    "guide_samples": 4,
+    "hopping_meV": -90.0,
+    "hostname": "cpu1-106",
+    "installed_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "jax_version": "0.12.1",
+    "local_modes_per_site": [
+      [
+        26.0,
+        21.58,
+        8
+      ],
+      [
+        124.0,
+        32.24,
+        4
+      ],
+      [
+        167.0,
+        56.78,
+        4
+      ],
+      [
+        198.0,
+        73.26,
+        4
+      ]
+    ],
+    "locked_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "machine": "x86_64",
+    "mode_columns": [
+      "energy_meV",
+      "coupling_meV",
+      "fock_levels"
+    ],
+    "modes_per_bond": [
+      [
+        6.199209921660013,
+        13.817485977282418,
+        24
+      ]
+    ],
+    "observability": "trace_only",
+    "peak_rss_MiB": 435.90234375,
+    "periodic": true,
+    "precision": "float64/complex128",
+    "propagation_backend": "NumPy/SciPy on host; weighted balanced cuts call JAX",
+    "python": "3.12.13",
+    "readout": "direct",
+    "reference": "10.1038/s41467-021-24520-y",
+    "revision": "90b32c6",
+    "sample_au": 50.0,
+    "scores": {
+      "C0_absolute_error_over_reference_C0": 0.050096932147984705,
+      "all_figure1_cm2_Vs": {
+        "Holstein": 67.10202060711,
+        "Holstein_Peierls": 5.851910467313,
+        "Matthiessen": 5.012409289665,
+        "Peierls": 5.417054227104
+      },
+      "computed_C0_real_ratio_to_reference": 0.9499030678520153,
+      "figure1_cm2_Vs": 5.851910467313,
+      "final_max_normalized_trace_drift": 5.303192896975185e-24,
+      "final_max_relative_norm_drift": 0.791328239098675,
+      "matched_time_points": 41,
+      "max_imag_error_over_C0": 0.09641262263145381,
+      "max_real_error_over_C0": 0.09122317427965089,
+      "max_real_intermediate_trace_rank_above_cap": 0,
+      "max_real_relative_discarded_squared_norm": 0.00645405270175492,
+      "real_rank_limited_arm_blocks": 16720,
+      "real_rank_limited_backbone_blocks": 37440,
+      "reference_C0_over_R2_au": 2.622820571817e-05,
+      "rms_complex_error_over_C0": 0.05979899824993577,
+      "rms_imag_error_over_C0": 0.04122098963966813,
+      "rms_real_error_over_C0": 0.04332147509979541,
+      "total_source_time_points": 41
+    },
+    "sites": 21,
+    "slurm_job": "14244540",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-90b32c6/tnbt",
+    "spacing_angstrom": 7.2,
+    "step_au": 50.0,
+    "t_max_au": 2000.0,
+    "temperature_K": 300.0,
+    "thermal_arm_rank": 6,
+    "thermal_back_rank": 8,
+    "thermal_steps": 16,
+    "x64": true
+  },
+  "li21-mixed40-plain-a10b16": {
+    "arithmetic_cost_scope": "JAX operations only when enabled; wall time includes host operations",
+    "arm_rank": 10,
+    "back_rank": 16,
+    "backend": "cpu",
+    "case": "li2021-mixed",
+    "checkpoint_every": 8,
+    "checkpoint_name": "li21-mixed40-plain-a10b16.checkpoint.npz",
+    "cost": {
+      "wall_s": 872.2146867848933
+    },
+    "cpus_per_task": "1",
+    "current_components": false,
+    "deltaV_meV": 40,
+    "device": "cpu",
+    "device_peak_bytes_in_use": null,
+    "diagnostics": {
+      "arm_rank": 10,
+      "back_rank": 16,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm",
+        "largest_intermediate_trace_rank_above_cap"
+      ],
+      "dual_arm_rank": 6,
+      "dual_back_rank": 8,
+      "final_arm_width": {
+        "total": 10
+      },
+      "final_backbone_sector_width": {
+        "total": 16
+      },
+      "forward_horizon_fs": 48.377686531728,
+      "forward_updates": 40,
+      "guide_horizon_fs": 0.0,
+      "guide_rank": 8,
+      "guide_samples": 4,
+      "guide_updates": 0.0,
+      "norm_drift": {
+        "total": -0.528586730150542
+      },
+      "normalized_hilbert_trace_drift": {
+        "total": 2.1704481485806557e-24
+      },
+      "observability": "none",
+      "physical_lag_steps": 40,
+      "readout": "direct",
+      "real_cut_audit": {
+        "total": {
+          "arm": [
+            16720,
+            7.386036900140307e-05,
+            0
+          ],
+          "backbone": [
+            37440,
+            0.004341428697682602,
+            0
+          ]
+        }
+      },
+      "step_fs": 1.2094421632932,
+      "steps": 40,
+      "thermal_arm_rank": 6,
+      "thermal_back_rank": 8,
+      "thermal_cut_audit": {
+        "arm": [
+          3154,
+          6.326832751134293e-08,
+          0
+        ],
+        "backbone": [
+          6825,
+          7.332835765714021e-06,
+          0
+        ]
+      },
+      "thermal_energy_mev": 579.6375722157945,
+      "thermal_energy_parts_mev": {
+        "electronic": -145.59469584877363,
+        "holstein": -83.35075009424992,
+        "peierls": -66.92245677981029,
+        "phonon": 875.5054749386284
+      },
+      "thermal_last_step_energy_mev": 616.1287699686505,
+      "thermal_stationarity_one_step_hs": 0.01859844984574684,
+      "thermal_steps": 16,
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 834.9855704661459,
+        "source_s": 1.0699704121798277,
+        "stationarity_s": 17.30191451497376,
+        "thermal_s": 17.720097213983536
+      }
+    },
+    "dual_arm_rank": 6,
+    "dual_back_rank": 8,
+    "ensemble": "canonical one-hole Gibbs",
+    "guide_rank": 8,
+    "guide_samples": 4,
+    "hopping_meV": -90.0,
+    "hostname": "cpu1-1",
+    "installed_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "jax_version": "0.12.1",
+    "local_modes_per_site": [
+      [
+        26.0,
+        21.58,
+        8
+      ],
+      [
+        124.0,
+        32.24,
+        4
+      ],
+      [
+        167.0,
+        56.78,
+        4
+      ],
+      [
+        198.0,
+        73.26,
+        4
+      ]
+    ],
+    "locked_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "machine": "x86_64",
+    "mode_columns": [
+      "energy_meV",
+      "coupling_meV",
+      "fock_levels"
+    ],
+    "modes_per_bond": [
+      [
+        6.199209921660013,
+        13.817485977282418,
+        24
+      ]
+    ],
+    "observability": "none",
+    "peak_rss_MiB": 366.90234375,
+    "periodic": true,
+    "precision": "float64/complex128",
+    "propagation_backend": "NumPy/SciPy on host; weighted balanced cuts call JAX",
+    "python": "3.12.13",
+    "readout": "direct",
+    "reference": "10.1038/s41467-021-24520-y",
+    "revision": "90b32c6",
+    "sample_au": 50.0,
+    "scores": {
+      "C0_absolute_error_over_reference_C0": 0.049578519530146366,
+      "all_figure1_cm2_Vs": {
+        "Holstein": 67.10202060711,
+        "Holstein_Peierls": 5.851910467313,
+        "Matthiessen": 5.012409289665,
+        "Peierls": 5.417054227104
+      },
+      "computed_C0_real_ratio_to_reference": 0.9504214804698536,
+      "figure1_cm2_Vs": 5.851910467313,
+      "final_max_normalized_trace_drift": 2.1704481485806557e-24,
+      "final_max_relative_norm_drift": 0.528586730150542,
+      "matched_time_points": 41,
+      "max_imag_error_over_C0": 0.0463554937912643,
+      "max_real_error_over_C0": 0.049578519530146366,
+      "max_real_intermediate_trace_rank_above_cap": 0,
+      "max_real_relative_discarded_squared_norm": 0.004341428697682602,
+      "real_rank_limited_arm_blocks": 16720,
+      "real_rank_limited_backbone_blocks": 37440,
+      "reference_C0_over_R2_au": 2.622820571817e-05,
+      "rms_complex_error_over_C0": 0.02453453165493728,
+      "rms_imag_error_over_C0": 0.01665839114077218,
+      "rms_real_error_over_C0": 0.018012252722193367,
+      "total_source_time_points": 41
+    },
+    "sites": 21,
+    "slurm_job": "14244912",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-90b32c6/tnbt",
+    "spacing_angstrom": 7.2,
+    "step_au": 50.0,
+    "t_max_au": 2000.0,
+    "temperature_K": 300.0,
+    "thermal_arm_rank": 6,
+    "thermal_back_rank": 8,
+    "thermal_steps": 16,
+    "x64": true
+  },
+  "li21-mixed40-plain-a8b12": {
+    "arithmetic_cost_scope": "JAX operations only when enabled; wall time includes host operations",
+    "arm_rank": 8,
+    "back_rank": 12,
+    "backend": "cpu",
+    "case": "li2021-mixed",
+    "checkpoint_every": 8,
+    "checkpoint_name": "li21-mixed40-plain-a8b12.checkpoint.npz",
+    "cost": {
+      "wall_s": 338.7530376482755
+    },
+    "cpus_per_task": "1",
+    "current_components": false,
+    "deltaV_meV": 40,
+    "device": "cpu",
+    "device_peak_bytes_in_use": null,
+    "diagnostics": {
+      "arm_rank": 8,
+      "back_rank": 12,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm",
+        "largest_intermediate_trace_rank_above_cap"
+      ],
+      "dual_arm_rank": 6,
+      "dual_back_rank": 8,
+      "final_arm_width": {
+        "total": 8
+      },
+      "final_backbone_sector_width": {
+        "total": 12
+      },
+      "forward_horizon_fs": 48.377686531728,
+      "forward_updates": 40,
+      "guide_horizon_fs": 0.0,
+      "guide_rank": 8,
+      "guide_samples": 4,
+      "guide_updates": 0.0,
+      "norm_drift": {
+        "total": -0.5958631382433349
+      },
+      "normalized_hilbert_trace_drift": {
+        "total": 3.451807160647783e-24
+      },
+      "observability": "none",
+      "physical_lag_steps": 40,
+      "readout": "direct",
+      "real_cut_audit": {
+        "total": {
+          "arm": [
+            16720,
+            0.00010190303248310032,
+            0
+          ],
+          "backbone": [
+            37440,
+            0.004990204839705434,
+            0
+          ]
+        }
+      },
+      "step_fs": 1.2094421632932,
+      "steps": 40,
+      "thermal_arm_rank": 6,
+      "thermal_back_rank": 8,
+      "thermal_cut_audit": {
+        "arm": [
+          3154,
+          6.326832751134293e-08,
+          0
+        ],
+        "backbone": [
+          6825,
+          7.332835765714021e-06,
+          0
+        ]
+      },
+      "thermal_energy_mev": 579.6375722157945,
+      "thermal_energy_parts_mev": {
+        "electronic": -145.59469584877363,
+        "holstein": -83.35075009424992,
+        "peierls": -66.92245677981029,
+        "phonon": 875.5054749386284
+      },
+      "thermal_last_step_energy_mev": 616.1287699686505,
+      "thermal_stationarity_one_step_hs": 0.018303612676275192,
+      "thermal_steps": 16,
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 312.3281564954668,
+        "source_s": 1.055123906582594,
+        "stationarity_s": 6.823149982839823,
+        "thermal_s": 17.722932985052466
+      }
+    },
+    "dual_arm_rank": 6,
+    "dual_back_rank": 8,
+    "ensemble": "canonical one-hole Gibbs",
+    "guide_rank": 8,
+    "guide_samples": 4,
+    "hopping_meV": -90.0,
+    "hostname": "cpu1-1",
+    "installed_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "jax_version": "0.12.1",
+    "local_modes_per_site": [
+      [
+        26.0,
+        21.58,
+        8
+      ],
+      [
+        124.0,
+        32.24,
+        4
+      ],
+      [
+        167.0,
+        56.78,
+        4
+      ],
+      [
+        198.0,
+        73.26,
+        4
+      ]
+    ],
+    "locked_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "machine": "x86_64",
+    "mode_columns": [
+      "energy_meV",
+      "coupling_meV",
+      "fock_levels"
+    ],
+    "modes_per_bond": [
+      [
+        6.199209921660013,
+        13.817485977282418,
+        24
+      ]
+    ],
+    "observability": "none",
+    "peak_rss_MiB": 254.61328125,
+    "periodic": true,
+    "precision": "float64/complex128",
+    "propagation_backend": "NumPy/SciPy on host; weighted balanced cuts call JAX",
+    "python": "3.12.13",
+    "readout": "direct",
+    "reference": "10.1038/s41467-021-24520-y",
+    "revision": "90b32c6",
+    "sample_au": 50.0,
+    "scores": {
+      "C0_absolute_error_over_reference_C0": 0.049628409765429995,
+      "all_figure1_cm2_Vs": {
+        "Holstein": 67.10202060711,
+        "Holstein_Peierls": 5.851910467313,
+        "Matthiessen": 5.012409289665,
+        "Peierls": 5.417054227104
+      },
+      "computed_C0_real_ratio_to_reference": 0.95037159023457,
+      "figure1_cm2_Vs": 5.851910467313,
+      "final_max_normalized_trace_drift": 3.451807160647783e-24,
+      "final_max_relative_norm_drift": 0.5958631382433349,
+      "matched_time_points": 41,
+      "max_imag_error_over_C0": 0.04639647524966868,
+      "max_real_error_over_C0": 0.049628409765429995,
+      "max_real_intermediate_trace_rank_above_cap": 0,
+      "max_real_relative_discarded_squared_norm": 0.004990204839705434,
+      "real_rank_limited_arm_blocks": 16720,
+      "real_rank_limited_backbone_blocks": 37440,
+      "reference_C0_over_R2_au": 2.622820571817e-05,
+      "rms_complex_error_over_C0": 0.02999115530998307,
+      "rms_imag_error_over_C0": 0.021358556507317397,
+      "rms_real_error_over_C0": 0.02105425042007564,
+      "total_source_time_points": 41
+    },
+    "sites": 21,
+    "slurm_job": "14244912",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-90b32c6/tnbt",
+    "spacing_angstrom": 7.2,
+    "step_au": 50.0,
+    "t_max_au": 2000.0,
+    "temperature_K": 300.0,
+    "thermal_arm_rank": 6,
+    "thermal_back_rank": 8,
+    "thermal_steps": 16,
+    "x64": true
+  },
+  "li21-peierls30-a10b16": {
+    "arithmetic_cost_scope": "JAX operations only when enabled; wall time includes host operations",
+    "arm_rank": 10,
+    "back_rank": 16,
+    "backend": "cpu",
+    "case": "li2021-peierls",
+    "checkpoint_every": 16,
+    "checkpoint_name": "li21-peierls30-a10b16.checkpoint.npz",
+    "cost": {
+      "wall_s": 2438.535080369562
+    },
+    "cpus_per_task": "2",
+    "current_components": false,
+    "deltaV_meV": 30,
+    "device": "cpu",
+    "device_peak_bytes_in_use": null,
+    "diagnostics": {
+      "arm_rank": 10,
+      "back_rank": 16,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm"
+      ],
+      "dual_arm_rank": 6,
+      "dual_back_rank": 8,
+      "final_arm_width": {
+        "total": 10
+      },
+      "final_backbone_sector_width": {
+        "total": 16
+      },
+      "guide_rank": 8,
+      "guide_samples": 4,
+      "norm_drift": {
+        "total": -0.4044937705327927
+      },
+      "observability": "none",
+      "real_cut_audit": {
+        "total": {
+          "arm": [
+            13120,
+            3.571698878867366e-06
+          ],
+          "backbone": [
+            114240,
+            0.0007112602165854987
+          ]
+        }
+      },
+      "step_fs": 0.6047210816466,
+      "steps": 160,
+      "thermal_cut_audit": {
+        "arm": [
+          1270,
+          1.3463283435767512e-13
+        ],
+        "backbone": [
+          10972,
+          7.007437610971972e-11
+        ]
+      },
+      "thermal_last_step_energy_mev": 306.0070482784415,
+      "thermal_steps": 32,
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 2221.361918637529,
+        "source_s": 9.27356382459402,
+        "thermal_s": 206.19795934669673
+      }
+    },
+    "dual_arm_rank": 6,
+    "dual_back_rank": 8,
+    "ensemble": "canonical one-hole Gibbs",
+    "guide_rank": 8,
+    "guide_samples": 4,
+    "hopping_meV": -90.0,
+    "hostname": "cpu1-107",
+    "installed_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "jax_version": "0.12.1",
+    "local_modes_per_site": [],
+    "locked_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "machine": "x86_64",
+    "mode_columns": [
+      "energy_meV",
+      "coupling_meV",
+      "fock_levels"
+    ],
+    "modes_per_bond": [
+      [
+        6.199209921660013,
+        10.363114482961814,
+        40
+      ]
+    ],
+    "observability": "none",
+    "peak_rss_MiB": 411.83984375,
+    "periodic": true,
+    "precision": "float64/complex128",
+    "propagation_backend": "NumPy/SciPy on host; weighted balanced cuts call JAX",
+    "python": "3.12.13",
+    "reference": "10.1038/s41467-021-24520-y",
+    "revision": "338da6b+transport-80763e03",
+    "sample_au": 50.0,
+    "scores": {
+      "all_figure1_cm2_Vs": {
+        "Holstein": 67.10202060711,
+        "Holstein_Peierls": 10.28263181202,
+        "Matthiessen": 10.06985975615,
+        "Peierls": 11.84784035508
+      },
+      "figure1_cm2_Vs": 11.84784035508
+    },
+    "sites": 21,
+    "slurm_job": "14244494",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/li-pilot-src/tnbt",
+    "spacing_angstrom": 7.2,
+    "step_au": 25.0,
+    "t_max_au": 4000.0,
+    "temperature_K": 300.0,
+    "thermal_steps": 32,
+    "x64": true
+  },
+  "li21-peierls40-a10b16": {
+    "arithmetic_cost_scope": "JAX operations only when enabled; wall time includes host operations",
+    "arm_rank": 10,
+    "back_rank": 16,
+    "backend": "cpu",
+    "case": "li2021-peierls",
+    "checkpoint_every": 16,
+    "checkpoint_name": "li21-peierls40-a10b16.checkpoint.npz",
+    "cost": {
+      "wall_s": 2434.8400359191
+    },
+    "cpus_per_task": "2",
+    "current_components": false,
+    "deltaV_meV": 40,
+    "device": "cpu",
+    "device_peak_bytes_in_use": null,
+    "diagnostics": {
+      "arm_rank": 10,
+      "back_rank": 16,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm"
+      ],
+      "dual_arm_rank": 6,
+      "dual_back_rank": 8,
+      "final_arm_width": {
+        "total": 10
+      },
+      "final_backbone_sector_width": {
+        "total": 16
+      },
+      "guide_rank": 8,
+      "guide_samples": 4,
+      "norm_drift": {
+        "total": -0.5338208604723984
+      },
+      "observability": "none",
+      "real_cut_audit": {
+        "total": {
+          "arm": [
+            13120,
+            9.729385714904098e-06
+          ],
+          "backbone": [
+            114240,
+            0.001090622863901109
+          ]
+        }
+      },
+      "step_fs": 0.6047210816466,
+      "steps": 160,
+      "thermal_cut_audit": {
+        "arm": [
+          1270,
+          1.7822429582249262e-12
+        ],
+        "backbone": [
+          10972,
+          3.1596186897862464e-10
+        ]
+      },
+      "thermal_last_step_energy_mev": 293.3138906855805,
+      "thermal_steps": 32,
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 2217.619933431968,
+        "source_s": 9.277423715218902,
+        "thermal_s": 206.19247229024768
+      }
+    },
+    "dual_arm_rank": 6,
+    "dual_back_rank": 8,
+    "ensemble": "canonical one-hole Gibbs",
+    "guide_rank": 8,
+    "guide_samples": 4,
+    "hopping_meV": -90.0,
+    "hostname": "cpu1-107",
+    "installed_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "jax_version": "0.12.1",
+    "local_modes_per_site": [],
+    "locked_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "machine": "x86_64",
+    "mode_columns": [
+      "energy_meV",
+      "coupling_meV",
+      "fock_levels"
+    ],
+    "modes_per_bond": [
+      [
+        6.199209921660013,
+        13.817485977282418,
+        40
+      ]
+    ],
+    "observability": "none",
+    "peak_rss_MiB": 412.3046875,
+    "periodic": true,
+    "precision": "float64/complex128",
+    "propagation_backend": "NumPy/SciPy on host; weighted balanced cuts call JAX",
+    "python": "3.12.13",
+    "reference": "10.1038/s41467-021-24520-y",
+    "revision": "338da6b+transport-80763e03",
+    "sample_au": 50.0,
+    "scores": {
+      "all_figure1_cm2_Vs": {
+        "Holstein": 67.10202060711,
+        "Holstein_Peierls": 5.851910467313,
+        "Matthiessen": 5.012409289665,
+        "Peierls": 5.417054227104
+      },
+      "figure1_cm2_Vs": 5.417054227104,
+      "matched_time_points": 41,
+      "max_imag_error_over_C0": 0.023210578465408534,
+      "max_real_error_over_C0": 0.03621395348997667,
+      "rms_complex_error_over_C0": 0.016163531602426763,
+      "total_source_time_points": 41
+    },
+    "sites": 21,
+    "slurm_job": "14244494",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/li-pilot-src/tnbt",
+    "spacing_angstrom": 7.2,
+    "step_au": 25.0,
+    "t_max_au": 4000.0,
+    "temperature_K": 300.0,
+    "thermal_steps": 32,
+    "x64": true
+  },
+  "li21-thermal-cut32": {
+    "arithmetic_cost_scope": "JAX operations only when enabled; wall time includes host operations",
+    "arm_rank": 10,
+    "back_rank": 16,
+    "backend": "cpu",
+    "case": "li2021-mixed",
+    "checkpoint_every": 25,
+    "checkpoint_name": "li21-thermal-cut32.checkpoint.npz",
+    "cost": {
+      "wall_s": 398.0575505774468
+    },
+    "cpus_per_task": "1",
+    "current_components": false,
+    "deltaV_meV": 40,
+    "device": "cpu",
+    "device_peak_bytes_in_use": null,
+    "diagnostics": {
+      "arm_rank": 10,
+      "back_rank": 16,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm",
+        "largest_intermediate_trace_rank_above_cap"
+      ],
+      "dual_arm_rank": 6,
+      "dual_back_rank": 8,
+      "final_arm_width": {
+        "total": 10
+      },
+      "final_backbone_sector_width": {
+        "total": 16
+      },
+      "forward_horizon_fs": 1.2094421632932,
+      "forward_updates": 2,
+      "guide_horizon_fs": 0.0,
+      "guide_rank": 8,
+      "guide_samples": 4,
+      "guide_updates": 0.0,
+      "norm_drift": {
+        "total": -1.782080377155104e-05
+      },
+      "normalized_hilbert_trace_drift": {
+        "total": 4.8520726601193393e-32
+      },
+      "observability": "none",
+      "physical_lag_steps": 2,
+      "readout": "direct",
+      "real_cut_audit": {
+        "total": {
+          "arm": [
+            836,
+            1.9575642657607456e-08,
+            0
+          ],
+          "backbone": [
+            1872,
+            3.3272445167464806e-06,
+            0
+          ]
+        }
+      },
+      "step_fs": 0.6047210816466,
+      "steps": 2,
+      "thermal_arm_rank": 10,
+      "thermal_back_rank": 16,
+      "thermal_cut_audit": {
+        "arm": [
+          6300,
+          3.0566417843807447e-10,
+          0
+        ],
+        "backbone": [
+          14083,
+          4.8531512875856185e-08,
+          0
+        ]
+      },
+      "thermal_energy_mev": 591.209848753212,
+      "thermal_energy_parts_mev": {
+        "electronic": -145.57102279694797,
+        "holstein": -83.02238500064107,
+        "peierls": -69.49001368299852,
+        "phonon": 889.2932702337996
+      },
+      "thermal_last_step_energy_mev": 610.0404155460806,
+      "thermal_stationarity_one_step_hs": 0.0023927768268525084,
+      "thermal_steps": 32,
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 42.8415820337832,
+        "source_s": 12.72051371447742,
+        "stationarity_s": 21.648906722664833,
+        "thermal_s": 320.0238030105829
+      }
+    },
+    "dual_arm_rank": 6,
+    "dual_back_rank": 8,
+    "ensemble": "canonical one-hole Gibbs",
+    "guide_rank": 8,
+    "guide_samples": 4,
+    "hopping_meV": -90.0,
+    "hostname": "cpu1-64",
+    "installed_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "jax_version": "0.12.1",
+    "local_modes_per_site": [
+      [
+        26.0,
+        21.58,
+        12
+      ],
+      [
+        124.0,
+        32.24,
+        5
+      ],
+      [
+        167.0,
+        56.78,
+        5
+      ],
+      [
+        198.0,
+        73.26,
+        5
+      ]
+    ],
+    "locked_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "machine": "x86_64",
+    "mode_columns": [
+      "energy_meV",
+      "coupling_meV",
+      "fock_levels"
+    ],
+    "modes_per_bond": [
+      [
+        6.199209921660013,
+        13.817485977282418,
+        32
+      ]
+    ],
+    "observability": "none",
+    "peak_rss_MiB": 630.73046875,
+    "periodic": true,
+    "precision": "float64/complex128",
+    "propagation_backend": "NumPy/SciPy on host; weighted balanced cuts call JAX",
+    "python": "3.12.13",
+    "readout": "direct",
+    "reference": "10.1038/s41467-021-24520-y",
+    "revision": "90b32c6",
+    "sample_au": 50.0,
+    "scores": {
+      "C0_absolute_error_over_reference_C0": 0.013978719379376035,
+      "all_figure1_cm2_Vs": {
+        "Holstein": 67.10202060711,
+        "Holstein_Peierls": 5.851910467313,
+        "Matthiessen": 5.012409289665,
+        "Peierls": 5.417054227104
+      },
+      "computed_C0_real_ratio_to_reference": 0.986021280620624,
+      "figure1_cm2_Vs": 5.851910467313,
+      "final_max_normalized_trace_drift": 4.8520726601193393e-32,
+      "final_max_relative_norm_drift": 1.782080377155104e-05,
+      "matched_time_points": 2,
+      "max_imag_error_over_C0": 0.011575561814307097,
+      "max_real_error_over_C0": 0.013978719379376035,
+      "max_real_intermediate_trace_rank_above_cap": 0,
+      "max_real_relative_discarded_squared_norm": 3.3272445167464806e-06,
+      "real_rank_limited_arm_blocks": 836,
+      "real_rank_limited_backbone_blocks": 1872,
+      "reference_C0_over_R2_au": 2.622820571817e-05,
+      "rms_complex_error_over_C0": 0.013986974429145904,
+      "rms_imag_error_over_C0": 0.008185158254940603,
+      "rms_real_error_over_C0": 0.011341897461322735,
+      "total_source_time_points": 41
+    },
+    "sites": 21,
+    "slurm_job": "14244594",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-90b32c6/tnbt",
+    "spacing_angstrom": 7.2,
+    "step_au": 25.0,
+    "t_max_au": 50.0,
+    "temperature_K": 300.0,
+    "thermal_arm_rank": 10,
+    "thermal_back_rank": 16,
+    "thermal_steps": 32,
+    "x64": true
+  },
+  "li21-thermal-cut48": {
+    "arithmetic_cost_scope": "JAX operations only when enabled; wall time includes host operations",
+    "arm_rank": 10,
+    "back_rank": 16,
+    "backend": "cpu",
+    "case": "li2021-mixed",
+    "checkpoint_every": 25,
+    "checkpoint_name": "li21-thermal-cut48.checkpoint.npz",
+    "cost": {
+      "wall_s": 407.8547700550407
+    },
+    "cpus_per_task": "1",
+    "current_components": false,
+    "deltaV_meV": 40,
+    "device": "cpu",
+    "device_peak_bytes_in_use": null,
+    "diagnostics": {
+      "arm_rank": 10,
+      "back_rank": 16,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm",
+        "largest_intermediate_trace_rank_above_cap"
+      ],
+      "dual_arm_rank": 6,
+      "dual_back_rank": 8,
+      "final_arm_width": {
+        "total": 10
+      },
+      "final_backbone_sector_width": {
+        "total": 16
+      },
+      "forward_horizon_fs": 1.2094421632932,
+      "forward_updates": 2,
+      "guide_horizon_fs": 0.0,
+      "guide_rank": 8,
+      "guide_samples": 4,
+      "guide_updates": 0.0,
+      "norm_drift": {
+        "total": -1.7283029319026255e-05
+      },
+      "normalized_hilbert_trace_drift": {
+        "total": 6.7221691604771195e-34
+      },
+      "observability": "none",
+      "physical_lag_steps": 2,
+      "readout": "direct",
+      "real_cut_audit": {
+        "total": {
+          "arm": [
+            836,
+            1.9826075528924757e-08,
+            0
+          ],
+          "backbone": [
+            1872,
+            3.2531830639140113e-06,
+            0
+          ]
+        }
+      },
+      "step_fs": 0.6047210816466,
+      "steps": 2,
+      "thermal_arm_rank": 10,
+      "thermal_back_rank": 16,
+      "thermal_cut_audit": {
+        "arm": [
+          6300,
+          3.079768093596747e-10,
+          0
+        ],
+        "backbone": [
+          14085,
+          5.2496048083509214e-08,
+          0
+        ]
+      },
+      "thermal_energy_mev": 594.341569054177,
+      "thermal_energy_parts_mev": {
+        "electronic": -145.4720502794764,
+        "holstein": -82.9709002745429,
+        "peierls": -70.5802321040827,
+        "phonon": 893.364751712279
+      },
+      "thermal_last_step_energy_mev": 613.4825957335566,
+      "thermal_stationarity_one_step_hs": 0.0024204746123512844,
+      "thermal_steps": 32,
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 43.946756245568395,
+        "source_s": 12.754876419901848,
+        "stationarity_s": 22.1729827336967,
+        "thermal_s": 328.2680972162634
+      }
+    },
+    "dual_arm_rank": 6,
+    "dual_back_rank": 8,
+    "ensemble": "canonical one-hole Gibbs",
+    "guide_rank": 8,
+    "guide_samples": 4,
+    "hopping_meV": -90.0,
+    "hostname": "cpu1-64",
+    "installed_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "jax_version": "0.12.1",
+    "local_modes_per_site": [
+      [
+        26.0,
+        21.58,
+        12
+      ],
+      [
+        124.0,
+        32.24,
+        5
+      ],
+      [
+        167.0,
+        56.78,
+        5
+      ],
+      [
+        198.0,
+        73.26,
+        5
+      ]
+    ],
+    "locked_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "machine": "x86_64",
+    "mode_columns": [
+      "energy_meV",
+      "coupling_meV",
+      "fock_levels"
+    ],
+    "modes_per_bond": [
+      [
+        6.199209921660013,
+        13.817485977282418,
+        48
+      ]
+    ],
+    "observability": "none",
+    "peak_rss_MiB": 654.1796875,
+    "periodic": true,
+    "precision": "float64/complex128",
+    "propagation_backend": "NumPy/SciPy on host; weighted balanced cuts call JAX",
+    "python": "3.12.13",
+    "readout": "direct",
+    "reference": "10.1038/s41467-021-24520-y",
+    "revision": "90b32c6",
+    "sample_au": 50.0,
+    "scores": {
+      "C0_absolute_error_over_reference_C0": 0.004368734499266141,
+      "all_figure1_cm2_Vs": {
+        "Holstein": 67.10202060711,
+        "Holstein_Peierls": 5.851910467313,
+        "Matthiessen": 5.012409289665,
+        "Peierls": 5.417054227104
+      },
+      "computed_C0_real_ratio_to_reference": 1.0043687344992662,
+      "figure1_cm2_Vs": 5.851910467313,
+      "final_max_normalized_trace_drift": 6.7221691604771195e-34,
+      "final_max_relative_norm_drift": 1.7283029319026255e-05,
+      "matched_time_points": 2,
+      "max_imag_error_over_C0": 0.00314157164175903,
+      "max_real_error_over_C0": 0.004368734499266141,
+      "max_real_intermediate_trace_rank_above_cap": 0,
+      "max_real_relative_discarded_squared_norm": 3.2531830639140113e-06,
+      "real_rank_limited_arm_blocks": 836,
+      "real_rank_limited_backbone_blocks": 1872,
+      "reference_C0_over_R2_au": 2.622820571817e-05,
+      "rms_complex_error_over_C0": 0.004227973473702508,
+      "rms_imag_error_over_C0": 0.0022214266114711657,
+      "rms_real_error_over_C0": 0.003597363410079636,
+      "total_source_time_points": 41
+    },
+    "sites": 21,
+    "slurm_job": "14244594",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-90b32c6/tnbt",
+    "spacing_angstrom": 7.2,
+    "step_au": 25.0,
+    "t_max_au": 50.0,
+    "temperature_K": 300.0,
+    "thermal_arm_rank": 10,
+    "thermal_back_rank": 16,
+    "thermal_steps": 32,
+    "x64": true
+  },
+  "li21-thermal-prep16-24": {
+    "arithmetic_cost_scope": "JAX operations only when enabled; wall time includes host operations",
+    "arm_rank": 10,
+    "back_rank": 16,
+    "backend": "cpu",
+    "case": "li2021-mixed",
+    "checkpoint_every": 25,
+    "checkpoint_name": "li21-thermal-prep16-24.checkpoint.npz",
+    "cost": {
+      "wall_s": 1763.5318789165467
+    },
+    "cpus_per_task": "1",
+    "current_components": false,
+    "deltaV_meV": 40,
+    "device": "cpu",
+    "device_peak_bytes_in_use": null,
+    "diagnostics": {
+      "arm_rank": 10,
+      "back_rank": 16,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm",
+        "largest_intermediate_trace_rank_above_cap"
+      ],
+      "dual_arm_rank": 6,
+      "dual_back_rank": 8,
+      "final_arm_width": {
+        "total": 10
+      },
+      "final_backbone_sector_width": {
+        "total": 16
+      },
+      "forward_horizon_fs": 1.2094421632932,
+      "forward_updates": 2,
+      "guide_horizon_fs": 0.0,
+      "guide_rank": 8,
+      "guide_samples": 4,
+      "guide_updates": 0.0,
+      "norm_drift": {
+        "total": -1.9235567118247587e-05
+      },
+      "normalized_hilbert_trace_drift": {
+        "total": 8.42411789850973e-33
+      },
+      "observability": "none",
+      "physical_lag_steps": 2,
+      "readout": "direct",
+      "real_cut_audit": {
+        "total": {
+          "arm": [
+            836,
+            4.315386921550381e-08,
+            0
+          ],
+          "backbone": [
+            1872,
+            3.315389355673788e-06,
+            0
+          ]
+        }
+      },
+      "step_fs": 0.6047210816466,
+      "steps": 2,
+      "thermal_arm_rank": 16,
+      "thermal_back_rank": 24,
+      "thermal_cut_audit": {
+        "arm": [
+          6132,
+          5.8887578825774934e-12,
+          0
+        ],
+        "backbone": [
+          13904,
+          3.817424316887649e-09,
+          0
+        ]
+      },
+      "thermal_energy_mev": 593.7144194252388,
+      "thermal_energy_parts_mev": {
+        "electronic": -145.49672599287052,
+        "holstein": -82.98141195531193,
+        "peierls": -70.33154382502616,
+        "phonon": 892.5241011984475
+      },
+      "thermal_last_step_energy_mev": 612.7842435124865,
+      "thermal_stationarity_one_step_hs": 0.00281079658117187,
+      "thermal_steps": 32,
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 44.12645690329373,
+        "source_s": 67.35546482913196,
+        "stationarity_s": 36.79498500004411,
+        "thermal_s": 1614.2802680321038
+      }
+    },
+    "dual_arm_rank": 6,
+    "dual_back_rank": 8,
+    "ensemble": "canonical one-hole Gibbs",
+    "guide_rank": 8,
+    "guide_samples": 4,
+    "hopping_meV": -90.0,
+    "hostname": "cpu1-64",
+    "installed_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "jax_version": "0.12.1",
+    "local_modes_per_site": [
+      [
+        26.0,
+        21.58,
+        12
+      ],
+      [
+        124.0,
+        32.24,
+        5
+      ],
+      [
+        167.0,
+        56.78,
+        5
+      ],
+      [
+        198.0,
+        73.26,
+        5
+      ]
+    ],
+    "locked_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "machine": "x86_64",
+    "mode_columns": [
+      "energy_meV",
+      "coupling_meV",
+      "fock_levels"
+    ],
+    "modes_per_bond": [
+      [
+        6.199209921660013,
+        13.817485977282418,
+        40
+      ]
+    ],
+    "observability": "none",
+    "peak_rss_MiB": 1876.46875,
+    "periodic": true,
+    "precision": "float64/complex128",
+    "propagation_backend": "NumPy/SciPy on host; weighted balanced cuts call JAX",
+    "python": "3.12.13",
+    "readout": "direct",
+    "reference": "10.1038/s41467-021-24520-y",
+    "revision": "90b32c6",
+    "sample_au": 50.0,
+    "scores": {
+      "C0_absolute_error_over_reference_C0": 0.000146758182932767,
+      "all_figure1_cm2_Vs": {
+        "Holstein": 67.10202060711,
+        "Holstein_Peierls": 5.851910467313,
+        "Matthiessen": 5.012409289665,
+        "Peierls": 5.417054227104
+      },
+      "computed_C0_real_ratio_to_reference": 0.9998532418170673,
+      "figure1_cm2_Vs": 5.851910467313,
+      "final_max_normalized_trace_drift": 8.42411789850973e-33,
+      "final_max_relative_norm_drift": 1.9235567118247587e-05,
+      "matched_time_points": 2,
+      "max_imag_error_over_C0": 0.0006097718671634546,
+      "max_real_error_over_C0": 0.0002130491183552625,
+      "max_real_intermediate_trace_rank_above_cap": 0,
+      "max_real_relative_discarded_squared_norm": 3.315389355673788e-06,
+      "real_rank_limited_arm_blocks": 836,
+      "real_rank_limited_backbone_blocks": 1872,
+      "reference_C0_over_R2_au": 2.622820571817e-05,
+      "rms_complex_error_over_C0": 0.00046837464762393356,
+      "rms_imag_error_over_C0": 0.0004311738222480614,
+      "rms_real_error_over_C0": 0.00018293153239625222,
+      "total_source_time_points": 41
+    },
+    "sites": 21,
+    "slurm_job": "14244594",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-90b32c6/tnbt",
+    "spacing_angstrom": 7.2,
+    "step_au": 25.0,
+    "t_max_au": 50.0,
+    "temperature_K": 300.0,
+    "thermal_arm_rank": 16,
+    "thermal_back_rank": 24,
+    "thermal_steps": 32,
+    "x64": true
+  },
+  "li21-thermal-source16-24": {
+    "arithmetic_cost_scope": "JAX operations only when enabled; wall time includes host operations",
+    "arm_rank": 16,
+    "back_rank": 24,
+    "backend": "cpu",
+    "case": "li2021-mixed",
+    "checkpoint_every": 25,
+    "checkpoint_name": "li21-thermal-source16-24.checkpoint.npz",
+    "cost": {
+      "wall_s": 657.0546587370336
+    },
+    "cpus_per_task": "1",
+    "current_components": false,
+    "deltaV_meV": 40,
+    "device": "cpu",
+    "device_peak_bytes_in_use": null,
+    "diagnostics": {
+      "arm_rank": 16,
+      "back_rank": 24,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm",
+        "largest_intermediate_trace_rank_above_cap"
+      ],
+      "dual_arm_rank": 6,
+      "dual_back_rank": 8,
+      "final_arm_width": {
+        "total": 16
+      },
+      "final_backbone_sector_width": {
+        "total": 24
+      },
+      "forward_horizon_fs": 1.2094421632932,
+      "forward_updates": 2,
+      "guide_horizon_fs": 0.0,
+      "guide_rank": 8,
+      "guide_samples": 4,
+      "guide_updates": 0.0,
+      "norm_drift": {
+        "total": -2.2046212710957747e-06
+      },
+      "normalized_hilbert_trace_drift": {
+        "total": 4.6258933583203064e-33
+      },
+      "observability": "none",
+      "physical_lag_steps": 2,
+      "readout": "direct",
+      "real_cut_audit": {
+        "total": {
+          "arm": [
+            836,
+            2.0607900726668448e-10,
+            0
+          ],
+          "backbone": [
+            1872,
+            3.0322856168811005e-07,
+            0
+          ]
+        }
+      },
+      "step_fs": 0.6047210816466,
+      "steps": 2,
+      "thermal_arm_rank": 10,
+      "thermal_back_rank": 16,
+      "thermal_cut_audit": {
+        "arm": [
+          6300,
+          3.079532326079817e-10,
+          0
+        ],
+        "backbone": [
+          14083,
+          5.081555432415577e-08,
+          0
+        ]
+      },
+      "thermal_energy_mev": 593.7182153210443,
+      "thermal_energy_parts_mev": {
+        "electronic": -145.49582422694243,
+        "holstein": -82.98123971665399,
+        "peierls": -70.32969652997383,
+        "phonon": 892.5249757946145
+      },
+      "thermal_last_step_energy_mev": 612.7878181893277,
+      "thermal_stationarity_one_step_hs": 0.0024431162461989006,
+      "thermal_steps": 32,
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 223.3754247110337,
+        "source_s": 12.923193031921983,
+        "stationarity_s": 95.7469540387392,
+        "thermal_s": 323.5860978011042
+      }
+    },
+    "dual_arm_rank": 6,
+    "dual_back_rank": 8,
+    "ensemble": "canonical one-hole Gibbs",
+    "guide_rank": 8,
+    "guide_samples": 4,
+    "hopping_meV": -90.0,
+    "hostname": "cpu1-64",
+    "installed_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "jax_version": "0.12.1",
+    "local_modes_per_site": [
+      [
+        26.0,
+        21.58,
+        12
+      ],
+      [
+        124.0,
+        32.24,
+        5
+      ],
+      [
+        167.0,
+        56.78,
+        5
+      ],
+      [
+        198.0,
+        73.26,
+        5
+      ]
+    ],
+    "locked_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "machine": "x86_64",
+    "mode_columns": [
+      "energy_meV",
+      "coupling_meV",
+      "fock_levels"
+    ],
+    "modes_per_bond": [
+      [
+        6.199209921660013,
+        13.817485977282418,
+        40
+      ]
+    ],
+    "observability": "none",
+    "peak_rss_MiB": 926.88671875,
+    "periodic": true,
+    "precision": "float64/complex128",
+    "propagation_backend": "NumPy/SciPy on host; weighted balanced cuts call JAX",
+    "python": "3.12.13",
+    "readout": "direct",
+    "reference": "10.1038/s41467-021-24520-y",
+    "revision": "90b32c6",
+    "sample_au": 50.0,
+    "scores": {
+      "C0_absolute_error_over_reference_C0": 0.00013476052129284452,
+      "all_figure1_cm2_Vs": {
+        "Holstein": 67.10202060711,
+        "Holstein_Peierls": 5.851910467313,
+        "Matthiessen": 5.012409289665,
+        "Peierls": 5.417054227104
+      },
+      "computed_C0_real_ratio_to_reference": 0.9998652394787072,
+      "figure1_cm2_Vs": 5.851910467313,
+      "final_max_normalized_trace_drift": 4.6258933583203064e-33,
+      "final_max_relative_norm_drift": 2.2046212710957747e-06,
+      "matched_time_points": 2,
+      "max_imag_error_over_C0": 0.0006214031591519788,
+      "max_real_error_over_C0": 0.00022021724582490528,
+      "max_real_intermediate_trace_rank_above_cap": 0,
+      "max_real_relative_discarded_squared_norm": 3.0322856168811005e-07,
+      "real_rank_limited_arm_blocks": 836,
+      "real_rank_limited_backbone_blocks": 1872,
+      "reference_C0_over_R2_au": 2.622820571817e-05,
+      "rms_complex_error_over_C0": 0.00047581399709439257,
+      "rms_imag_error_over_C0": 0.00043939838768710765,
+      "rms_real_error_over_C0": 0.00018255962513357923,
+      "total_source_time_points": 41
+    },
+    "sites": 21,
+    "slurm_job": "14244594",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-90b32c6/tnbt",
+    "spacing_angstrom": 7.2,
+    "step_au": 25.0,
+    "t_max_au": 50.0,
+    "temperature_K": 300.0,
+    "thermal_arm_rank": 10,
+    "thermal_back_rank": 16,
+    "thermal_steps": 32,
+    "x64": true
+  },
+  "li21-thermal-therm64": {
+    "arithmetic_cost_scope": "JAX operations only when enabled; wall time includes host operations",
+    "arm_rank": 10,
+    "back_rank": 16,
+    "backend": "cpu",
+    "case": "li2021-mixed",
+    "checkpoint_every": 25,
+    "checkpoint_name": "li21-thermal-therm64.checkpoint.npz",
+    "cost": {
+      "wall_s": 748.4707738142461
+    },
+    "cpus_per_task": "1",
+    "current_components": false,
+    "deltaV_meV": 40,
+    "device": "cpu",
+    "device_peak_bytes_in_use": null,
+    "diagnostics": {
+      "arm_rank": 10,
+      "back_rank": 16,
+      "cut_audit_fields": [
+        "rank_limited_blocks",
+        "largest_relative_discarded_squared_norm",
+        "largest_intermediate_trace_rank_above_cap"
+      ],
+      "dual_arm_rank": 6,
+      "dual_back_rank": 8,
+      "final_arm_width": {
+        "total": 10
+      },
+      "final_backbone_sector_width": {
+        "total": 16
+      },
+      "forward_horizon_fs": 1.2094421632932,
+      "forward_updates": 2,
+      "guide_horizon_fs": 0.0,
+      "guide_rank": 8,
+      "guide_samples": 4,
+      "guide_updates": 0.0,
+      "norm_drift": {
+        "total": -1.7995911379187213e-05
+      },
+      "normalized_hilbert_trace_drift": {
+        "total": 6.687027458479588e-33
+      },
+      "observability": "none",
+      "physical_lag_steps": 2,
+      "readout": "direct",
+      "real_cut_audit": {
+        "total": {
+          "arm": [
+            836,
+            1.9570070732288645e-08,
+            0
+          ],
+          "backbone": [
+            1872,
+            3.237946755937471e-06,
+            0
+          ]
+        }
+      },
+      "step_fs": 0.6047210816466,
+      "steps": 2,
+      "thermal_arm_rank": 10,
+      "thermal_back_rank": 16,
+      "thermal_cut_audit": {
+        "arm": [
+          12988,
+          7.03450407522731e-11,
+          0
+        ],
+        "backbone": [
+          29037,
+          1.3735726391907272e-08,
+          0
+        ]
+      },
+      "thermal_energy_mev": 593.7018281474508,
+      "thermal_energy_parts_mev": {
+        "electronic": -145.548632954505,
+        "holstein": -82.87513755900608,
+        "peierls": -70.3210556822995,
+        "phonon": 892.4466543432615
+      },
+      "thermal_last_step_energy_mev": 603.1326825419308,
+      "thermal_stationarity_one_step_hs": 0.0018933333144968236,
+      "thermal_steps": 64,
+      "timings": {
+        "guide_fit_s": 0.0,
+        "guide_propagation_s": 0.0,
+        "realtime_s": 43.43607990629971,
+        "source_s": 12.742690091952682,
+        "stationarity_s": 21.944918755441904,
+        "thermal_s": 669.423930676654
+      }
+    },
+    "dual_arm_rank": 6,
+    "dual_back_rank": 8,
+    "ensemble": "canonical one-hole Gibbs",
+    "guide_rank": 8,
+    "guide_samples": 4,
+    "hopping_meV": -90.0,
+    "hostname": "cpu1-64",
+    "installed_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "jax_version": "0.12.1",
+    "local_modes_per_site": [
+      [
+        26.0,
+        21.58,
+        12
+      ],
+      [
+        124.0,
+        32.24,
+        5
+      ],
+      [
+        167.0,
+        56.78,
+        5
+      ],
+      [
+        198.0,
+        73.26,
+        5
+      ]
+    ],
+    "locked_versions": {
+      "jax": "0.12.1",
+      "jaxlib": "0.12.1",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1"
+    },
+    "machine": "x86_64",
+    "mode_columns": [
+      "energy_meV",
+      "coupling_meV",
+      "fock_levels"
+    ],
+    "modes_per_bond": [
+      [
+        6.199209921660013,
+        13.817485977282418,
+        40
+      ]
+    ],
+    "observability": "none",
+    "peak_rss_MiB": 638.8046875,
+    "periodic": true,
+    "precision": "float64/complex128",
+    "propagation_backend": "NumPy/SciPy on host; weighted balanced cuts call JAX",
+    "python": "3.12.13",
+    "readout": "direct",
+    "reference": "10.1038/s41467-021-24520-y",
+    "revision": "90b32c6",
+    "sample_au": 50.0,
+    "scores": {
+      "C0_absolute_error_over_reference_C0": 0.0009085688584317748,
+      "all_figure1_cm2_Vs": {
+        "Holstein": 67.10202060711,
+        "Holstein_Peierls": 5.851910467313,
+        "Matthiessen": 5.012409289665,
+        "Peierls": 5.417054227104
+      },
+      "computed_C0_real_ratio_to_reference": 0.9990914311415682,
+      "figure1_cm2_Vs": 5.851910467313,
+      "final_max_normalized_trace_drift": 6.687027458479588e-33,
+      "final_max_relative_norm_drift": 1.7995911379187213e-05,
+      "matched_time_points": 2,
+      "max_imag_error_over_C0": 0.0011459710367665132,
+      "max_real_error_over_C0": 0.0009085688584317748,
+      "max_real_intermediate_trace_rank_above_cap": 0,
+      "max_real_relative_discarded_squared_norm": 3.237946755937471e-06,
+      "real_rank_limited_arm_blocks": 836,
+      "real_rank_limited_backbone_blocks": 1872,
+      "reference_C0_over_R2_au": 2.622820571817e-05,
+      "rms_complex_error_over_C0": 0.001052986633087374,
+      "rms_imag_error_over_C0": 0.0008103238911409799,
+      "rms_real_error_over_C0": 0.0006724254909704312,
+      "total_source_time_points": 41
+    },
+    "sites": 21,
+    "slurm_job": "14244594",
+    "solver_path": "/hpc2hdd/home/hzhou361/autoresearch/tnbt-rubrene/benchmarks/rubrene/runs/src-90b32c6/tnbt",
+    "spacing_angstrom": 7.2,
+    "step_au": 25.0,
+    "t_max_au": 50.0,
+    "temperature_K": 300.0,
+    "thermal_arm_rank": 10,
+    "thermal_back_rank": 16,
+    "thermal_steps": 64,
+    "x64": true
+  }
+}

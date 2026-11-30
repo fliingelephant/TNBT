@@ -4,6 +4,8 @@ Use the nine-mode equilibrium Holstein chain of Li, Ren and Shuai to test intram
 
 ## Running the benchmark
 
+The current numerical report includes the measured curves, signed Kubo integrals, localized populations, independent exact checks and convergence diagnostics. [Results](RESULTS.md)
+
 Run the modules from the worktree root with the dependencies in the project lock file. All calculations use float64 and complex128. These commands select the primary 300 K models. Rank and cutoff arguments specify a numerical resolution. Compare successive resolutions before interpreting a mobility.
 
 ~~~sh
@@ -14,6 +16,8 @@ python -m benchmarks.rubrene.exact --case author-peierls --levels 2 --times-fs 0
 ~~~
 
 Use the same output and restart paths to resume a run. The equilibrium file contains both components of the unsymmetrized current and the running Kubo integral. The localized file contains site probabilities, both second-moment estimators and the 50 fs secants. Each file records the model, numerical controls, reference and compute environment in its JSON metadata. Compare two refinements with `python -m benchmarks.rubrene.compare coarse.npz fine.npz`.
+
+To reproduce the portable tables, pass completed measurement files and their SPA score files to `python -m benchmarks.rubrene.export --directory benchmarks/rubrene/results`. The output identifies each run by filename. The equilibrium tables split its trapezoidal Kubo integral into positive and negative sampled contributions. The localized table gives the earliest radius at each time whose exact outside-probability bound falls below $10^{-9}$, when that radius lies inside the chain. Matplotlib renders the figures with `python -m benchmarks.rubrene.plot localized MEASUREMENT.npz --output spreading.pdf` or `python -m benchmarks.rubrene.plot equilibrium MIXED.npz PEIERLS.npz --output current.pdf`.
 
 The equilibrium calculation propagates the normalized Gibbs square root in imaginary time. Its direct readout propagates the current source to the requested time. Its symmetric readout uses time reversal to contract amplitudes at half that lag. Both include phonon-assisted hopping in the current. The `--components` option saves the four electronic and phonon-assisted pairs. The exact oracle constructs the Hamiltonian independently in the occupation basis. [Equilibrium implementation](../../tnbt/transport.py) · [Independent oracle](exact.py)
 

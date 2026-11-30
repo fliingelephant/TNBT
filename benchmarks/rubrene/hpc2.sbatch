@@ -30,6 +30,6 @@ mkdir -p "$JAX_COMPILATION_CACHE_DIR" "$TMPDIR"
 printf 'job=%s node=%s device=%s cores=%s source=%s\n' "$SLURM_JOB_ID" "$(hostname)" "$JAX_PLATFORMS" "$threads" "$PYTHONPATH"
 if [[ ${1:-} == --multi-prog ]]; then
     export PATH="$(dirname "${TNBT_PYTHON:?}"):$PATH"
-    exec srun --label --cpu-bind=cores --multi-prog "$2"
+    exec srun --label --cpus-per-task="$threads" --cpu-bind=verbose,cores --multi-prog "$2"
 fi
-exec srun --cpu-bind=cores "${TNBT_PYTHON:-python}" -m "$@"
+exec srun --cpus-per-task="$threads" --cpu-bind=verbose,cores "${TNBT_PYTHON:-python}" -m "$@"

@@ -12,15 +12,10 @@ from jax import lax
 from tnbt import bath as bath_mod, bt
 from tnbt.basis import normalized_maps
 from tnbt.evolve import tdvp
-from tnbt.tn import arm as arm_ops, comb
-
-_LOCAL_MPO_TRANS = {
-    (0, 0): ((0, 0), (1, 1), (2, 2), (3, 3)),
-    (1, 1): ((0, 0), (1, 1), (2, 2), (3, 3), (0, 3)),
-    (1, 0): ((0, 2), (1, 3)),
-    (0, 1): ((0, 1), (2, 3)),
-}
-_MPO_CHANNELS = tuple(sorted(set().union(*_LOCAL_MPO_TRANS.values())))
+from tnbt.evolve.tdvp import _grow_cbe
+from tnbt.tn import arm as arm_ops, comb, sector_sweep
+from tnbt.tn.comb import bond_storage as _bond_storage
+from tnbt.tn.sector_electronic import _electronic_expm, _LOCAL_MPO_TRANS, _MPO_CHANNELS
 
 
 def _extent(size):
@@ -230,23 +225,16 @@ def _sector_split(root, weights=None, spaces=None, identity=None, *, right, cap=
         rows = blocks[0].shape[2 if right else 0]
         cols = sum(map(math.prod, pieces))
         side = None if spaces is None else spaces.get(q)
-        width = _extent(cols) if cols > max(rows, budget) and not (side and side.certain) else cols
         counts = None if side is None else tuple(side.parents[k[1-axis]] for k in keys)
         pinned = identity is not None and q[0] == q[1]
-        full = cap >= rows + int(pinned)
-        height = _extent(rows) if (cap < rows or full) and _extent(rows) + int(pinned) < cols else rows
+        height, width, kernel_cap, live_width = comb.sector_cut_shape(
+            rows, cols, cap, budget, pinned, (side.certain, side.static_size) if side is not None else None)
         occ = tuple(k[1][0] - k[0][0] if k[1-axis][0] == k[1-axis][1] else -1 for k in keys) if pinned else ()
         matrix, mask, trace = _pack_sector(blocks, counts, None if side is None else side.arm,
             identity if pinned else None, q[0] if pinned else 0, right=right, shape=(height, width), occupations=occ)
         weight = None if weights is None or q not in weights else _embed(weights[q], (width,))
         if side is not None:
             side = comb.PhysicalSide(side.count, None, None, side.certain, side.static_size)
-        keep = min(cap, rows + int(pinned), width)
-        # A zero-padded row adds no state direction. A complete physical side can
-        # still carry more directions than the incoming state matrix has rows.
-        kernel_cap = height + int(pinned) if full and height != rows else keep
-        physical_width = min(side.static_size or budget, width) if side is not None else 0
-        live_width = physical_width if side and side.certain else max(keep, physical_width)
         left, basis = _sector_frame(matrix, mask, trace, weight, cols, side, cap=kernel_cap, budget=budget if side else 0)
         bond[q], parts = _unpack_sector(left, basis, right=right, rows=rows, pieces=pieces,
                                        storage=storage, live_width=live_width)
@@ -312,14 +300,6 @@ def ensure_sectors(roots):
 def arm_widths(roots):
     """Physical row dimensions of the fixed arm maps at an electronic step."""
     return tuple(next(iter(site.values())).shape[-2] for site in roots)
-
-
-@lru_cache(maxsize=128)
-def _bond_storage(widths, sector, cap):
-    """Static bond capacities, bounded by both physical sides in each reachable charge."""
-    left = comb._side_layout(widths, sector, cap, 1, False, False)[1]
-    right = comb._side_layout(widths[::-1], sector, cap, 1, False, True)[1]
-    return tuple(int(min(cap, max(min(a[q], b[q]) for q in a))) for a, b in zip(left, reversed(right)))
 
 
 @lru_cache(maxsize=None)
@@ -651,30 +631,6 @@ def _local_action(state, lk, lb, mpo, rk, rb, *, use_ket, use_bra):
     return packed, (onsite, groups)
 
 
-@partial(jax.jit, static_argnames=('krylov_dim', 'conserve'))
-def _electronic_expm(action, state, dt, krylov_dim, conserve):
-    """Apply the allowed MPO transitions. Zero extensions of the blocks remain zero."""
-    onsite, groups = action
-    def matvec(x):
-        result = jnp.zeros_like(x) if onsite is None else onsite[:, None, None, None] * x
-        for (kind, _), (src, dst, a, b) in groups.items():
-            v = x[src]
-            if kind == 'both':
-                tmp = jnp.einsum('txwy,tyib->txwib', a, v)
-                out = jnp.einsum('txwib,tzwb->txiz', tmp, b)
-            elif kind == 'right':
-                out = jnp.einsum('txib,tzb->txiz', v, a)
-            else:
-                out = jnp.einsum('txy,tyib->txib', a, v)
-            result = result.at[dst].add(out)
-        return result
-
-    if conserve:
-        # Every Krylov increment lies in the range of the unmodified commutator.
-        return state + tdvp.lanczos_hermitian_expm(matvec, matvec(state), dt, krylov_dim, integrate=True)
-    return tdvp.lanczos_hermitian_expm(matvec, state, dt, krylov_dim)
-
-
 @partial(jax.jit, static_argnames=('shapes',))
 def _electronic_blocks(packed, shapes):
     return tuple(packed[i, :s[0], :s[1] if len(s) == 3 else 1, :s[-1]].reshape(s)
@@ -921,59 +877,6 @@ def _pack_cbe(iso, left, right, wl, wr, lk, lb, rk, rb, counts, physical_rows, m
     return frame, d * mask[:,:,None], l * mask[:,None,:,None], r, free, any_free
 
 
-@partial(jax.jit, static_argnames=('capacity', 'count', 'samples'))
-def _grow_cbe(frame, direct, left, right, free, any_free, streams, capacity, count, samples):
-    """Sketch C = [D, L₁R₁, ...] and score each retained vector against that exact C."""
-    if count == 0:
-        return frame
-
-    def admit(q, d, ls, rs, stream):
-        groups, rows, _ = ls.shape
-        cols = rs.shape[-1]
-        full = d.shape[1] + groups * cols
-        live = jnp.concatenate((jnp.any(d != 0, axis=0),
-                                (jnp.any(rs != 0, axis=1) & jnp.any(ls != 0, axis=(1, 2))[:, None]).ravel()))
-        # Disjoint columns of the Gaussian stream give each channel its own test
-        # block. Storage-only zeros consume no physical random coordinate.
-        indices = jnp.maximum(jnp.cumsum(live) - 1, 0)
-        omega = tdvp.sketch_from(stream, (full, samples), q.dtype, indices)
-        omega_hop = omega[d.shape[1]:].reshape(groups, cols, samples)
-        y = d @ omega[:d.shape[1]] + jnp.einsum('gmi,gik->mk', ls, rs @ omega_hop)
-        for _ in range(2):
-            y -= q @ (q.conj().T @ y)
-        u, _ = bt.qr(y)
-        h = u.conj().T
-        for _ in range(2):
-            h -= (h @ q) @ q.conj().T
-        reduced = jnp.einsum('kgi,gin->kgn', jnp.einsum('km,gmi->kgi', h, ls), rs)
-        small = jnp.concatenate((h @ d, reduced.reshape(h.shape[0], groups * cols)), axis=1)
-        vectors, singular = bt.leading_left(small, count)
-        extra = u @ vectors
-        extra -= q @ (q.conj().T @ extra)
-        extra, _ = bt.qr(extra)
-        active_rows = jnp.any(d != 0, axis=1) | jnp.any(ls != 0, axis=(0, 2)) | jnp.any(q != 0, axis=1)
-        dimension = jnp.maximum(active_rows.sum(), live.sum())
-        if groups:
-            # A rounding perturbation in L R also accumulates over its shared
-            # index. Rows/columns inserted solely for storage contribute no terms.
-            inner = jnp.any(ls != 0, axis=1) & jnp.any(rs != 0, axis=2)
-            dimension = jnp.maximum(dimension, jnp.max(inner.sum(axis=1)))
-        eps = jnp.finfo(q.dtype).eps * dimension
-        lnorm = jax.vmap(lambda a: bt.unit_norm(a.ravel())[1])(ls)
-        rnorm = jax.vmap(lambda a: bt.unit_norm(a.ravel())[1])(rs)
-        bounds = (eps * lnorm) * rnorm
-        if d.shape[1]:
-            bounds = jnp.append(bounds, eps * bt.unit_norm(d.ravel())[1])
-        extra *= singular > bt.unit_norm(bounds)[1]
-        rank = jnp.count_nonzero(jnp.any(q != 0, axis=0))
-        return tdvp.fill_trial(q, extra, rank, capacity)
-
-    def enrich():
-        filled = jax.vmap(admit)(frame, direct, left, right, streams)
-        return jnp.where(free[:, None, None], filled, frame)
-    return lax.cond(any_free, enrich, lambda: frame)
-
-
 @partial(jax.jit, static_argnames=('charges', 'all_charges', 'reverse', 'capacity', 'exterior'))
 def _unpack_cbe(iso, bond, frame, *, charges, all_charges, reverse, capacity, exterior):
     """Place the admitted columns in their original physical charge blocks."""
@@ -1186,10 +1089,17 @@ def _sector_sweep(sector, cap, k_exp, krylov_dim, batched, outer_axes, conserve,
 
 
 def apply_tdvp(roots, mpo, duration_fs, center, cap=16, *, probes, k_exp=2, krylov_dim=6,
-               back_bundle=None, arm_transfers=None, batched=False, spaces=None, outer_axes=(), identities=None):
+               back_bundle=None, arm_transfers=None, batched=False, spaces=None, outer_axes=(), identities=None,
+               prepared=None):
     """Advance the electronic sector with the physical site, bond and expansion projectors."""
     n = len(roots)
     sector = next(iter(roots[-1]))[1]
+    if batched and jax.default_backend() == 'cpu':
+        if prepared is None:
+            prepared = sector_sweep.prepare(mpo, probes, back_bundle, sector=sector)
+        return sector_sweep.apply(roots, mpo, duration_fs, center, cap, probes=probes, k_exp=k_exp,
+                                  krylov_dim=krylov_dim, spaces=spaces, identities=identities,
+                                  overlaps=arm_transfers, prepared=prepared)
     widths = arm_widths(roots)
     retained = _bond_storage(widths, sector, cap)
     trial = _bond_storage(widths, sector, cap + k_exp) if k_exp else retained
@@ -1584,10 +1494,16 @@ def _stream_panel(roots, arms, prep, n_steps, step_fs, *, save_steps, arm_rank=1
         weights = jnp.asarray(_identity_weights(len(roots), sector[0]), dtype=pullbacks[0][0].real.dtype)
     cuts = _identity_cuts([v for v, _ in pullbacks], weights) if pullbacks is not None else None
 
-    def admit(r, identity):
-        return canonicalize(ensure_sectors(r), storage=storage, arm_dims=physical if storage else None,
-                            identities=identity)
-    admit = jax.vmap(admit, in_axes=(0, 0)) if batched else admit
+    cpu_panel = batched and jax.default_backend() == 'cpu'
+    if cpu_panel:
+        def admit(r, identity):
+            return sector_sweep.canonicalize(jax.vmap(ensure_sectors)(r), identity, sector=sector,
+                                             storage=storage, arm_dims=physical if storage else None)
+    else:
+        def admit(r, identity):
+            return canonicalize(ensure_sectors(r), storage=storage, arm_dims=physical if storage else None,
+                                identities=identity)
+        admit = jax.vmap(admit, in_axes=(0, 0)) if batched else admit
     roots = mapped(admit, (0, 0))(roots, cuts)
     probes = (_bond_probes(roots, arms, prep['mpo'], back_rank, k_exp)
               if n_steps and k_exp and len(roots) > 1 else None)
@@ -1602,13 +1518,21 @@ def _stream_panel(roots, arms, prep, n_steps, step_fs, *, save_steps, arm_rank=1
         roots, arms, pullbacks, transfers = jax.tree.map(jnp.asarray, carry)
         cuts = _identity_cuts([v for v, _ in pullbacks], weights) if pullbacks is not None else None
 
-    def electronic(r, mpo, spaces, identities, guide, overlaps, duration, center):
+    prepared = None
+    if n_steps and cpu_panel:
+        pack = partial(sector_sweep.prepare, sector=sector)
+        prepared = mapped(pack, (prep['mpo_axes'], None, 0))(prep['mpo'], probes, backbone)
+
+    def electronic(r, mpo, spaces, identities, guide, overlaps, prepared, duration, center):
         return apply_tdvp(r, mpo=mpo, duration_fs=duration, center=center, cap=back_rank, probes=probes, k_exp=k_exp,
                           krylov_dim=krylov_dim, back_bundle=guide, arm_transfers=overlaps, batched=batched,
-                          spaces=spaces, outer_axes=outer_axes, identities=identities)
+                          spaces=spaces, outer_axes=outer_axes, identities=identities, prepared=prepared)
 
-    advance_electronic = mapped(electronic, (0, prep['mpo_axes'], 0, 0, 0, 0, None, None))
+    advance_electronic = mapped(electronic, (0, prep['mpo_axes'], 0, 0, 0, 0, 0, None, None))
     geometry = mapped(_physical_plan(physical, sector, back_rank, batched), (0,)) if k_exp and n_steps else None
+
+    back_width = max(storage, default=1)
+    arm_width = max(physical)
 
     def advance_arms(r, a, rows, overlaps, guides):
         r, a = list(r), list(a)
@@ -1616,7 +1540,11 @@ def _stream_panel(roots, arms, prep, n_steps, step_fs, *, save_steps, arm_rank=1
         overlaps = list(overlaps) if overlaps is not None else None
         live, prefix = True, None
         for s, count in enumerate(prep['mode_counts']):
-            if s:
+            if s and cpu_panel:
+                r[s-1], r[s] = sector_sweep.shift_right(
+                    r[s-1], r[s], prefix, sector=sector, storage=storage[s],
+                    capacity=back_width, arm=arm_width)
+            elif s:
                 shift = _kernel(shift_right, batched, (0, 0, None, 0), storage=storage[s])
                 r[s-1], r[s] = shift(r[s-1], r[s], None, prefix)
             if count:
@@ -1640,14 +1568,14 @@ def _stream_panel(roots, arms, prep, n_steps, step_fs, *, save_steps, arm_rank=1
     if not start and resume is None and 0 in save_steps:
         yield 0, (roots, arms), (0, (roots, arms, pullbacks, transfers))
     for step in range(start + 1, n_steps + 1):
-        roots = advance_electronic(roots, prep['mpo'], spaces, cuts, backbone, transfers,
+        roots = advance_electronic(roots, prep['mpo'], spaces, cuts, backbone, transfers, prepared,
                                    dt / 2 if step == 1 else dt, center)
         roots, arms, pullbacks, transfers = advance_bath(roots, arms, pullbacks, transfers, bundles)
         cuts = _identity_cuts([v for v, _ in pullbacks], weights) if pullbacks is not None else None
         spaces = geometry(arms) if geometry is not None else None
         center = len(roots)-1
         if step in save_steps:
-            closed = advance_electronic(roots, prep['mpo'], spaces, cuts, backbone, transfers, dt / 2, center)
+            closed = advance_electronic(roots, prep['mpo'], spaces, cuts, backbone, transfers, prepared, dt / 2, center)
             yield step, (closed, arms), (step, (roots, arms, pullbacks, transfers))
 
 

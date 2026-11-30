@@ -7,6 +7,15 @@ from tnbt.checkpoint import OpticalCheckpoint
 from tnbt.material import FrenkelMaterial
 
 
+def test_ground_evolution_accepts_an_arm_with_one_live_coordinate():
+    h = np.diag([20., 10., -30.]) + np.diag([40., 50.], 1) + np.diag([40., 50.], -1)
+    bath = dict(freq=[160.], rate=[20.], hr=[.15], temp=[77.])
+    material = FrenkelMaterial(h, bath, 2., degree=2, k_exp=1)
+    ground = material.boundary()
+    evolved = material.evolve(ground, [1], (2, 1))[1]
+    np.testing.assert_allclose(material.inner(material.boundary(adjoint=True), evolved), 1., atol=2e-14)
+
+
 def test_checkpoint_fingerprint_identifies_the_prepared_gates_after_input_mutation():
     bath = dict(freq=[150.], rate=[40.], hr=np.array([.1]), temp=[77.])
     first = FrenkelMaterial(np.eye(2), bath, 4., degree=2)

@@ -204,6 +204,69 @@ def fill_trial(padded, addition, active, capacity):
     return jnp.where(index < 0, padded, jnp.where(valid, selected, 0))
 
 
+@partial(jax.jit, static_argnames=('capacity', 'count', 'samples'))
+def _grow_cbe(frame, direct, left, right, free, any_free, streams, capacity, count, samples, *, extent=None):
+    """Sketch C = [D, L₁R₁, ...] and score each retained vector against that exact C."""
+    if count == 0:
+        return frame
+
+    def admit(q, d, ls, rs, stream):
+        groups, rows, _ = ls.shape
+        cols = rs.shape[-1]
+        full = d.shape[1] + groups * cols
+        live = jnp.concatenate((jnp.any(d != 0, axis=0),
+                                (jnp.any(rs != 0, axis=1) & jnp.any(ls != 0, axis=(1, 2))[:, None]).ravel()))
+        # Disjoint columns of the Gaussian stream give each channel its own test
+        # block. Storage-only zeros consume no physical random coordinate.
+        indices = jnp.maximum(jnp.cumsum(live) - 1, 0)
+        if extent is None:
+            omega = sketch_from(stream, (full, samples), q.dtype, indices)
+        else:
+            # The packed storage has a fixed sketch shape. The physical cut
+            # still addresses its Gaussian stream with its own logical stride.
+            columns = jnp.arange(samples)
+            omega = jnp.where(columns < extent[1], stream[indices[:, None] * extent[1] + columns], 0).astype(q.dtype)
+        omega_hop = omega[d.shape[1]:].reshape(groups, cols, samples)
+        y = d @ omega[:d.shape[1]] + jnp.einsum('gmi,gik->mk', ls, rs @ omega_hop)
+        for _ in range(2):
+            y -= q @ (q.conj().T @ y)
+        u, _ = bt.qr(y)
+        if extent is not None:
+            u *= jnp.arange(u.shape[1]) < extent[1]
+        h = u.conj().T
+        for _ in range(2):
+            h -= (h @ q) @ q.conj().T
+        reduced = jnp.einsum('kgi,gin->kgn', jnp.einsum('km,gmi->kgi', h, ls), rs)
+        small = jnp.concatenate((h @ d, reduced.reshape(h.shape[0], groups * cols)), axis=1)
+        vectors, singular = bt.leading_left(small, count)
+        extra = u @ vectors
+        extra -= q @ (q.conj().T @ extra)
+        extra, _ = bt.qr(extra)
+        active_rows = jnp.any(d != 0, axis=1) | jnp.any(ls != 0, axis=(0, 2)) | jnp.any(q != 0, axis=1)
+        dimension = jnp.maximum(active_rows.sum(), live.sum())
+        if groups:
+            # A rounding perturbation in L R also accumulates over its shared
+            # index. Rows/columns inserted solely for storage contribute no terms.
+            inner = jnp.any(ls != 0, axis=1) & jnp.any(rs != 0, axis=2)
+            dimension = jnp.maximum(dimension, jnp.max(inner.sum(axis=1)))
+        eps = jnp.finfo(q.dtype).eps * dimension
+        lnorm = jax.vmap(lambda a: bt.unit_norm(a.ravel())[1])(ls)
+        rnorm = jax.vmap(lambda a: bt.unit_norm(a.ravel())[1])(rs)
+        bounds = (eps * lnorm) * rnorm
+        if d.shape[1]:
+            bounds = jnp.append(bounds, eps * bt.unit_norm(d.ravel())[1])
+        extra *= singular > bt.unit_norm(bounds)[1]
+        if extent is not None:
+            extra *= jnp.arange(extra.shape[1]) < extent[0]
+        rank = jnp.count_nonzero(jnp.any(q != 0, axis=0))
+        return fill_trial(q, extra, rank, capacity)
+
+    def enrich():
+        filled = jax.vmap(admit)(frame, direct, left, right, streams)
+        return jnp.where(free[:, None, None], filled, frame)
+    return lax.cond(any_free, enrich, lambda: frame)
+
+
 def expand_frame(q, bond, generator, capacity, sample, *, batch_needs=None):
     """Fill free trial directions from the projected generator, up to capacity.
 

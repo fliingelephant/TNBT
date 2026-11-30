@@ -1,0 +1,305 @@
+"""Physical electronic bond cuts on fixed-capacity charge blocks."""
+from functools import lru_cache
+import math
+from typing import NamedTuple
+
+import jax
+from jax import lax
+import jax.numpy as jnp
+import numpy as np
+
+from tnbt import bt
+from tnbt.evolve import tdvp
+from tnbt.tn.sector_electronic import charge_edges, electronic_plan
+
+
+class CutSide(NamedTuple):
+    edges: object         # physical edge membership at this site
+    left: object          # incoming storage extent per charge
+    right: object         # outgoing storage extent per charge
+    arm_width: object     # physical width of the root
+    count: object         # size of the physical side, saturated at budget + 1
+    parents: object       # sizes of the physical parent sectors
+    arm_mask: object      # supported coordinates of the canonical bath arm
+    identity: object      # [charge, local occupation, bath coordinate], or None
+    budget: object
+
+
+@lru_cache(maxsize=None)
+def _cut_indices(sector, right):
+    charges, edges = charge_edges(sector)
+    axis = int(right)
+    groups = [[i for i, edge in enumerate(edges) if edge[axis] == q] for q in charges]
+    slots = max(map(len, groups))
+    take = np.full((len(charges), slots), len(edges), np.int32)
+    slot = np.zeros(len(edges), np.int32)
+    for i, ids in enumerate(groups):
+        take[i, :len(ids)] = ids
+        slot[ids] = np.arange(len(ids))
+    group = np.array([charges.index(e[axis]) for e in edges], np.int32)
+    parent = np.array([charges.index(e[1-axis]) for e in edges], np.int32)
+    occupation = np.array([r[0]-l[0] if p[0] == p[1] else -1
+                           for (l, r), p in zip(edges, (e[1-axis] for e in edges))], np.int32)
+    return take, group, parent, slot, occupation
+
+
+def _cut_frame(matrix, mask, trace, pinned, weight, weight_rows, height, width, allocated, columns, count,
+               budget, cap):
+    """Select a frame in the live matrix. Padding cannot consume a physical direction."""
+    bond, n = matrix.shape
+    limit = min(bond, n) if cap == math.inf else min(cap, bond, n)
+    tolerance = jnp.maximum(height, columns) * jnp.finfo(matrix.dtype).eps * bt.unit_norm(matrix.ravel())[1]
+
+    def full_side(_):
+        size = min(bond, n)
+        priority = jnp.where(mask, n - jnp.arange(n, dtype=jnp.int32), 0)
+        values, indices = lax.top_k(priority, size)
+        live = (values > 0) & (jnp.arange(size) < budget)
+        c = matrix[:, indices] * live
+        q = jax.nn.one_hot(indices, n, dtype=matrix.dtype) * live[:, None]
+        if trace is not None:
+            def rotate():
+                v, norm = bt.unit_norm(q @ trace)
+                v = v.at[0].add(norm == 0)
+                h = bt.TraceFrame.from_unit(v)
+                return h.apply(c).at[:, 0].set(c @ v), h.apply(q.conj().T).conj().T.at[0].set(v.conj() @ q)
+            c, q = lax.cond(pinned, rotate, lambda: (c, q))
+        return bt._pad_cut_factors(c, q, bond)
+
+    def cut(_):
+        def solve(m, w, pin):
+            k = limit - pin
+            if k == 0 or m.shape[1] == 0:
+                return m[:, :0], m[:0]
+            extent = jnp.maximum(height, columns - pin)
+
+            def factor(sensor):
+                # At full row capacity the reference uses pivoted QR (plain) or
+                # column equilibration (guided). Its decision uses logical shape.
+                def split(rank):
+                    c, q, live = bt._supported_split(m, rank, sensor, tolerance, extent=extent,
+                                                      weight_rows=weight_rows)
+                    c, q = c[:, :k], q[:k]
+                    if sensor is not None:
+                        # A fully supported short column frame is the coordinate
+                        # identity in the physical solver even when its storage
+                        # adds zero columns. Keep that exact gauge.
+                        exact_columns = (allocated >= width) & (height >= width-pin) & (live >= width-pin)
+                        axes = jnp.arange(q.shape[0])
+                        c = jnp.where(exact_columns, m[:, :q.shape[0]], c)
+                        q = jnp.where(exact_columns,
+                                      jax.nn.one_hot(axes, m.shape[1], dtype=m.dtype) *
+                                      (axes < width-pin)[:, None], q)
+                    return c, q
+
+                if k >= min(m.shape):
+                    return split(k)
+                return lax.cond(allocated - pin >= jnp.minimum(height, width - pin),
+                                lambda: split(min(m.shape)), lambda: split(k))
+
+            if w is None:
+                return factor(None)
+            return lax.cond(weight_rows > 0, lambda: factor(w), lambda: factor(None))
+
+        def free(_):
+            return bt._pad_cut_factors(*solve(matrix, weight, 0), bond)
+
+        if trace is None:
+            return free(None)
+
+        def protect(_):
+            v, _ = bt.unit_norm(trace)
+            rotation = bt.TraceFrame.from_unit(v)
+            m = rotation.apply(matrix).at[:, 0].set(matrix @ v)
+            w = None if weight is None else rotation.apply(weight)[:, 1:]
+            c, q = solve(m[:, 1:], w, 1)
+            c = jnp.concatenate((m[:, :1], c), axis=1)
+            q = jnp.pad(q, ((1, 0), (1, 0))).at[0, 0].set(1)
+            q = rotation.apply(q, inverse=True).at[0].set(v.conj())
+            return bt._pad_cut_factors(c, q, bond)
+
+        return lax.cond(jnp.any(trace != 0), protect, free, operand=None)
+
+    def absent(_):
+        return jnp.zeros((bond, bond), matrix.dtype), jnp.zeros((bond, n), matrix.dtype)
+
+    factor = cut if count is None else lambda _: lax.cond(count <= budget, full_side, cut, operand=None)
+    return lax.cond((height == 0) | (columns == 0), absent, factor, operand=None)
+
+
+def split(root, side, weight=None, *, indices, sector, right, cap):
+    """Factor each charge in compact physical column order and restore the directed site blocks."""
+    _, _, parents, _, occ = _cut_indices(sector, right)
+    edges, bond, arm, _ = root.shape
+    gather = jnp.asarray(indices.gather)
+    # Each address identifies an (edge, oscillator, exterior bond) coordinate.
+    # An out-of-bounds address denotes zero storage on both maps.
+    edge = jnp.minimum(gather // (arm * bond), edges - 1)
+    physical = (gather // bond) % arm
+    exterior = gather % bond
+    live = gather < edges * arm * bond
+    inner = side.right if right else side.left
+    oriented = root.transpose(3, 0, 2, 1).conj() if right else root.transpose(1, 0, 2, 3)
+    matrix = jnp.take(oriented.reshape(bond, -1), gather, axis=1, mode='fill', fill_value=0).swapaxes(0, 1)
+    matrix = jnp.where(jnp.arange(bond)[None, :, None] < inner[:, None, None], matrix, 0)
+    mask = (None if side.count is None else
+            live & (exterior < side.parents[jnp.asarray(parents)[edge]]) & side.arm_mask[physical])
+    ncharges = gather.shape[0]
+    trace = None
+    pinned = jnp.zeros(ncharges, dtype=bool)
+    if side.identity is not None:
+        pinned = jnp.asarray([k == b for k, b in charge_edges(sector)[0]])
+        occupation = jnp.asarray(occ)[edge]
+        row = side.identity[jnp.arange(ncharges)[:, None], jnp.maximum(0, occupation), physical]
+        trace = jnp.where(live & pinned[:, None] & (exterior == 0) & (occupation >= 0), row, 0)
+    w = None
+    weight_rows = jnp.zeros(ncharges, dtype=jnp.int32)
+    if weight is not None:
+        values, weight_rows = weight
+        measured = values.transpose(1, 0, 2, 3).reshape(values.shape[1], -1)
+        w = jnp.take(measured, gather, axis=1, mode='fill', fill_value=0).swapaxes(0, 1)
+
+    dtype = jnp.result_type(matrix, *jax.tree.leaves((trace, w)))
+    matrix, trace, w = jax.tree.map(lambda x: x.astype(dtype), (matrix, trace, w))
+    factors, basis = lax.map(lambda x: _cut_frame(*x, side.budget, cap),
+                             (matrix, mask, trace, pinned, w, weight_rows, *indices.frame_shape,
+                              indices.columns, side.count))
+    basis = basis.swapaxes(0, 1).reshape(bond, -1)
+    restored = jnp.take(basis, indices.scatter, axis=1, mode='fill', fill_value=0)
+    if right:
+        return restored.transpose(1, 3, 2, 0).conj(), factors.conj().swapaxes(-1, -2)
+    return restored.transpose(1, 0, 2, 3), factors
+
+
+def cbe_extent(left_shapes, right_shapes, wl_shapes, wr_shapes, el_shapes, er_shapes,
+               charges, capacity, *, sector, reverse):
+    """Physical shape of the generator sketch, before any storage padding.
+
+    Every internal MPO channel fixes the source charge given its target.
+    Count the generator's direct blocks and the shared rows/columns of the
+    hopping factors. The resulting sample count fixes the original RNG stride.
+    """
+    if not charges:
+        return 0, 0
+    all_charges, edges = charge_edges(sector)
+    plan = electronic_plan(sector)
+    if reverse:
+        def flip(q):
+            return tuple(n-v for n, v in zip(sector, q))
+        left_shapes, right_shapes = ({(flip(r), flip(p)): v[::-1] for (p, r), v in site.items()}
+                                    for site in (right_shapes, left_shapes))
+        wl_shapes, wr_shapes = ({(3-r, 3-l): v[::-1] for (l, r), v in op.items()}
+                                for op in (wr_shapes, wl_shapes))
+        el_shapes, er_shapes = (tuple({(3-m, flip(q), flip(p)): v for (m, q, p), v in e.items()}
+                                      if e else {} for e in pair) for pair in (er_shapes, el_shapes))
+    direct = dict.fromkeys(charges, 0)
+    groups = dict.fromkeys(charges, 0)
+    max_columns = 0
+    for leg, paths in enumerate(plan.legs):
+        if not sector[leg]:
+            continue
+        inputs, outputs = {}, {}
+        # Tables contain physical target/source edges, not stored coordinates.
+        for kind, table in enumerate((paths.starts, *paths.site[1:])):
+            for dst, src, _, _, m in table.T:
+                ml, mr = ((0, m) if kind == 0 else (m, 3) if kind == 1 else (m, m))
+                p, q = edges[dst]
+                u, v = edges[src]
+                if (q in direct and (p, q) in left_shapes and (u, v) in left_shapes and
+                    (ml, mr) in wl_shapes and (ml == 0 or (ml, p, u) in el_shapes[leg])):
+                    inputs[q, mr] = wl_shapes[ml, mr][1] * left_shapes[u, v][2]
+                if (p in direct and ml in (1, 2) and (u, v) in right_shapes and
+                    (ml, mr) in wr_shapes and (mr == 3 or (mr, q, v) in er_shapes[leg])):
+                    _, arm, outer = right_shapes[u, v]
+                    n = outer if mr == 3 else er_shapes[leg][mr, q, v][0]
+                    outputs.setdefault((p, ml), {})[q] = arm * n
+        for (q, m), n in inputs.items():
+            if m == 3:
+                direct[q] += n
+            elif (q, m) in outputs:
+                groups[q] += 1
+                max_columns = max(max_columns, sum(outputs[q, m].values()))
+    rows = max(sum(l*d for (p, r), (l, d, _) in left_shapes.items() if r == q) for q in charges)
+    columns = max(direct.values()) + max(groups.values()) * max_columns
+    rank = min(capacity, rows, columns)
+    return rank, min(columns, rank + tdvp._CBE_OVERSAMPLE)
+
+
+def _factors(left, right, wl, wr, el, er, plan, parents, children):
+    """Stack C = [D, L₂R₂, L₁R₁, ...] in charge and Gaussian-stream order."""
+    e, b, a, _ = left.shape
+    h = wl.shape[-1]
+    direct, prefixes, suffixes = [], [], []
+    for leg, (le, re) in enumerate(zip(el, er)):
+        if le is None:
+            continue
+        w, v = (wl.conj(), wr.conj()) if leg else (wl, wr)
+        paths = plan.legs[leg]
+        prefix = jnp.zeros((4, e, b, a, h, b), left.dtype)
+        suffix = jnp.zeros((4, e, h, b, a, b), right.dtype)
+        dst, src, _, _, m = paths.starts
+        terms = jnp.einsum('txib,th->txihb', left[src], w[0, m, 0])
+        prefix = prefix.at[m, dst].add(terms)
+        dst, src, ql, _, m = paths.site[1]
+        tensors = jnp.einsum('txhy,th,tyib->txib', le[m, ql], w[m, 3, :, 0], left[src])
+        prefix = prefix.at[3, dst, :, :, 0].add(tensors)
+        closed = jnp.einsum('th,tbiz->thbiz', v[m, 3, :, 0], right[src])
+        suffix = suffix.at[m, dst].add(closed)
+        dst, src, ql, qr, m = paths.site[2]
+        passed = jnp.einsum('txhy,thv,tyib->txivb', le[m, ql], w[m, m], left[src])
+        prefix = prefix.at[m, dst].add(passed)
+        passed = jnp.einsum('thv,tzvu,tbiu->thbiz', v[m, m], re[m, qr], right[src])
+        suffix = suffix.at[m, dst].add(passed)
+        # Parents/children are lexicographic. For fixed q the source charge
+        # of channel 2 precedes q, and the source of channel 1 follows q.
+        per_leg = jnp.take(prefix[3, :, :, :, 0], parents, axis=0, mode='fill', fill_value=0)
+        direct.append(per_leg.reshape(len(parents), -1, b))
+        for m in (2, 1):
+            p = jnp.take(prefix[m], parents, axis=0, mode='fill', fill_value=0)
+            s = jnp.take(suffix[m], children, axis=0, mode='fill', fill_value=0)
+            prefixes.append(p.reshape(len(parents), -1, h*b))
+            suffixes.append(s.transpose(0, 2, 3, 1, 4, 5).reshape(len(children), h*b, -1))
+    return jnp.concatenate(direct, axis=-1), jnp.stack(prefixes, axis=1), jnp.stack(suffixes, axis=1)
+
+
+def expand(iso, bond, left, right, wl, wr, el, er, side, probes, extent, *,
+           sector, reverse, capacity):
+    """Admit supported generator directions in a fixed, directed charge frame."""
+    if not any(sector) or probes.shape[-1] == 0:
+        return iso, bond
+    plan = electronic_plan(sector)
+    # Reverse charge index is Q-1-i in the rectangular lexicographic lattice.
+    if reverse:
+        left, right = (r[plan.mirror].swapaxes(1, 3) for r in (right, left))
+        iso = iso[plan.mirror].swapaxes(1, 3)
+        wl, wr = (w[::-1, ::-1].transpose(1, 0, 3, 2) for w in (wr, wl))
+        el, er = (tuple(None if e is None else e[::-1, ::-1] for e in pair) for pair in (er, el))
+        edges, outer, counts = side.edges[plan.mirror], side.right[::-1], side.count[::-1]
+    else:
+        edges, outer, counts = side.edges, side.left, side.count
+    parents, group, parent, slots, _ = _cut_indices(sector, True)
+    children = _cut_indices(sector, False)[0]
+    _, b, a, _ = iso.shape
+    parents_safe = np.minimum(parents, len(iso)-1)
+    allowed = (parents < len(iso)) & edges[parents_safe]
+    outer = outer[parent[parents_safe]]
+    mask = (allowed[:, :, None, None] &
+            (jnp.arange(b)[None, None, :, None] < outer[:, :, None, None]) &
+            (jnp.arange(a) < side.arm_width)[None, None, None, :]).reshape(len(parents), -1)
+    frame = jnp.take(iso, parents, axis=0, mode='fill', fill_value=0).reshape(len(parents), -1, b)
+    free = ((jnp.count_nonzero(jnp.any(frame != 0, axis=1), axis=1) < jnp.minimum(capacity, mask.sum(axis=1))) &
+            (counts > side.budget) & jnp.any(probes != 0, axis=1))
+
+    def enrich(_):
+        direct, lhs, rhs = _factors(left, right, wl, wr, el, er, plan, parents, children)
+        count = min(capacity, frame.shape[1], direct.shape[-1] + lhs.shape[1]*rhs.shape[-1])
+        samples = min(count + tdvp._CBE_OVERSAMPLE, direct.shape[-1] + lhs.shape[1]*rhs.shape[-1])
+        return tdvp._grow_cbe(frame, direct * mask[:, :, None], lhs * mask[:, None, :, None], rhs,
+                         free, True, probes, capacity, count, samples, extent=extent)
+
+    result = lax.cond(bt._all_lanes(~jnp.any(free) | (extent[0] == 0)), lambda _: frame, enrich, None)
+    result = jnp.where(mask[:, :, None], result, 0)
+    q = result.reshape(len(parents), parents.shape[1], b, a, b)[group, slots]
+    if reverse:
+        q = q[plan.mirror].swapaxes(1, 3)
+    return q, bond

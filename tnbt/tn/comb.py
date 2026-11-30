@@ -60,6 +60,28 @@ def _side_layout(widths, total, cap, local_dim, masked, reverse):
     return tuple(cuts), tuple(fixed), tuple(variable)
 
 
+@lru_cache(maxsize=128)
+def bond_storage(widths, sector, cap):
+    """Static bond capacities, bounded by both physical sides in each reachable charge."""
+    left = _side_layout(widths, sector, cap, 1, False, False)[1]
+    right = _side_layout(widths[::-1], sector, cap, 1, False, True)[1]
+    return tuple(int(min(cap, max(min(a[q], b[q]) for q in a))) for a, b in zip(left, reversed(right)))
+
+
+def sector_cut_shape(rows, columns, cap, budget, pinned, side):
+    """Numerical matrix shape, solver rank and output width for one charge cut."""
+    certain, size = side if side is not None else (False, 0)
+    width = (1 << (columns - 1).bit_length()
+             if columns > max(rows, budget) and not certain else columns)
+    full = cap >= rows + pinned
+    rounded = 1 << (rows - 1).bit_length() if rows else 0
+    height = rounded if (cap < rows or full) and rounded + pinned < columns else rows
+    keep = min(cap, rows + pinned, width)
+    solver_rank = height + pinned if full and height != rows else keep
+    physical_width = min(size or budget, width) if side is not None else 0
+    return height, width, solver_rank, physical_width if certain else max(keep, physical_width)
+
+
 @partial(jax.jit, static_argnames=('requests', 'cap', 'local_dim'))
 def _support_counts(masks, requests, cap, local_dim):
     """Sizes of all variable cut sectors from one saturated prefix product."""

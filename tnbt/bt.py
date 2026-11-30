@@ -160,11 +160,12 @@ def _pad_cut_factors(left, basis, cap):
     return jnp.pad(left, ((0, 0), (0, pad_k))), jnp.pad(basis, ((0, pad_k), (0, 0)))
 
 
-def _action_tolerance(matrix, weight, extent=None):
+def _action_tolerance(matrix, weight, extent=None, *, weight_rows=None):
     # Bound each dot product in its own measured channel. Leading scales
     # in columns that the channel cannot see do not enter this bound.
     bound = jnp.abs(weight) @ jnp.abs(matrix).T
-    dimension = max(*matrix.shape, weight.shape[0]) if extent is None else jnp.maximum(extent, weight.shape[0])
+    rows = weight.shape[0] if weight_rows is None else weight_rows
+    dimension = jnp.maximum(max(matrix.shape) if extent is None else extent, rows)
     return dimension * jnp.finfo(matrix.dtype).eps * unit_norm(bound)[1]
 
 
@@ -274,7 +275,8 @@ class TraceFrame(NamedTuple):
         return phase * rows.at[:, ::stride].add(-change)
 
 
-def _supported_split(matrix, cap, weight, threshold, *, measured_state=None, column_scale=None, extent=None):
+def _supported_split(matrix, cap, weight, threshold, *, measured_state=None, column_scale=None, extent=None,
+                     weight_rows=None):
     """Return state factors on numerical row support and its physical rank."""
     k = min(*matrix.shape, cap)
     if k == 0:
@@ -294,7 +296,7 @@ def _supported_split(matrix, cap, weight, threshold, *, measured_state=None, col
         keep = strength > threshold
     else:
         source = matrix if measured_state is None else measured_state
-        action_tol = _action_tolerance(source, weight, extent)
+        action_tol = _action_tolerance(source, weight, extent, weight_rows=weight_rows)
         if truncated:
             frame = _weighted_frame(matrix, weight, k, action_tol)
         else:

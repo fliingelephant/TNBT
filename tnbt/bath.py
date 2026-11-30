@@ -4,6 +4,7 @@ Every bath representation produces local mode operators plus a `LocalMetric`
 so BT handles Bargmann, orthonormal IdTr Fock, Wigner-Hermite, paired Brownian,
 and coupled bosonic MPOs identically.
 """
+from dataclasses import dataclass
 from functools import lru_cache, partial
 import math
 
@@ -18,6 +19,92 @@ from tnbt.basis import LocalMetric, evaluation_rows, dual_map, normalized_maps, 
 CM_TO_RAD_FS = 1.8836515661233488e-4
 KB_CM_PER_K = 0.6950348
 _BATH_KEYS = ('freq', 'rate', 'hr', 'temp')
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True, eq=False)
+class RationalBath:
+    """Site-local Gaussian correlation C(t) = Σ residues[j] exp(exponents[j] t), t ≥ 0.
+
+    C(−t) = C(t)*. Exponents have units fs⁻¹ and residues fs⁻². A real white-noise residual
+    Δ in fs⁻¹ denotes 2Δδ(t) and adds −Δ[n,[n,ρ]] to the site generator.
+    Each site has an independent bath. Its Bargmann auxiliaries start in
+    the vacuum and the zeroth hierarchy tier evaluates the physical trace.
+    """
+
+    exponents: object
+    residues: object
+    residual: float = 0.
+
+    @classmethod
+    def brownian_pade(cls, temperature_k, pade_order, *, drude=(), brownian=()):
+        """Thermal Drude (λ,γ) and Brownian (λ,ω₀,γ) spectral densities in cm⁻¹.
+
+        J_D(z)=2λγz/(z²+γ²), J_BO(z)=2λω₀²γz/[(ω₀²−z²)²+γ²z²].
+        Use the [P−1/P] Bose approximant at every damped pole, including
+        its P shared thermal residues. Undamped lines use their exact Bose
+        occupations. Increase P to converge the band of interest. A multiple
+        pole needs a polynomial-times-exponential realization.
+        """
+        if not isinstance(pade_order, (int, np.integer)) or pade_order < 0:
+            raise ValueError('Padé order must be a nonnegative integer.')
+        if not np.isfinite(temperature_k) or temperature_k <= 0:
+            raise ValueError('A thermal Padé expansion requires positive temperature.')
+        kt = KB_CM_PER_K * temperature_k
+        p = pade_order
+        if p:
+            # Positive eigenpairs of the symmetric Bose continued fraction (Hu et al., 2010).
+            odd = np.arange(3, 4*p, 2)
+            off = 1 / np.sqrt(odd * (odd + 2))
+            val, vec = np.linalg.eigh(np.diag(off, 1) + np.diag(off, -1))
+            xi = 2 / val[-p:][::-1]
+            eta = xi**2 * vec[0, -p:][::-1]**2 / 12
+        else:
+            xi = eta = np.empty(0)
+        nu = kt * xi
+        thermal = np.zeros_like(nu)
+        rates, coeffs = [], []
+
+        def bose(z):
+            x = z / kt
+            return .5 + 1/x + np.sum(2 * eta * x / (x*x + xi*xi))
+
+        for lam, gamma in drude:
+            if not (np.isfinite([lam, gamma]).all() and lam >= 0 and gamma > 0):
+                raise ValueError('Drude components need finite λ ≥ 0 and γ > 0.')
+            if np.any(nu == gamma):
+                raise ValueError('A Drude decay coincides with a thermal pole.')
+            rates.append(-gamma)
+            coeffs.append(-2j * lam * gamma * bose(-1j * gamma))
+            thermal += 4 * lam * gamma * kt * eta * nu / ((nu-gamma) * (nu+gamma))
+        for lam, omega, gamma in brownian:
+            if not (np.isfinite([lam, omega, gamma]).all() and lam >= 0 and omega > 0 and gamma >= 0):
+                raise ValueError('Brownian components need finite λ,γ ≥ 0 and ω₀ > 0.')
+            if gamma == 0:
+                occupation = np.exp(-omega / kt) / -np.expm1(-omega / kt)
+                rates.extend((-1j * omega, 1j * omega))
+                coeffs.extend((lam*omega*(1 + occupation), lam*omega*occupation))
+                continue
+            half = gamma / 2
+            if omega == half:
+                raise ValueError('A critically damped Brownian term has a double pole.')
+            if omega > half:
+                oscillation = np.sqrt((omega-half)*(omega+half))
+                pair = (-half-1j*oscillation, -half+1j*oscillation)
+            else:
+                split = np.sqrt((half-omega)*(half+omega))
+                oscillation = 1j*split
+                pair = (-omega**2 / (half+split), -half-split)
+            if any(np.any(nu == -rate) for rate in pair):
+                raise ValueError('A Brownian decay coincides with a thermal pole.')
+            rates.extend(pair)
+            amplitude = lam * omega**2 / oscillation
+            coeffs.extend((amplitude * bose(1j*pair[0]), -amplitude * bose(1j*pair[1])))
+            denominator = (omega**2+nu**2-gamma*nu) * (omega**2+nu**2+gamma*nu)
+            thermal -= 4 * kt * eta * lam * omega**2 * gamma * nu / denominator
+        rates.extend(-nu)
+        coeffs.extend(thermal)
+        return cls(CM_TO_RAD_FS * np.asarray(rates), CM_TO_RAD_FS**2 * np.asarray(coeffs))
 
 
 def normalize_bath(bath, n_sites):
@@ -80,9 +167,8 @@ def integrals(frequency, damping, duration):
 
 @partial(jax.jit, static_argnames=('degree',))
 def coherent_coefficients(displacement, scalar, degree=6):
-    """Bargmann coherent-state vector in total-degree order, length `(D+1)(D+2)/2`."""
-    states = tuple((x, total - x) for total in range(degree + 1) for x in range(total + 1))
-    powers = jnp.ones((1, 2), dtype=displacement.dtype)
+    """One- or two-coordinate Bargmann coherent state in total-degree order."""
+    powers = jnp.ones((1, displacement.size), dtype=displacement.dtype)
     if degree:
         def advance(value, divisor):
             value = value * displacement / divisor
@@ -90,28 +176,30 @@ def coherent_coefficients(displacement, scalar, degree=6):
 
         _, following = lax.scan(advance, powers[0], jnp.sqrt(jnp.arange(1, degree + 1, dtype=powers.real.dtype)))
         powers = jnp.concatenate((powers, following))
-    x, y = zip(*states)
+    if displacement.size == 1:
+        return scalar * powers[:, 0]
+    x, y = zip(*((x, total - x) for total in range(degree + 1) for x in range(total + 1)))
     return scalar * powers[jnp.asarray(x), 0] * powers[jnp.asarray(y), 1]
 
 
 @partial(jax.jit, static_argnames=('degree',))
 def polynomial_map(transport, displacement, query, scalar_exponent, degree=6):
     """Exact infinite-Gaussian interval map projected onto degree-D Bargmann polynomials."""
-    states = tuple((x, total - x) for total in range(degree + 1) for x in range(total + 1))
+    states = (tuple((n,) for n in range(degree + 1)) if displacement.size == 1 else
+              tuple((x, total - x) for total in range(degree + 1) for x in range(total + 1)))
     positions = {state: index for index, state in enumerate(states)}
     dimension = len(states)
     first = coherent_coefficients(displacement, jnp.exp(scalar_exponent), degree)
     matrix = jnp.zeros((dimension, dimension), dtype=jnp.result_type(first, transport, query)).at[:, 0].set(first)
     if degree:
-        predecessors = jnp.asarray([[positions.get((x - 1, y), 0) for x, y in states],
-                                    [positions.get((x, y - 1), 0) for x, y in states]])
+        predecessors = np.array([[positions.get(state[:i] + (state[i] - 1,) + state[i+1:], 0)
+                                  for state in states] for i in range(displacement.size)])
         weights = jnp.sqrt(jnp.asarray(states, dtype=matrix.real.dtype).T)
-        parents, axes, occupations = [], [], []
-        for x, y in states[1:]:
-            axis = 0 if x else 1
-            parents.append(positions[x - 1, y] if x else positions[x, y - 1])
-            axes.append(axis)
-            occupations.append(x if x else y)
+        axes = np.argmax(np.asarray(states[1:]) > 0, axis=1)
+        columns = np.arange(1, dimension)
+        parents = predecessors[axes, columns]
+        occupations = np.asarray(states)[columns, axes]
+        predecessors = jnp.asarray(predecessors)
 
         def advance(matrix, data):
             column, parent, axis, divisor = data
@@ -530,14 +618,17 @@ def step_gates(
 # 5. Paired Brownian / rational Bargmann-HEOM local gates
 # ---------------------------------------------------------------------------
 
-@partial(jax.jit, static_argnames=('degree', 'adjoint', 'hyperbolic'))
+@partial(jax.jit, static_argnames=('degree', 'adjoint', 'hyperbolic', 'single_axis'))
 def brownian_pair_gate(freq, damp, a, b, c, d_cos, dt, degree=6,
-                       eig_vals=(0.0, 1.0), adjoint=False, hyperbolic=False):
-    """Exact 1-mode 2D Bargmann-HEOM gate `(4, d, d)` for conjugate/overdamped/real poles."""
+                       eig_vals=(0.0, 1.0), adjoint=False, hyperbolic=False, *, single_axis=False):
+    """Projected Gaussian interval map. A lone real pole needs only one hierarchy index."""
     dtype = jnp.result_type(freq, damp, a, b, c, d_cos, 0.)
     freq, damp, dt = jnp.asarray(freq, dtype), jnp.asarray(damp, dtype), jnp.asarray(dt, dtype)
     s0, s1 = eig_vals
-    if hyperbolic:
+    if single_axis:
+        transport, first, second = (v.reshape(1, 1) for v in _exp_phi12(-0.5 * damp, dt))
+        amplitude = jnp.abs(a)
+    elif hyperbolic:
         # The two eigenvectors are (1, ±1)/sqrt(2).
         poles = jnp.stack((-0.5 * damp + freq, -0.5 * damp - freq))
         values = jnp.stack(_exp_phi12(poles, dt))
@@ -552,9 +643,9 @@ def brownian_pair_gate(freq, damp, a, b, c, d_cos, dt, degree=6,
     sign = -1. if hyperbolic else 1.
     gates = []
     for q, (sk, sb) in [(0, (s0, s0)), (1, (s0, s1)), (2, (s1, s0)), (3, (s1, s1))]:
-        ar = jnp.array([1j * scale * (sb - sk), 0.])
+        ar = jnp.array([1j * scale * (sb - sk), 0.])[:transport.shape[0]]
         br = jnp.array([-1j * a * (sk - sb) + d_cos * (sk + sb),
-                        sign * (1j * b * (sk - sb) + c * (sk + sb))]) / divisor
+                        sign * (1j * b * (sk - sb) + c * (sk + sb))])[:transport.shape[0]] / divisor
         if q in (0, 3):
             br, ar = br.real, ar.real
         disp = first @ br
@@ -568,43 +659,137 @@ def brownian_pair_gate(freq, damp, a, b, c, d_cos, dt, degree=6,
     return jnp.stack(gates)
 
 
-def pair_complex_poles(lams, weights, tol=1e-2):
-    """Pair complex-conjugate poles `(lam, lam^*)` into physical real 2D modes."""
+def pair_complex_poles(lams, weights):
+    """Realize a finite exponential correlation without moving any pole.
+
+    An exact conjugate pair shares a two-coordinate real transport. A missing
+    partner carries zero residue. Equal exponents add before pairing.
+    """
     lams, weights = np.asarray(lams), np.asarray(weights)
-    used = [False] * len(lams)
+    if lams.ndim != 1 or weights.shape != lams.shape:
+        raise ValueError('Rational exponents and residues must be equal-length vectors.')
+    if not (np.isfinite(lams).all() and np.isfinite(weights).all()) or np.any(lams.real > 0):
+        raise ValueError('Rational exponents and residues must be finite with Re(exponent) ≤ 0.')
+    residues = {}
+    for lam, weight in zip(lams, weights):
+        residues[lam] = residues.get(lam, 0) + weight
     modes = []
-    for i in range(len(lams)):
-        if used[i]:
+    for lam in tuple(residues):
+        if lam not in residues:
             continue
-        best_j = -1
-        for j in range(i + 1, len(lams)):
-            if not used[j] and abs(lams[j] - np.conj(lams[i])) < tol * max(abs(lams[i]), 1e-3):
-                best_j = j
-                break
-        if best_j >= 0:
-            used[i] = used[best_j] = True
-            p_neg, p_pos = (i, best_j) if lams[i].imag <= 0 else (best_j, i)
-            freq = -0.5 * (lams[p_neg].imag - lams[p_pos].imag)
-            damp = -(lams[p_neg].real + lams[p_pos].real)
-            wp, wm = weights[p_neg], weights[p_pos]
-            modes.append((freq, damp, (wp + wm).real, (wp - wm).imag, (wp - wm).real, (wp + wm).imag))
+        if lam.imag == 0:
+            w = residues.pop(lam)
+            if w != 0:
+                modes.append((0., -2 * lam.real, w.real, 0., 0., w.imag))
         else:
-            used[i] = True
-            if abs(lams[i].imag) < tol * max(abs(lams[i].real), 1e-3):
-                modes.append((0.0, -2.0 * lams[i].real, weights[i].real, 0.0, 0.0, weights[i].imag))
-            else:
-                modes.append((-lams[i].imag, -2.0 * lams[i].real, weights[i].real, weights[i].imag,
-                              weights[i].real, weights[i].imag))
+            positive = complex(lam.real, abs(lam.imag))
+            wp, wm = residues.pop(positive.conjugate(), 0j), residues.pop(positive, 0j)
+            if wp != 0 or wm != 0:
+                modes.append((positive.imag, -2 * lam.real, (wp + wm).real, (wp - wm).imag,
+                              (wp - wm).real, (wp + wm).imag))
     return modes
 
 
-def paired_rational_gates(lams, weights, dt, degrees, eig_vals=(0.0, 1.0), adjoint=False, tol=1e-2):
+def paired_rational_gates(lams, weights, dt, degrees, eig_vals=(0.0, 1.0), adjoint=False):
     """Build uncoupled Bargmann-HEOM mode gates for any Hurwitz rational BCF."""
-    modes = pair_complex_poles(lams, weights, tol=tol)
+    modes = pair_complex_poles(lams, weights)
     degs = [int(degrees)] * len(modes) if isinstance(degrees, (int, np.integer)) else [int(d) for d in degrees]
     if len(degs) != len(modes):
         raise ValueError(f'Expected {len(modes)} degrees for {len(modes)} paired modes, got {len(degs)}.')
-    return [brownian_pair_gate(*md, dt, degree=d, eig_vals=eig_vals, adjoint=adjoint) for md, d in zip(modes, degs)], modes
+    gates = [brownian_pair_gate(*md, dt, degree=d, eig_vals=eig_vals, adjoint=adjoint, single_axis=md[0] == 0)
+             for md, d in zip(modes, degs)]
+    return gates, modes
+
+
+@partial(jax.jit, static_argnames=('degree', 'single_axis', 'ground'))
+def _rational_intervals(parameters, dt, degree, *, single_axis, ground):
+    def mode(p):
+        if ground:
+            if single_axis:
+                return jnp.diag(jnp.exp(-0.5 * p[1] * dt * jnp.arange(degree + 1, dtype=p.dtype)))
+            transport = integrals(p[0], p[1], dt)[0]
+            zero = jnp.zeros(2, p.dtype)
+            return polynomial_map(transport, zero, zero, jnp.asarray(0., p.dtype), degree)
+        return brownian_pair_gate(*p, dt, degree=degree, single_axis=single_axis)
+    return lax.map(mode, parameters)
+
+
+def compile_local_bath(bath, n_sites, step_fs, degree, basis, *, custom_metric=None):
+    """Compile independent-site interval maps and their physical duals for spectroscopy."""
+    if isinstance(bath, RationalBath):
+        sites = [bath] * n_sites
+    elif isinstance(bath, (list, tuple)):
+        if len(bath) != n_sites:
+            raise ValueError(f'Expected {n_sites} per-site baths, got {len(bath)}.')
+        sites = bath
+    else:
+        raw, shared = normalize_bath(bath, n_sites)
+        sites = raw * n_sites if shared else raw
+
+    # Equal declarations reuse gates. Their dynamical arm tensors remain independent.
+    classes = tuple(map(id, sites))
+    parameters, single_axis, residuals = {}, {}, {}
+    for key, site in zip(classes, sites):
+        if key in parameters:
+            continue
+        if isinstance(site, RationalBath):
+            if basis != 'bargmann':
+                raise ValueError('A rational hierarchy requires the Bargmann basis.')
+            modes = pair_complex_poles(site.exponents, site.residues)
+            dtype = np.result_type(np.asarray(site.exponents).real, np.asarray(site.residues).real, 1.)
+            parameters[key] = jnp.asarray(modes, dtype=dtype).reshape(-1, 6)
+            # Keep a uniform physical leg on each arm. For real-only sites the
+            # second oscillator coordinate stays exactly in its vacuum.
+            single_axis[key] = all(m[0] == 0 for m in modes)
+            if not np.isfinite(site.residual) or site.residual < 0:
+                raise ValueError('A white-noise dephasing residual must be finite and nonnegative.')
+            residuals[key] = site.residual
+        else:
+            raw = normalize_bath(site, 1)[0][0] if site is None or isinstance(site, dict) else site
+            parameters[key] = bath_parameters(raw)
+    metrics = metric(basis, [parameters[k] for k in classes], len(parameters) == 1, degree,
+                     n_sites=n_sites, custom_metric=custom_metric)
+    if custom_metric is not None:
+        for key, lm in zip(classes, metrics):
+            if key in single_axis:
+                for value in (lm.init_vec, lm.trace_vec):
+                    if value is not None and not (np.all(np.asarray(value)[..., 0] == 1) and
+                                                  np.all(np.asarray(value)[..., 1:] == 0)):
+                        raise ValueError('Rational hierarchy initial and trace vectors must be e0.')
+    kernel, _ = gate_fn_for(basis)
+
+    def intervals(duration_fs, ground=False):
+        gates = {}
+        for key, p in parameters.items():
+            if key in single_axis:
+                delta = residuals[key]
+                if not len(p) and delta:
+                    op = jnp.ones((1, 1, 1) if ground else (1, 4, 1, 1), dtype=p.dtype)
+                else:
+                    op = _rational_intervals(p, duration_fs, degree, single_axis=single_axis[key], ground=ground)
+                # A scalar on the coherence branch commutes with every conditional mode gate.
+                gates[key] = op.at[0, 1:3].multiply(jnp.exp(-delta * duration_fs)) if delta and not ground else op
+            elif ground:
+                gates[key] = free_mode_gates(p, duration_fs, degree, basis)
+            else:
+                gates[key] = kernel(p, duration_fs, degree)
+        return tuple(gates[k] for k in classes)
+
+    def duals(gates):
+        bank, values = {}, []
+        for g, lm in zip(gates, metrics):
+            key = (id(g), id(lm.to_ortho), id(lm.from_ortho))
+            if key not in bank:
+                bank[key] = dual_map(g, lm)
+            values.append(bank[key])
+        return tuple(values)
+
+    def free_gates(duration_fs, adjoint=False):
+        values = intervals(duration_fs, ground=True)
+        return {s: g for s, g in enumerate(duals(values) if adjoint else values) if len(g)}
+
+    forward = intervals(step_fs)
+    return forward, duals(forward), metrics, free_gates
 
 
 # ---------------------------------------------------------------------------

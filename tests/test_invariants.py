@@ -1165,10 +1165,8 @@ def test_half_window_stop_tol_coupled_lags_and_canonical_truncation():
     n_z = float(comb_pauli.inner_product_frames(comb_pauli.vacuum_frame([z_site] * 4), comb_pauli.vacuum_frame([z_site] * 4)))
     assert abs(err2 - 0.01 * n_z) < 1e-11
 
-    # 4. `pair_complex_poles` respects `tol` for nearly-real poles
-    modes_tight = bath.pair_complex_poles([complex(-1.0, 5e-3)], [complex(1.0, 0.0)], tol=1e-4)
-    modes_loose = bath.pair_complex_poles([complex(-1.0, 5e-3)], [complex(1.0, 0.0)], tol=1e-2)
-    assert abs(modes_tight[0][0] + 5e-3) < 1e-14 and modes_loose[0][0] == 0.0
+    # A lone nonreal pole retains its exact oscillation frequency.
+    assert bath.pair_complex_poles([-1.0 + 5e-3j], [1.0]) == [(5e-3, 2., 1., 0., -1., 0.)]
 
 
 def test_coupling_graph_tebd_coupled_trace_fock_custom_gates_brownian_and_startup_cbe():

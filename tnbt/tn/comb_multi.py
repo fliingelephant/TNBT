@@ -8,7 +8,7 @@ import numpy as np
 from jax import lax
 
 from tnbt import bath as bath_mod, bt
-from tnbt.basis import dual_map, normalized_maps
+from tnbt.basis import normalized_maps
 from tnbt.evolve import tdvp
 from tnbt.tn import arm as arm_ops, comb
 
@@ -1309,34 +1309,15 @@ def build_observability_from_states(
 
 def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann', *,
                        custom_metric=None, site_energy_shifts=None, dtype=None):
-    n_sites = hamiltonian.shape[0]
-    raw_baths, shared = bath_mod.normalize_bath(bath, n_sites)
-    if isinstance(bath, (list, tuple)):
-        first = {}
-        classes = [first.setdefault(id(site), i) for i, site in enumerate(bath)]
-    else:
-        classes = [0] * n_sites if shared else list(range(n_sites))
-    distinct = {i: bath_mod.bath_parameters(raw_baths[i]) for i in set(classes)}
-    site_params = [distinct[0]] if shared else [distinct[i] for i in classes]
-    mode_counts = [len(distinct[i]) for i in classes]
-    dim = bath_mod.local_dim(basis, degree)
-    site_dims = tuple(tuple(dim for _ in range(m)) for m in mode_counts)
-    mpo = build_mpo(hamiltonian, site_energy_shifts=site_energy_shifts)
-    leg_metrics = bath_mod.metric(
-        basis, site_params, shared, degree, n_sites=n_sites, custom_metric=custom_metric,
+    gf, gb, leg_metrics, free_gates = bath_mod.compile_local_bath(
+        bath, len(hamiltonian), step_fs, degree, basis, custom_metric=custom_metric,
     )
+    mode_counts = [len(g) for g in gf]
+    site_dims = tuple((g.shape[-1],) * len(g) for g in gf)
+    mpo = build_mpo(hamiltonian, site_energy_shifts=site_energy_shifts)
     active_metrics = [m for m, count in zip(leg_metrics, mode_counts) if count]
-    dtype = jnp.result_type(mpo[0][0, 3], *(p for p in site_params if p.size),
+    dtype = jnp.result_type(mpo[0][0, 3], *(g for g in gf if len(g)),
                             *jax.tree.leaves(active_metrics), 0j if dtype is None else dtype)
-    gate, _ = bath_mod.gate_fn_for(basis)
-    native = {i: gate(p, step_fs, degree) for i, p in distinct.items()}
-    gf = [native[i] for i in classes]
-    adjoints = {}
-    for i, lm in zip(classes, leg_metrics):
-        key = (i, id(lm.to_ortho), id(lm.from_ortho))
-        if key not in adjoints:
-            adjoints[key] = dual_map(native[i], lm)
-    gb = [adjoints[i, id(lm.to_ortho), id(lm.from_ortho)] for i, lm in zip(classes, leg_metrics)]
     pair_mats = None if all(lm.is_ortho for lm in leg_metrics) else [lm.to_ortho for lm in leg_metrics]
     log_scales = tuple(lm.log_scale(m) for lm, m in zip(leg_metrics, mode_counts))
     boundaries = tuple(
@@ -1348,15 +1329,10 @@ def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann', *
         tuple('e0' if t is None else t for t in traces)
         for traces in ([m.trace_vec for m in leg_metrics], [m.dual_trace_vec for m in leg_metrics])
     )
-    def free_gates(duration_fs, adjoint=False):
-        free = {i: bath_mod.free_mode_gates(p, duration_fs, degree, basis) for i, p in distinct.items() if len(p)}
-        return {s: dual_map(free[i], leg_metrics[s]) if adjoint else free[i]
-                for s, i in enumerate(classes) if i in free}
-
     return dict(
         free_gates=free_gates, boundaries=boundaries, constraints=constraints, mpo=mpo,
         mpo_axes=jax.tree.map(lambda block: 0 if block.ndim == 3 else None, mpo), gates_fwd=gf, gates_bwd=gb, mode_counts=mode_counts,
-        site_dims=site_dims, site_params=site_params, shared=shared, bath_classes=classes,
+        site_dims=site_dims,
         basis=basis, degree=degree, leg_metrics=leg_metrics,
         pair_mats=pair_mats, log_scales=log_scales,
     )

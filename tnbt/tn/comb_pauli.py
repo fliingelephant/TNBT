@@ -805,8 +805,7 @@ def _tdvp_core(roots, mpo, duration, center, cap, k_exp, krylov_dim, n_substeps,
         iso, bond = split_right(left, exact=exact, full=site[5], budget=cap)
         return iso, absorb_left(bond, right)
 
-    return tuple(tdvp.sweep_1site(
-        roots, duration, center, n_substeps=n_substeps, sites=sites, empty_env=lambda: edge,
+    return tuple(tdvp.make_1site_sweep(
         shift_left_fn=transport_left,
         update_left_env_fn=lambda s, e, r: update_left_env(e, r, s[1]),
         update_right_env_fn=lambda s, e, r: update_right_env(e, r, s[1]),
@@ -816,12 +815,12 @@ def _tdvp_core(roots, mpo, duration, center, cap, k_exp, krylov_dim, n_substeps,
                                   else lambda _, l, r, el, er: split_right(l, exact=exact)),
         return_cut_fn=return_cut,
         absorb_left_fn=absorb_left, absorb_right_fn=absorb_right,
-        init_back_carry_fn=(lambda: edge[:, 0, :]) if weighted else None,
-        prep_weight_fn=(lambda s, carry: _backbone_step_prep(*s[4], carry)) if weighted else None,
+        prep_weight_fn=(lambda s, carry, _: _backbone_step_prep(*s[4], carry)) if weighted else None,
         carry_back_fn=_backbone_carry,
         shift_right_fn=transport_right,
         pre_expand_left_fn=expand_left if expand and not right_trial else None,
-    ))
+    )(roots, duration, center, n_substeps=n_substeps, sites=sites, edge=edge,
+      transfer=edge[:, 0, :] if weighted else None))
 
 
 _apply_tdvp_jit = jax.jit(

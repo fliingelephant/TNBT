@@ -105,6 +105,7 @@ class FrenkelMaterial:
             state, steps, ranks, adjoint=adjoint, guide=guide, batched=batched)}
 
     def stream(self, state, steps, ranks, *, adjoint=False, guide=None, batched=False, resume=None):
+        steps = tuple(steps)
         return comb.stream_state(*state, self.prep, max(steps), self.step_fs, save_steps=steps,
             arm_rank=ranks[0], back_rank=ranks[1], k_exp=self.options['k_exp'], krylov_dim=self.options['krylov_dim'],
             adjoint=adjoint, fut=guide, exact=self.exact, batched=batched,

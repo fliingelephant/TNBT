@@ -328,7 +328,12 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
         interior = ()
         if end:
             local = (tuple(b[:end] for b in blocks), *jax.tree.map(lambda x: x[1:end + 1], weights))
-            state, batch = lax.scan(backward, state, local, reverse=True)
+            sweep = partial(lax.scan, backward, reverse=True)
+            if jax.default_backend() == 'cpu':
+                # LAPACK factors only the selected numerical support in each
+                # lane. Vectorizing the conditions would evaluate unused SVDs.
+                sweep = jax.custom_batching.sequential_vmap(sweep)
+            state, batch = sweep(state, local)
             interior = (batch,)
         state, root = backward(state, (root_blocks, *jax.tree.map(lambda x: x[0], weights)))
         suffix = (jnp.stack(peeled[::-1]),) if peeled else ()

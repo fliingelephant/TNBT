@@ -160,11 +160,12 @@ def _pad_cut_factors(left, basis, cap):
     return jnp.pad(left, ((0, 0), (0, pad_k))), jnp.pad(basis, ((0, pad_k), (0, 0)))
 
 
-def _action_tolerance(matrix, weight):
+def _action_tolerance(matrix, weight, extent=None):
     # Bound each dot product in its own measured channel. Leading scales
     # in columns that the channel cannot see do not enter this bound.
     bound = jnp.abs(weight) @ jnp.abs(matrix).T
-    return max(*matrix.shape, weight.shape[0]) * jnp.finfo(matrix.dtype).eps * unit_norm(bound)[1]
+    dimension = max(*matrix.shape, weight.shape[0]) if extent is None else jnp.maximum(extent, weight.shape[0])
+    return dimension * jnp.finfo(matrix.dtype).eps * unit_norm(bound)[1]
 
 
 def _weighted_frame(active, weight, kept, action_tol=None):
@@ -198,7 +199,15 @@ def _weighted_frame(active, weight, kept, action_tol=None):
         return q_frame
 
     if u_obs.shape[1] >= kept:
-        frame = lax.cond(jnp.sum(obs_mask) >= kept, lambda _: u_obs[:, :kept], _with_null, None)
+        resolved = jnp.sum(obs_mask) >= kept
+        observed = u_obs[:, :kept]
+        if jax.default_backend() == 'gpu':
+            # A lane-wise cond is predicated under vmap. Dispatch a completion
+            # only when at least one lane needs state-norm tie directions.
+            frame = lax.cond(_all_lanes(resolved), lambda _: observed,
+                             lambda _: jnp.where(resolved, observed, _with_null(None)), None)
+        else:
+            frame = lax.cond(resolved, lambda _: observed, _with_null, None)
     else:
         frame = _with_null(None)
     # A nonfinite computed action is an invalid factor, never a null measurement.
@@ -265,7 +274,7 @@ class TraceFrame(NamedTuple):
         return phase * rows.at[:, ::stride].add(-change)
 
 
-def _supported_split(matrix, cap, weight, threshold, *, measured_state=None, column_scale=None):
+def _supported_split(matrix, cap, weight, threshold, *, measured_state=None, column_scale=None, extent=None):
     """Return state factors on numerical row support and its physical rank."""
     k = min(*matrix.shape, cap)
     if k == 0:
@@ -285,7 +294,7 @@ def _supported_split(matrix, cap, weight, threshold, *, measured_state=None, col
         keep = strength > threshold
     else:
         source = matrix if measured_state is None else measured_state
-        action_tol = _action_tolerance(source, weight)
+        action_tol = _action_tolerance(source, weight, extent)
         if truncated:
             frame = _weighted_frame(matrix, weight, k, action_tol)
         else:
@@ -300,7 +309,7 @@ def _supported_split(matrix, cap, weight, threshold, *, measured_state=None, col
         q, r = qr((frame.conj().T @ matrix).conj().T)
         right, left = q.conj().T, frame @ r.conj().T
         keep = (jnp.abs(jnp.diag(r)) > threshold if truncated else
-                singular > max(matrix.shape) * jnp.finfo(matrix.dtype).eps * jnp.maximum(singular[0], 1.))
+                singular > (max(matrix.shape) if extent is None else extent) * jnp.finfo(matrix.dtype).eps * jnp.maximum(singular[0], 1.))
         # Each retained component contributes L[:,i] (Q[i,:] Wᴴ).
         coefficients = left if measured_state is None else measured_state @ right.conj().T
         response = unit_norm(coefficients.T)[1][:, None] * jnp.abs(right @ weight.conj().T)
@@ -320,7 +329,7 @@ def _supported_split(matrix, cap, weight, threshold, *, measured_state=None, col
 
 
 @partial(jax.jit, static_argnames=('cap', 'pinned', 'active'))
-def _aligned_cut(matrix, cap, weight, tolerance, *, pinned, active):
+def _aligned_cut(matrix, cap, weight, tolerance, *, pinned, active, logical_columns=None):
     """Solve a cut whose protected subspace is empty or spanned by e₀."""
     rows, columns = matrix.shape
     if pinned and not active and columns <= min(cap, rows + 1):
@@ -329,7 +338,8 @@ def _aligned_cut(matrix, cap, weight, tolerance, *, pinned, active):
     residual = matrix[:, start:]
     w = None if weight is None else weight[:, start:]
     if active:
-        left, q, rank = _supported_split(residual, cap - start, w, tolerance * unit_norm(matrix.ravel())[1])
+        extent = None if logical_columns is None else jnp.maximum(rows, logical_columns - start)
+        left, q, rank = _supported_split(residual, cap - start, w, tolerance * unit_norm(matrix.ravel())[1], extent=extent)
     else:
         left, q = _cut_unconstrained(residual, cap - start, w)
         rank = q.shape[0]
@@ -371,7 +381,7 @@ def _cut_multiple(matrix, exact, cap, weight):
     return approximation @ q, q.conj().T
 
 
-def _cut(matrix, cap=16, *, exact=None, weight=None, pad=False, trim_tol=0.0, active=False):
+def _cut(matrix, cap=16, *, exact=None, weight=None, pad=False, trim_tol=0.0, active=False, logical_columns=None):
     """Select a right frame for a physical center M, with M ≈ L Q.
 
     `weight` gives the squared objective ‖(M − LQ) Wᴴ‖². Within its
@@ -386,10 +396,12 @@ def _cut(matrix, cap=16, *, exact=None, weight=None, pad=False, trim_tol=0.0, ac
                             *(() if exact is None or isinstance(exact, str) else (exact,)))
     matrix = jnp.asarray(matrix, dtype=dtype)
     weight = None if weight is None else jnp.asarray(weight, dtype=dtype)
-    tolerance = trim_tol or max(matrix.shape) * jnp.finfo(dtype).eps
+    extent = max(matrix.shape) if logical_columns is None else jnp.maximum(matrix.shape[0], logical_columns)
+    tolerance = trim_tol or extent * jnp.finfo(dtype).eps
 
     def aligned(m, w, pinned):
-        left, q, rank = _aligned_cut(m, cap, w, tolerance, pinned=pinned, active=bool(active or trim_tol))
+        left, q, rank = _aligned_cut(m, cap, w, tolerance, pinned=pinned, active=bool(active or trim_tol),
+                                     logical_columns=logical_columns)
         if trim_tol and not pad:
             width = max(1, int(rank))
             return left[:, :width], q[:width]
@@ -594,12 +606,21 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
         l_u, q_u = residual_split(matrix, k_out, weight)
         return l_u, q_u, jnp.asarray(0.0, dtype=real_dtype)
 
-    left, basis, tau = lax.cond(
-        has_t,
-        lambda _: lax.cond(has_m0, _with_m0, _without_m0, None),
-        _unconstrained,
-        None,
-    )
+    if jax.default_backend() == 'gpu':
+        # Dispatch each factorization once for a batch that contains its
+        # support class. The lane mask also covers nested disorder batches.
+        zeros = (jnp.zeros((rows, k_out), dtype), jnp.zeros((k_out, columns), dtype),
+                 jnp.zeros((), real_dtype))
+        def active_cut(mask, factor):
+            return lax.cond(_all_lanes(~mask), lambda _: zeros, factor, None)
+        measured = active_cut(has_m0, _with_m0)
+        dark = active_cut(has_t & ~has_m0, _without_m0)
+        free = active_cut(~has_t, _unconstrained)
+        left, basis, tau = jax.tree.map(
+            lambda m, d, f: jnp.where(has_m0, m, jnp.where(has_t, d, f)), measured, dark, free)
+    else:
+        left, basis, tau = lax.cond(
+            has_t, lambda _: lax.cond(has_m0, _with_m0, _without_m0, None), _unconstrained, None)
     return (*_pad_cut_factors(left, basis, cap), tau) if pad else (left, basis, tau)
 
 

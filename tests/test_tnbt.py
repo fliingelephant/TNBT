@@ -528,7 +528,7 @@ def test_tdvp_unitary_trace_cbe_and_quench_locality():
     assert abs(float(np.sum(p)) - 1.0) < 1e-13
 
 
-def test_pluggable_propagator_tebd_and_backbone_bundle():
+def test_pluggable_propagator_tebd_and_backbone_bundle(monkeypatch):
     h = [[0.0, 55.0, 15.0], [55.0, 90.0, 40.0], [15.0, 40.0, 35.0]]
     rho0 = np.diag([1.0, 0.0, 0.0])
     b = dict(freq=[130.0, 290.0], rate=[50.0, 70.0], hr=[0.08, 0.04], temp=[77.0, 77.0])
@@ -575,6 +575,15 @@ def test_pluggable_propagator_tebd_and_backbone_bundle():
     r2 = [[0.7, 0.25 + 0.1j], [0.25 - 0.1j, 0.3]]
     b2 = [dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0]),
           dict(freq=[220.0], rate=[0.0], hr=[0.05], temp=[0.0])]
+    transfers = []
+    original = comb_1ex.backbone_step_prep
+
+    def track_transfer(*operands):
+        reading, weights = original(*operands)
+        transfers.append(tuple(weights))
+        return reading, weights
+
+    monkeypatch.setattr(comb_1ex, 'backbone_step_prep', track_transfer)
     t2, r_tebd, _ = solve(
         dict(hamiltonian=h2, rho0=r2, bath=b2, dt_out=4.0, t_max=20.0),
         step_fs=4.0, degree=6, arm_rank=10, back_rank=10, observability='full',
@@ -582,6 +591,7 @@ def test_pluggable_propagator_tebd_and_backbone_bundle():
         max_lags=6, dual_arm_rank=10, dual_back_rank=10, bundle_rank=10,
         propagator=comb_1ex.make_tebd_propagator(h2, n_substeps=1),
     )
+    assert any(transfers)
     assert float(np.max(np.abs(r_tebd - _dense_lindblad_dimer(h2, b2, r2, t2, n_fock=8)))) < 2e-3
     assert float(np.max(np.abs(np.trace(r_tebd, axis1=1, axis2=2) - 1.0))) < 1e-13
 

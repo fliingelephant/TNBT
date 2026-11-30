@@ -243,6 +243,14 @@ def _signature(tree):
     return structure, tuple((a.shape, a.dtype) for a in leaves)
 
 
+@partial(jax.jit, static_argnums=(0,))
+def _scan_run(step, carry, sites):
+    """Keep the pack, stationary recurrence, and unpack in one device dispatch."""
+    data = jax.tree.map(lambda *xs: jnp.stack(xs), *sites)
+    carry, batch = lax.scan(step, carry, data, length=len(sites))
+    return carry, tuple(jax.tree.map(lambda x: x[i], batch) for i in range(len(sites)))
+
+
 def sweep_sites(step, carry, sites, *, scan):
     """Fold a directed path. Compile stationary runs as a single scan.
 
@@ -264,9 +272,8 @@ def sweep_sites(step, carry, sites, *, scan):
             if count > 1:
                 next_carry, _ = jax.eval_shape(step, carry, sites[start])
                 if _signature(next_carry) == _signature(carry):
-                    data = jax.tree.map(lambda *xs: jnp.stack(xs), *sites[start:end])
-                    carry, batch = lax.scan(step, carry, data, length=count)
-                    frames.extend(jax.tree.map(lambda x: x[i], batch) for i in range(count))
+                    carry, batch = _scan_run(step, carry, tuple(sites[start:end]))
+                    frames.extend(batch)
                     break
             carry, frame = step(carry, sites[start])
             frames.append(frame)
@@ -275,137 +282,107 @@ def sweep_sites(step, carry, sites, *, scan):
     return carry, frames
 
 
-def sweep_1site(
-    roots,
-    duration,
-    center,
-    *,
-    n_substeps=1,
-    sites=None,
-    empty_env=dict,
-    shift_left_fn,
-    update_left_env_fn,
-    update_right_env_fn,
-    evolve_site_fn,
-    split_or_expand_right_fn,
-    evolve_bond_fn,
-    absorb_left_fn,
-    return_cut_fn,
-    absorb_right_fn,
-    init_back_carry_fn=None,
-    prep_weight_fn=None,
-    carry_back_fn=None,
-    shift_right_fn=None,
-    pre_expand_left_fn=None,
+def make_1site_sweep(
+    *, shift_left_fn, update_left_env_fn, update_right_env_fn, evolve_site_fn,
+    split_or_expand_right_fn, evolve_bond_fn, absorb_left_fn, return_cut_fn, absorb_right_fn,
+    prep_weight_fn=None, carry_back_fn=None, shift_right_fn=None, pre_expand_left_fn=None,
+    fuse_updates=True, environment=lambda site: site,
 ):
-    """Symmetric projector-splitting TDVP. Enter at `center`, exit at site 0.
+    """Bind the local projector-splitting operations once. Numerical data enter at each sweep."""
+    def move_left(right, data):
+        site, left = data
+        return shift_left_fn(site, left, right)
 
-    Gauge moves are lossless. The forward split may expand the trial space.
-    The return cut applies the current weight and can fill free rank with
-    generator directions, using the MPO environments outside the two sites.
-    The site records carry only data for the bound local operations. Dense
-    records can be scanned. Index-addressed sector operations run directly.
-    """
-    n = len(roots)
-    scan = sites is not None
-    sites = tuple(sites if scan else range(n))
-    edge = empty_env()
-    half_dt = duration / (2 * n_substeps)
+    def right_environment(right, data):
+        site, root = data
+        right = update_right_env_fn(site, right, root)
+        return right, right
 
-    def transport_left(roots, center):
-        def move(right, pair):
-            s, left = pair
-            return shift_left_fn(s, left, right)
-        data = [(sites[s], roots[s - 1]) for s in range(center, 0, -1)]
-        first, suffix = sweep_sites(move, roots[center], data, scan=scan)
-        return (first, *reversed(suffix), *roots[center + 1:])
+    def prefix_env(left_env, data):
+        site, iso = data
+        return update_left_env_fn(site, left_env, iso), (iso, left_env)
 
-    def environments(roots):
-        def update(right, pair):
-            s, root = pair
-            right = update_right_env_fn(s, right, root)
-            return right, right
-        _, right = sweep_sites(update, edge, zip(sites[:0:-1], roots[:0:-1]), scan=scan)
-        return (None, *reversed(right), edge)
+    def move_right(carry, data):
+        current, left_env = carry
+        site, right = data
+        iso, current = shift_right_fn(site, current, right)
+        return (current, update_left_env_fn(environment(site), left_env, iso)), (iso, left_env)
 
-    if n == 1:
-        def local(root, _):
-            return evolve_site_fn(sites[0], root, edge, edge, 2 * half_dt), None
-        root, _ = sweep_sites(local, roots[0], [None] * n_substeps, scan=scan)
-        return [root]
+    def enrich_right(carry, data):
+        current, right_env = carry
+        site, (left, left_env) = data
+        bond, iso = pre_expand_left_fn(site, left, current, left_env, right_env)
+        right_env = update_right_env_fn(environment(site), right_env, iso)
+        return (absorb_right_fn(left, bond), right_env), (iso, right_env)
 
-    if pre_expand_left_fn is not None:
-        # Prepare the right generator trial directly from the incoming center.
-        # The prefix is already isometric and needs only its MPO environments.
-        def prefix_env(left_env, data):
-            s, iso = data
-            return update_left_env_fn(s, left_env, iso), (iso, left_env)
+    def forward(carry, data):
+        current, left = carry
+        site, after, right, env, env_next, dt = data
+        current = evolve_site_fn(site, current, left, env, dt)
+        iso, bond = split_or_expand_right_fn(site, current, right, left, env_next)
+        left = update_left_env_fn(environment(site), left, iso)
+        bond = evolve_bond_fn(after, bond, left, env, -dt)
+        return (absorb_left_fn(bond, right), left), (iso, left)
 
-        env, prefix = sweep_sites(prefix_env, edge, zip(sites[:center], roots[:center]), scan=scan)
+    def backward(carry, data):
+        current, right, transfer = carry
+        site, (prev, left), before, dt = data
+        current = evolve_site_fn(site, current, left, right, dt)
+        reading, weight = prep_weight_fn(site, transfer, current) if prep_weight_fn else (None, None)
+        bond, iso = return_cut_fn(site, prev, current, weight, before, right)
+        if reading is not None:
+            transfer = carry_back_fn(reading, iso)
+        right = update_right_env_fn(environment(site), right, iso)
+        bond = evolve_bond_fn(site, bond, left, right, -dt)
+        return (absorb_right_fn(prev, bond), right, transfer), (iso, right)
 
-        def move_right(carry, data):
-            current, left_env = carry
-            s, right = data
-            iso, current = shift_right_fn(s, current, right)
-            return (current, update_left_env_fn(s, left_env, iso)), (iso, left_env)
+    def sweep(roots, duration, center, *, sites=None, n_substeps=1, edge, transfer=None):
+        """Enter at the given center and return the center to the first site."""
+        n = len(roots)
+        scan_env = sites is not None
+        scan = scan_env and fuse_updates
+        sites = tuple(sites if sites is not None else range(n))
+        env_sites = tuple(map(environment, sites))
+        half_dt = jnp.asarray(duration) / (2 * n_substeps)
+        if n == 1:
+            def local(root, _):
+                return evolve_site_fn(sites[0], root, edge, edge, 2 * half_dt), None
+            root, _ = sweep_sites(local, roots[0], [None] * n_substeps, scan=scan)
+            return [root]
 
-        data = zip(sites[center:-1], roots[center+1:])
-        (last, _), suffix = sweep_sites(move_right, (roots[center], env), data, scan=scan)
-        prefix.extend(suffix)
+        if pre_expand_left_fn is not None:
+            # The incoming prefix is isometric. It needs only its MPO environments.
+            env, prefix = sweep_sites(prefix_env, edge, zip(env_sites[:center], roots[:center]), scan=scan_env)
+            data = zip(sites[center:-1], roots[center+1:])
+            (last, _), suffix = sweep_sites(move_right, (roots[center], env), data, scan=scan)
+            prefix.extend(suffix)
+            data = zip(reversed(sites[1:]), reversed(prefix))
+            (first, _), frames = sweep_sites(enrich_right, (last, edge), data, scan=scan)
+            suffix, envs = zip(*reversed(frames))
+            roots, right_envs = (first, *suffix), (None, *envs, edge)
+        else:
+            data = [(sites[s], roots[s - 1]) for s in range(center, 0, -1)]
+            first, suffix = sweep_sites(move_left, roots[center], data, scan=scan)
+            roots = (first, *reversed(suffix), *roots[center+1:])
+            _, right = sweep_sites(right_environment, edge, zip(env_sites[:0:-1], roots[:0:-1]), scan=scan_env)
+            right_envs = (None, *reversed(right), edge)
 
-        def enrich_right(carry, data):
-            current, right_env = carry
-            s, (left, left_env) = data
-            bond, iso = pre_expand_left_fn(s, left, current, left_env, right_env)
-            right_env = update_right_env_fn(s, right_env, iso)
-            return (absorb_right_fn(left, bond), right_env), (iso, right_env)
+        durations = (half_dt,) * (n - 1)
+        def substep(state, _):
+            roots, right_envs = state
+            data = zip(sites[:-1], sites[1:], roots[1:], right_envs[1:], right_envs[2:], durations)
+            (current, left), frames = sweep_sites(forward, (roots[0], edge), data, scan=scan)
+            current = evolve_site_fn(sites[-1], current, left, edge, half_dt)
+            before = [edge, *(env for _, env in frames[:-1])]
+            data = zip(reversed(sites[1:]), reversed(frames), reversed(before), durations)
+            (current, right, _), frames = sweep_sites(backward, (current, edge, transfer), data, scan=scan)
+            first = evolve_site_fn(sites[0], current, edge, right, half_dt)
+            suffix, environments = zip(*reversed(frames))
+            return ((first, *suffix), (None, *environments, edge)), None
 
-        data = zip(reversed(sites[1:]), reversed(prefix))
-        (first, _), frames = sweep_sites(enrich_right, (last, edge), data, scan=scan)
-        suffix, envs = zip(*reversed(frames))
-        roots, right_envs = (first, *suffix), (None, *envs, edge)
-    else:
-        roots = transport_left(tuple(roots), center)
-        right_envs = environments(roots)
-
-    def substep(state, _):
-        roots, right_envs = state
-
-        def forward(carry, data):
-            current, left = carry
-            s, s_next, right, env, env_next = data
-            current = evolve_site_fn(s, current, left, env, half_dt)
-            iso, bond = split_or_expand_right_fn(s, current, right, left, env_next)
-            left = update_left_env_fn(s, left, iso)
-            bond = evolve_bond_fn(s_next, bond, left, env, -half_dt)
-            return (absorb_left_fn(bond, right), left), (iso, left)
-
-        data = zip(sites[:-1], sites[1:], roots[1:], right_envs[1:], right_envs[2:])
-        (current, left), frames = sweep_sites(forward, (roots[0], edge), data, scan=scan)
-        current = evolve_site_fn(sites[-1], current, left, edge, half_dt)
-
-        def backward(carry, data):
-            current, right, transfer = carry
-            s, (prev, left), before = data
-            current = evolve_site_fn(s, current, left, right, half_dt)
-            reading, weight = prep_weight_fn(s, transfer) if prep_weight_fn else (None, None)
-            bond, iso = return_cut_fn(s, prev, current, weight, before, right)
-            if reading is not None:
-                transfer = carry_back_fn(reading, iso)
-            right = update_right_env_fn(s, right, iso)
-            bond = evolve_bond_fn(s, bond, left, right, -half_dt)
-            return (absorb_right_fn(prev, bond), right, transfer), (iso, right)
-
-        transfer = init_back_carry_fn() if init_back_carry_fn else None
-        before = [edge, *(env for _, env in frames[:-1])]
-        data = zip(reversed(sites[1:]), reversed(frames), reversed(before))
-        (current, right, _), frames = sweep_sites(backward, (current, edge, transfer), data, scan=scan)
-        first = evolve_site_fn(sites[0], current, edge, right, half_dt)
-        suffix, environments = zip(*reversed(frames))
-        return ((first, *suffix), (None, *environments, edge)), None
-
-    (roots, _), _ = sweep_sites(substep, (roots, right_envs), [None] * n_substeps, scan=scan)
-    return list(roots)
+        (roots, _), _ = sweep_sites(substep, (roots, right_envs), [None] * n_substeps, scan=scan)
+        return list(roots)
+    return sweep
 
 
 def sweep_2site(

@@ -27,6 +27,14 @@ def test_checkpoint_keeps_one_copy_of_shared_detector_arrays(tmp_path):
     np.testing.assert_array_equal(first, detector)
 
 
+def test_odd_trajectory_batch_accepts_single_pass_observation_steps():
+    material = FrenkelMaterial(np.zeros((1, 1)), None, 1.)
+    states = material.pack([material.boundary() for _ in range(3)])
+    frames = material.evolve(states, iter([0]), (1, 1), batched=True)
+    assert set(frames) == {0}
+    np.testing.assert_array_equal(next(iter(frames[0][0][0].values())).ravel(), np.ones(3))
+
+
 @pytest.mark.parametrize('ensemble', (False, True))
 def test_open_wait_resume_equals_uninterrupted_weighted_evolution(tmp_path, ensemble):
     from tnbt.optical import KET_UP, BRA_UP
@@ -36,8 +44,8 @@ def test_open_wait_resume_equals_uninterrupted_weighted_evolution(tmp_path, ense
     shifts = np.array([[0.,0.,0.],[15.,-3.,12.]]) if ensemble else None
     material = FrenkelMaterial(h,bath,3.,basis='wh',degree=4,k_exp=2,krylov_dim=4,site_energy_shifts=shifts)
     pump = material.apply(material.boundary(),KET_UP,mu)
-    delays = material.evolve(pump,[0,1],(2,2))
-    seeds = [material.apply(delays[i],BRA_UP,mu) for i in (0,1)]
+    delays = material.evolve(pump,[0,1,2],(2,2))
+    seeds = [material.apply(delays[i],BRA_UP,mu) for i in (0,1,2)]
     packed = material.pack(seeds)
     identity = material.boundary(1,adjoint=True)
     detector = material.apply(material.apply(material.boundary(adjoint=True),KET_UP,mu),BRA_UP,mu)
@@ -75,7 +83,7 @@ def test_open_wait_resume_equals_uninterrupted_weighted_evolution(tmp_path, ense
         bank = material.detectors(readers)
         np.testing.assert_allclose(material.read(bank, resumed[0][1], batched=True),
                                    material.read(bank, final[1], batched=True), atol=4e-14, rtol=4e-14)
-    for resumed_lane, initial_lane in zip(material.unpack(resumed[0][1],2),material.unpack(start[1],2)):
+    for resumed_lane, initial_lane in zip(material.unpack(resumed[0][1],3),material.unpack(start[1],3)):
         np.testing.assert_allclose(material.inner(identity,resumed_lane), material.inner(identity,initial_lane),
                                    atol=1e-13,rtol=1e-13)
     with pytest.raises(ValueError,match='different optical'):

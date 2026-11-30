@@ -165,7 +165,9 @@ def test_optical_backbone_only_guide_updates_arm_overlaps(monkeypatch, batched):
                                          k_exp=0, fut=guide, prebuilt=prep, batched=batched)
     overlap = jax.vmap(bundle_overlap, in_axes=(None, 0)) if batched else bundle_overlap
     for basis, arm, width, actual in zip(guide['back_arm_bases'], arms, comb_multi.arm_widths(roots), observed[-1]):
-        np.testing.assert_allclose(actual, overlap(basis, arm)[..., :width], rtol=0., atol=1e-13)
+        expected = overlap(basis, arm)[..., :width]
+        # A singleton CPU trajectory can occupy both lanes of a compute panel.
+        np.testing.assert_allclose(actual, np.broadcast_to(expected, actual.shape), rtol=0., atol=1e-13)
 
 
 def test_complex_trace_covector_is_evaluated_in_its_physical_frame():
@@ -376,7 +378,7 @@ def test_charge_batched_cbe_matches_dense_residual_and_zero_padding():
 
     def projector(state, direct, left, right):
         f = comb_multi._grow_cbe(state[None], direct[None], left[None], right[None],
-                                 jnp.array([True]), True, stream, capacity=5)[0]
+                                 jnp.array([True]), True, stream, capacity=5, count=5, samples=9)[0]
         return np.asarray(f @ f.conj().T)
 
     cand = np.concatenate((direct, *(l @ r for l, r in zip(left, right))), axis=1)
@@ -404,7 +406,7 @@ def test_charge_batched_cbe_matches_dense_residual_and_zero_padding():
     l = jnp.ones((1, 1, 2, 64), dtype=q.dtype).at[:, :, 1].set(0)
     r = jnp.tile(jnp.array([1., -1.]), 32).at[-1].add(6e-14).reshape(1, 1, 64, 1)
     f = comb_multi._grow_cbe(jnp.zeros((1, 2, 1), dtype=q.dtype), jnp.zeros((1, 2, 0), dtype=q.dtype),
-                             l, r, jnp.array([True]), True, stream, capacity=1)
+                             l, r, jnp.array([True]), True, stream, capacity=1, count=1, samples=1)
     np.testing.assert_array_equal(f, 0.)
 
 

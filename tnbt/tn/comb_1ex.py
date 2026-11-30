@@ -1096,10 +1096,7 @@ def _advance_tdvp(
             return expand_left(s, left, right, el, er, selected)
         return bond, iso
 
-    return tdvp.sweep_1site(
-        roots, duration_fs, center,
-        n_substeps=n_substeps,
-        empty_env=dict,
+    return tdvp.make_1site_sweep(
         shift_left_fn=move_left,
         update_left_env_fn=lambda s, el, r: update_left_env(el, r, mpo[s]),
         update_right_env_fn=lambda s, er, r: update_right_env(er, r, mpo[s]),
@@ -1109,12 +1106,12 @@ def _advance_tdvp(
         absorb_left_fn=absorb_left,
         return_cut_fn=return_cut,
         absorb_right_fn=absorb_right,
-        init_back_carry_fn=(lambda: {3: jnp.ones((1, 1), dtype=roots[-1][0, 3].dtype)}) if use_bt else None,
-        prep_weight_fn=(lambda s, tb: backbone_step_prep(back_tensors[s], back_heads[s], arm_transfers[s], tb)) if use_bt else None,
+        prep_weight_fn=(lambda s, tb, _: backbone_step_prep(back_tensors[s], back_heads[s], arm_transfers[s], tb)) if use_bt else None,
         carry_back_fn=backbone_carry if use_bt else None,
         shift_right_fn=move_right,
         pre_expand_left_fn=expand_left if cbe else None,
-    )
+    )(roots, duration_fs, center, n_substeps=n_substeps, edge={},
+      transfer={3: jnp.ones((1, 1), dtype=roots[-1][0, 3].dtype)} if use_bt else None)
 
 
 def apply_tdvp(roots, mpo, duration_fs, center, cap=16, *, k_exp=2, krylov_dim=6, n_substeps=1,

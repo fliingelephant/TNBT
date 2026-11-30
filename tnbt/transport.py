@@ -93,17 +93,17 @@ def _identity(model):
     for i in range(n):
         block = {}
         if i+1 < n:
-            block[ZERO, ZERO] = np.ones((1, 1, 1), complex)
+            block[ZERO, ZERO] = np.ones((1, 1, 1))
         if i:
-            block[ONE, ONE] = np.ones((1, 1, 1), complex)
-        block[ZERO, ONE] = np.ones((1, 1, 1), complex)
+            block[ONE, ONE] = np.ones((1, 1, 1))
+        block[ZERO, ONE] = np.ones((1, 1, 1))
         roots.append(block)
         arms.append(model.local_modes)
         if model.bond_modes and i < len(model.bonds):
-            roots.append({(r, r): np.ones((1, 1, 1), complex) for r in {r for _, r in block}})
+            roots.append({(r, r): np.ones((1, 1, 1)) for r in {r for _, r in block}})
             arms.append(model.bond_modes)
     log_dimension = np.log(n) + sum(np.log(m[2]) for tooth in arms for m in tooth)
-    arms = [[(np.eye(m[2], dtype=complex) / np.sqrt(m[2])).reshape(1, -1, 1) for m in tooth]
+    arms = [[(np.eye(m[2]) / np.sqrt(m[2])).reshape(1, -1, 1) for m in tooth]
             for tooth in arms]
     roots[0] = {k: v / np.sqrt(n) for k, v in roots[0].items()}
     state = _State(roots, arms)
@@ -242,10 +242,11 @@ class _State:
         step = 1 if forward else -1
         adjacent = self.roots[site+step]
         if forward:
-            self.roots[site+1] = {k: np.einsum('xa,xbr->abr', factors[k[0]], v)
+            self.roots[site+1] = {k: (factors[k[0]].T @ v.reshape(v.shape[0], -1)).reshape(-1, *v.shape[1:])
                                   for k, v in adjacent.items() if k[0] in factors}
         else:
-            self.roots[site-1] = {k: v @ factors[k[1]] for k, v in adjacent.items() if k[1] in factors}
+            self.roots[site-1] = {k: (v.reshape(-1, v.shape[-1]) @ factors[k[1]]).reshape(*v.shape[:2], -1)
+                                  for k, v in adjacent.items() if k[1] in factors}
         self.center = site + step
         return suffix, pin_suffix
 
@@ -263,7 +264,7 @@ class _State:
         q, center = qr(np.concatenate(panels), mode='economic', check_finite=False)
         cores = []
         for a in arm:
-            v = np.einsum('xa,apr->xpr', center, a)
+            v = (center @ a.reshape(a.shape[0], -1)).reshape(center.shape[0], *a.shape[1:])
             iso, center = qr(v.reshape(-1, v.shape[-1]), mode='economic', check_finite=False)
             cores.append(iso.reshape(v.shape[0], v.shape[1], -1))
         transfer = np.ones((1, 1), complex)
@@ -357,7 +358,7 @@ def _arm_basis(arm, actions):
     identity = (None,)
     if all(op == identity for op in actions):
         return arm, {identity: None}
-    tensors, old = [], {key: np.ones((1, 1), complex) for key in actions}
+    tensors, old = [], {key: np.ones((1, 1), dtype=arm[0].dtype) for key in actions}
     for j in range(len(arm)-1, -1, -1):
         a = arm[j]
         dim = int(np.sqrt(a.shape[1]))
@@ -425,6 +426,7 @@ def _apply(state, terms, ranks, guide=None, pinned=None):
         s = state.center
         state.roots[s] = {k: np.zeros_like(v) for k, v in state.roots[s].items()}
         return
+    coefficient_dtype = np.result_type(*(c for c, _ in terms))
     bounds = [(min(w), max(w)) for _, w in terms]
     left, right = min(v[0] for v in bounds), max(v[1] for v in bounds)
     if state.center < left or state.center > right:
@@ -481,6 +483,10 @@ def _apply(state, terms, ranks, guide=None, pinned=None):
         l_edge, l_dims = edges[s-left]
         r_edge, r_dims = edges[s-left+1]
         root, out = state.roots[s], {}
+        # Imaginary-time Gibbs amplitudes stay real. A current insertion or
+        # a real-time interval introduces the first complex128 coefficients.
+        dtype = np.result_type(coefficient_dtype, *(v.dtype for v in root.values()),
+                               *(f.dtype for f in maps.values() if f is not None))
         transformed = {}
         for (pp, pn, c, op), akey in zip(trans, actions):
             for key, block in root.items():
@@ -508,7 +514,7 @@ def _apply(state, terms, ranks, guide=None, pinned=None):
                     data = transformed[name]
                 k = ql, qr_
                 if k not in out:
-                    out[k] = np.zeros((l_dims[ql], data.shape[1], r_dims[qr_]), complex)
+                    out[k] = np.zeros((l_dims[ql], data.shape[1], r_dims[qr_]), dtype)
                 out[k][xs, :, ys] += val * data
         state.roots[s] = out
     for s in range(left, right):

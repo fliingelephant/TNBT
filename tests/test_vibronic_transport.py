@@ -77,6 +77,19 @@ def test_free_band_and_restart(tmp_path):
     np.testing.assert_allclose(resumed["log_z"], uninterrupted["log_z"], atol=1e-12)
 
 
+def test_symmetric_readout_matches_signed_spectral_weights():
+    local, bond = (), ((12., 8., 2),)
+    times = np.array([0., .5, 1., 1.5, 2.])
+    _, reference, _ = lehmann(3, -14., local, bond, 300., times)
+    computed = equilibrium_current(VibronicChain(3, -14., local, bond), 300., times,
+                                   step_fs=.5, thermal_steps=32, arm_rank=8, back_rank=32,
+                                   components=True, readout="symmetric")
+    scale = sum(reference.values())[0].real
+    for label, values in reference.items():
+        np.testing.assert_allclose(computed["components_mev2"][label], values, atol=1e-4 * scale, rtol=0)
+    np.testing.assert_allclose(computed["correlation_mev2"], sum(reference.values()), atol=2e-4 * scale, rtol=0)
+
+
 @pytest.mark.parametrize("observability", ["trace_only", "full"])
 def test_physical_trace_survives_binding_cuts(observability):
     model = VibronicChain(3, -14., (), ((12., 8., 2),))

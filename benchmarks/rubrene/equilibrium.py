@@ -193,6 +193,7 @@ def main(argv=None):
     parser.add_argument("--arm-rank", type=int, default=16)
     parser.add_argument("--back-rank", type=int, default=32)
     parser.add_argument("--observability", choices=("none", "trace_only", "full"), default="none")
+    parser.add_argument("--readout", choices=("direct", "symmetric"), default="direct")
     parser.add_argument("--guide-samples", type=int, default=4)
     parser.add_argument("--guide-rank", type=int, default=8)
     parser.add_argument("--dual-arm-rank", type=int, default=6, help="Arm rank for the adjoint pilot.")
@@ -244,6 +245,7 @@ def main(argv=None):
             thermal_steps=args.thermal_steps, arm_rank=args.arm_rank, back_rank=args.back_rank,
             observability=args.observability, guide_samples=args.guide_samples, checkpoint=checkpoint,
             checkpoint_every=args.checkpoint_every, components=args.components, guide_rank=args.guide_rank,
+            readout=args.readout,
             dual_arm_rank=args.dual_arm_rank, dual_back_rank=args.dual_back_rank,
             thermal_arm_rank=args.thermal_arm_rank, thermal_back_rank=args.thermal_back_rank,
         )
@@ -257,7 +259,8 @@ def main(argv=None):
         thermal_arm_rank=args.arm_rank if args.thermal_arm_rank is None else args.thermal_arm_rank,
         thermal_back_rank=args.back_rank if args.thermal_back_rank is None else args.thermal_back_rank,
         guide_samples=args.guide_samples, checkpoint_name=checkpoint.name, precision="float64/complex128",
-        current_components=args.components, checkpoint_every=args.checkpoint_every, scores=scores, cost=cost,
+        current_components=args.components, readout=args.readout, checkpoint_every=args.checkpoint_every,
+        scores=scores, cost=cost,
         guide_rank=args.guide_rank, dual_arm_rank=args.dual_arm_rank,
         dual_back_rank=args.dual_back_rank,
         peak_rss_MiB=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024**2 if sys.platform == "darwin" else 1024),

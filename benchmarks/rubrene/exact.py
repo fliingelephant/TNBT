@@ -138,6 +138,7 @@ def main(argv=None):
     parser.add_argument("--arm-rank", type=int, default=32)
     parser.add_argument("--back-rank", type=int, default=144)
     parser.add_argument("--observability", choices=("none", "trace_only", "full"), default="none")
+    parser.add_argument("--readout", choices=("direct", "symmetric"), default="direct")
     parser.add_argument("--guide-samples", type=int, default=6)
     parser.add_argument("--guide-rank", type=int, default=8)
     parser.add_argument("--dual-arm-rank", type=int, default=6)
@@ -177,6 +178,7 @@ def main(argv=None):
             guide_samples=args.guide_samples, guide_rank=args.guide_rank,
             dual_arm_rank=args.dual_arm_rank, dual_back_rank=args.dual_back_rank,
             thermal_arm_rank=args.thermal_arm_rank, thermal_back_rank=args.thermal_back_rank,
+            readout=args.readout,
         )
         arrays["tnbt_correlation_meV2"] = computed["correlation_mev2"]
         arrays["tnbt_log_z"] = computed["log_z"]
@@ -203,7 +205,7 @@ def main(argv=None):
                                                    for k in pairs}, tnbt_diagnostics=computed["diagnostics"],
                         step_fs=args.step_fs, thermal_steps=args.thermal_steps,
                         arm_rank=args.arm_rank, back_rank=args.back_rank, observability=args.observability,
-                        guide_samples=args.guide_samples, guide_rank=args.guide_rank,
+                        guide_samples=args.guide_samples, guide_rank=args.guide_rank, readout=args.readout,
                         dual_arm_rank=args.dual_arm_rank, dual_back_rank=args.dual_back_rank)
     from benchmarks.runtime import save_npz
     save_npz(args.output, **arrays, meta=json.dumps(metadata, allow_nan=False))

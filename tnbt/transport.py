@@ -164,10 +164,10 @@ def _cut(matrix, cap, weight=None, audit=None, exact=None):
     return u[:, :count] * s[:count], right
 
 
-def _arm_overlap(bra, ket):
+def _arm_overlap(bra, ket, *, conjugate=True):
     overlap = np.ones((1, 1), complex)
     for a, b in zip(reversed(bra), reversed(ket), strict=True):
-        overlap = np.einsum('apc,bpc->ab', a.conj(), np.einsum('bpd,cd->bpc', b, overlap))
+        overlap = np.einsum('apc,bpc->ab', a.conj() if conjugate else a, np.einsum('bpd,cd->bpc', b, overlap))
     return overlap
 
 
@@ -180,16 +180,17 @@ class _State:
         # Every update replaces whole tensors. Stored detector and pilot states share safely.
         return _State(self.roots.copy(), self.arms.copy(), self.center)
 
-    def inner(self, other):
+    def inner(self, other, *, conjugate=True):
         env = {ZERO: np.ones((1, 1), complex)}
         for x, y, a, b in zip(self.roots, other.roots, self.arms, other.arms, strict=True):
-            overlap = _arm_overlap(a, b)
+            overlap = _arm_overlap(a, b, conjugate=conjugate)
             nxt = {}
             for (l, r), left in x.items():
                 if l in env and (l, r) in y:
                     right = np.einsum('ab,bjr->ajr', env[l], y[l, r])
                     right = np.einsum('ij,ajr->air', overlap, right)
-                    v = left.reshape(-1, left.shape[-1]).conj().T @ right.reshape(-1, right.shape[-1])
+                    left = left.conj() if conjugate else left
+                    v = left.reshape(-1, left.shape[-1]).T @ right.reshape(-1, right.shape[-1])
                     nxt[r] = v if r not in nxt else nxt[r] + v
             env = nxt
         return env[ONE].item()
@@ -692,14 +693,17 @@ def _packed(state):
 def equilibrium_current(model, temperature_k, times_fs, *, step_fs, thermal_steps,
                         arm_rank=12, back_rank=16, observability='none', guide_samples=6,
                         guide_rank=8, dual_arm_rank=6, dual_back_rank=8, components=False,
-                        thermal_arm_rank=None, thermal_back_rank=None, checkpoint=None, checkpoint_every=8, emit=None):
+                        thermal_arm_rank=None, thermal_back_rank=None, readout='direct',
+                        checkpoint=None, checkpoint_every=8, emit=None):
     """Return the signed unsymmetrized equilibrium correlation of j/(ea/ℏ), in meV².
 
     Source Y=j exp(-βH/2)/√Z is a complex Hilbert--Schmidt amplitude.
     Real time evolves H_L−H_R. The detector is Y, so C(t)=⟨Y|Y(t)⟩.
-    Independent bond coordinates also enter both current insertions. A full
-    guide samples the adjoint evolution of the physical detector. A checkpoint
-    commits the complete cursor before its corresponding measurement callback.
+    The symmetric readout uses the real Hamiltonian and imaginary sources:
+    C_ab(t+s) = -Y_a(t)^T Y_b(s). Adjacent steps supply odd output lags.
+    Independent bond coordinates enter both current insertions. Both readouts
+    train a full guide against the same adjoint detectors over the requested
+    physical lag horizon. A checkpoint commits each cursor before its callback.
     """
     times = np.asarray(times_fs, dtype=np.float64)
     if not (np.isfinite(temperature_k) and temperature_k > 0 and np.isfinite(step_fs) and step_fs > 0):
@@ -710,6 +714,8 @@ def equilibrium_current(model, temperature_k, times_fs, *, step_fs, thermal_step
     steps = np.rint(times/step_fs).astype(int)
     if not np.allclose(steps*step_fs, times, atol=1e-9, rtol=1e-12) or np.any(np.diff(steps) <= 0):
         raise ValueError('Output times must lie on the integration grid.')
+    if readout not in ('direct', 'symmetric'):
+        raise ValueError('readout must be direct or symmetric.')
     dual = dual_arm_rank, dual_back_rank
     thermal_ranks = (arm_rank if thermal_arm_rank is None else thermal_arm_rank,
                      back_rank if thermal_back_rank is None else thermal_back_rank)
@@ -718,7 +724,8 @@ def equilibrium_current(model, temperature_k, times_fs, *, step_fs, thermal_step
                                                    guide_rank, *dual, *thermal_ranks, checkpoint_every))):
         raise ValueError('Time-step counts and ranks must be positive integers; observability must be none, trace_only or full.')
     ranks = arm_rank, back_rank
-    experiment = provenance('finite-fock-current/v4', (model.n_sites, model.hopping_mev, model.local_modes,
+    protocol = 'finite-fock-current/v4' if readout == 'direct' else 'finite-fock-symmetric-current/v1'
+    experiment = provenance(protocol, (model.n_sites, model.hopping_mev, model.local_modes,
                             model.bond_modes, model.periodic), temperature_k, times, step_fs, thermal_steps,
                             ranks, observability, guide_samples, guide_rank, dual, thermal_ranks, components)
     disk = Checkpoint(checkpoint, experiment) if checkpoint else None
@@ -775,7 +782,7 @@ def equilibrium_current(model, temperature_k, times_fs, *, step_fs, thermal_step
         if saved and saved['stage'] == 'real':
             guide = saved['guide']
             states = {k: _State(*v) for k, v in saved['states'].items()}
-            samples, start = saved['samples'], saved['index']+1
+            samples, resume_step = saved['samples'], saved['index']
         else:
             guide = None
             if observability == 'full':
@@ -807,28 +814,53 @@ def equilibrium_current(model, temperature_k, times_fs, *, step_fs, thermal_step
                 stats['guide_fit_s'] += perf_counter()-origin
             states = {key: value.copy() for key, value in detectors.items()}
             samples = {a+b: [] for a in names for b in names}
-            start = 0
-        output_steps = dict(zip(steps.tolist(), times.tolist()))
+            resume_step = -1
+        # Two consecutive physical lags can share one propagation step. Store
+        # the sample count as well as that step so an interrupted odd-lag
+        # callback can resume its even sibling without repeating evolution.
+        output_steps = {}
+        for sample, lag in enumerate(steps):
+            k = int(lag) if readout == 'direct' else (int(lag)+1)//2
+            output_steps.setdefault(k, []).append(sample)
+        last_step = max(output_steps)
         norm0 = {k: v.inner(v).real for k, v in detectors.items()}
         live = [k for k in names if norm0[k] > 0]
         origin = perf_counter()
-        for k in range(start, steps[-1]+1):
-            if k:
+        def save_real(k):
+            nonlocal origin
+            stats['realtime_s'] += perf_counter()-origin
+            put(stage='real', index=k, detectors={n: _packed(x) for n, x in detectors.items()},
+                states={n: _packed(x) for n, x in states.items()}, samples=samples, log_z=log_z,
+                diagnostics=diagnostics, stats=stats, guide=guide)
+            origin = perf_counter()
+        for k in range(max(0, resume_step), last_step+1):
+            first = len(next(iter(samples.values())))
+            events = [j for j in output_steps.get(k, ()) if j >= first]
+            previous = None
+            if k > max(0, resume_step):
+                if readout == 'symmetric' and any(steps[j] % 2 for j in events):
+                    previous = {n: s.copy() for n, s in states.items()}
                 for name in live:
                     _step(states[name], model, schedule, -1j*step_fs/HBAR_MEV_FS, ranks, guide, trace_targets=trace_targets)
-            if k in output_steps:
+            due = disk is not None and (k % checkpoint_every == 0 or k == last_step)
+            for j in events:
+                if readout == 'direct':
+                    bra = detectors
+                else:
+                    bra = previous if steps[j] % 2 else states
                 for a in names:
                     for b in names:
-                        value = detectors[a].inner(states[b]) if a in live and b in live else 0j
+                        value = 0j
+                        if a in live and b in live:
+                            value = (bra[a].inner(states[b]) if readout == 'direct' else
+                                     -bra[a].inner(states[b], conjugate=False))
                         samples[a+b].append(value)
-            if disk is not None and (k % checkpoint_every == 0 or k == steps[-1]):
-                stats['realtime_s'] += perf_counter()-origin
-                put(stage='real', index=k, detectors={n: _packed(x) for n, x in detectors.items()},
-                    states={n: _packed(x) for n, x in states.items()}, samples=samples, log_z=log_z,
-                    diagnostics=diagnostics, stats=stats, guide=guide)
-                origin = perf_counter()
-            if emit is not None and k in output_steps:
-                emit(output_steps[k], sum(s[-1] for s in samples.values()))
+                if due and (emit is not None or j == events[-1]):
+                    save_real(k)
+                if emit is not None:
+                    emit(times[j], sum(v[-1] for v in samples.values()))
+            if due and not events and k != resume_step:
+                save_real(k)
         stats['realtime_s'] += perf_counter()-origin
         pieces = {k: np.asarray(v, dtype=np.complex128) for k, v in samples.items()}
         diagnostics.update(thermal_steps=thermal_steps, arm_rank=arm_rank, back_rank=back_rank,
@@ -844,7 +876,11 @@ def equilibrium_current(model, temperature_k, times_fs, *, step_fs, thermal_step
                                                               for v in root.values()) for k in live},
                            cut_audit_fields=('rank_limited_blocks', 'largest_relative_discarded_squared_norm',
                                              'largest_intermediate_trace_rank_above_cap'),
-                           timings=stats, steps=int(steps[-1]))
+                           readout=readout, steps=last_step, physical_lag_steps=int(steps[-1]),
+                           forward_updates=last_step*len(live), forward_horizon_fs=last_step*step_fs,
+                           guide_horizon_fs=float(times[-1]) if observability == 'full' else 0.,
+                           guide_updates=int(steps[-1])*len(live) if observability == 'full' else 0.,
+                           timings=stats)
         result = dict(times_fs=times, correlation_mev2=sum(pieces.values()), log_z=float(log_z),
                       diagnostics=diagnostics)
         if components:

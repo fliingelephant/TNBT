@@ -98,27 +98,44 @@ def index_tiles(tiles, grid):
     return indexed
 
 
-def ordered_responses(tiles, shape):
-    """Load one signed pathway sum at a time. Stage multi-file data on local scratch."""
-    for paths in (('R1', 'R2', 'R3'), ('R4', 'R5', 'R6')):
-        with TemporaryFile() if len(tiles) > 1 else nullcontext() as scratch:
-            if len(tiles) > 1:
+def ordered_responses(tiles, shape, pathways=(('R1', 'R2', 'R3'), ('R4', 'R5', 'R6'))):
+    """Read the requested global prefix after full source coverage has been validated."""
+    pieces = []
+    for path, indices, extent in tiles:
+        if isinstance(indices[0], slice):
+            sizes = shape
+            target = indices
+        else:
+            positions = [i.ravel() for i in indices]
+            sizes = [int(np.searchsorted(i, end)) for i, end in zip(positions, shape, strict=True)]
+            if 0 in sizes:
+                continue
+            target = np.ix_(*(i[:n] for i, n in zip(positions, sizes, strict=True)))
+        pieces.append((path, target, extent, tuple(slice(0, n) for n in sizes)))
+    for paths in pathways:
+        with TemporaryFile() if len(pieces) > 1 else nullcontext() as scratch:
+            if len(pieces) > 1:
                 joined = np.memmap(scratch, dtype=np.complex128, mode='w+', shape=shape)
-            for path, indices, extent in tiles:
+            for path, indices, extent, local in pieces:
                 with np.load(path) as src:
-                    response = src[paths[0]]
-                    for name in paths[1:]:
-                        response += src[name]
-                if response.shape != extent:
-                    raise ValueError(f'Pathway shape does not match the declared axes in {path}.')
-                if len(tiles) > 1:
+                    for j, name in enumerate(paths):
+                        full = src[name]
+                        if full.shape != extent:
+                            raise ValueError(f'Pathway shape does not match the declared axes in {path}.')
+                        if j == 0:
+                            response = full if full[local].shape == extent else full[local].copy()
+                        else:
+                            response += full[local]
+                        del full
+                if len(pieces) > 1:
                     joined[indices] = response
                 else:
                     joined = response
             yield joined
 
 
-def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, linear_fwhm, band):
+def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, linear_fwhm, band,
+            origin_from=None, separate_esa=False, coherence_window=None, material_wait_end=None):
     sets = defaultdict(dict)
     grid = linear_times = None
     zero = {}
@@ -157,6 +174,9 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                 settings[expected] = key
                 if expected == '2des':
                     tile = tuple(reading[k] for k in ('t1', 't2', 't3'))
+                    if coherence_window is not None or material_wait_end is not None:
+                        inputs[str(path)].update(source_tile_fs=[ax.tolist() for ax in tile],
+                            source_solver_settings=meta['solver_settings'], source_guide=meta.get('guide'))
                     declared = tuple(np.asarray(ax) for ax in meta.get('material_grid_fs', tile))
                     if grid is not None and any(
                         not np.array_equal(a, b) for a, b in zip(grid, declared, strict=True)
@@ -173,35 +193,66 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                         raise ValueError('Linear time grids differ across draws.')
                     linear_times = t
                     zero[draw] = reading['corr']
-    if 'MA' not in sets or not zero or any(set(paths) != set(zero) for paths in sets.values()):
+    if 'MA' not in sets or any(set(paths) != set(sets['MA']) for paths in sets.values()):
         raise ValueError('Use the same complete set of draws for 1D, MA and each supplied polarization.')
     if ('AP' in sets) != ('CP' in sets):
         raise ValueError('Supply both AP and CP for anisotropy.')
+    draws = sorted(sets['MA'])
+    if 'clean' in draws and len(draws) > 1:
+        raise ValueError('The zero-disorder control requires a separate ensemble.')
     orientation_seed = settings['2des'][0].get('orientation_seed')
     groups = defaultdict(list)
-    for draw in sorted(zero):
+    for draw in draws:
         group = draw if orientation_seed is None else (0 if draw == 'clean' else int(draw)) // 6
         groups[group].append(draw)
     counts = np.array([len(members) for members in groups.values()])
-    N, G = len(zero), len(counts)
+    N, G = len(draws), len(counts)
     temperature, physical, frame = next(iter(model.values()))
-    if any(
-        row[0] != temperature or row[2] != frame or row[1].get('bins') != physical.get('bins')
-        for row in model.values()
-    ):
-        raise ValueError('Use one temperature, bath grid and rotating frame per ensemble.')
-    linear_mean = np.mean(list(zero.values()), axis=0)
-    calibration = instrument.linear_origin(
-        linear_times, linear_mean, frame, temperature, fwhm_cm=linear_fwhm, band=band
-    )
+    bath_spec = {k: v for k, v in physical.items() if k != 'shift_cm'}
+    for temp, params, w_ref in model.values():
+        if (temp, w_ref, {k:v for k,v in params.items() if k != 'shift_cm'}) != (temperature, frame, bath_spec):
+            raise ValueError('Use one temperature, bath representation and rotating frame per ensemble.')
+    source, native, absorption = instrument.measured_linear(temperature)
+    if zero:
+        linear_mean = np.mean(list(zero.values()), axis=0)
+        calibration = instrument.linear_origin(
+            linear_times, linear_mean, frame, temperature, fwhm_cm=linear_fwhm, band=band,
+            require_b800='calibrated' in origins)
+    else:
+        if 'calibrated' in origins:
+            raise ValueError('Calibrated spectra require independent matched linear trajectories.')
+        blue = (native >= 12050.) & (native <= 12850.)
+        calibration = dict(measured_B800_cm=float(native[blue][np.argmax(absorption[blue])]),
+                           measurement_source=source, delta_cm=None)
+    offsets = {'absolute': 0.0}
+    if 'calibrated' in origins:
+        offsets['calibrated'] = calibration['delta_cm']
+    if 'fixed' in origins:
+        if origin_from is None:
+            raise ValueError('A fixed origin requires the score file with the reference linear calibration.')
+        with np.load(origin_from) as src:
+            other = json.loads(str(src['meta']))
+            reference_frame = float(src['rotating_frame_cm'])
+        shifts = {draw: model[draw][1].get('shift_cm') for draw in draws}
+        if other['temperature_K'] != temperature or reference_frame != frame or other['disorder_shifts_cm'] != shifts:
+            raise ValueError('The reference linear origin must use the same temperature, rotating frame and disorder draws.')
+        offsets['fixed'] = other['calibration']['delta_cm']
+        if offsets['fixed'] is None:
+            raise ValueError('The independent reference linear B800 calibration is unresolved.')
     pols = sorted(set(sets) - {'isotropic_linear'})
     exp = {pol: models.load_lh2_exp_2des(temperature, pol, zip_path=raw) for pol in pols}
-    t1, t2, t3 = grid
-    if min(len(t1), len(t3)) < 2:
-        raise ValueError('Scoring requires at least two pump and detection samples.')
     for pol in pols:
         for draw, tiles in sets[pol].items():
             sets[pol][draw] = index_tiles(tiles, grid)
+    analysis_grid = []
+    for axis, end in zip(grid, (coherence_window, material_wait_end, coherence_window), strict=True):
+        if end is not None and end not in axis:
+            raise ValueError(f'Analysis endpoint {end:g} fs is absent from the completed material grid.')
+        analysis_grid.append(axis if end is None else axis[axis <= end])
+    t1, t2, t3 = analysis_grid
+    shape = tuple(map(len, analysis_grid))
+    if min(len(t1), len(t3)) < 2:
+        raise ValueError('Scoring requires at least two pump and detection samples.')
     selected = {}
     for pol, rec in exp.items():
         available = rec['t2'][(rec['t2'] >= 0) & (rec['t2'] <= min(t2[-1], 6000))]
@@ -217,32 +268,58 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
     report = dict(
         temperature_K=temperature,
         calibration=calibration,
-        draws=sorted(zero),
+        optical_origin_cm={name: offsets[name] for name in origins},
+        fixed_origin_source=None if origin_from is None else str(origin_from),
+        bath=bath_spec,
+        draws=draws, matched_linear=bool(zero),
+        disorder_shifts_cm={draw: model[draw][1].get('shift_cm') for draw in draws},
         orientation_seed=orientation_seed,
         independent_draw_groups=list(groups.values()),
         resolution_FWHM_cm=resolution,
         ordered_pulse_model=True,
+        separate_signed_ESA=separate_esa,
         material_last_wait_fs=float(t2[-1]),
+        coherence_windows_fs=[float(t1[-1]), float(t3[-1])],
+        saved_coherence_spacing_fs=[float(t1[1]), float(t3[1])],
+        propagation_dt_fs=settings['2des'][2],
+        response_settings=settings['2des'][0],
+        source_material_grid_fs=[axis.tolist() for axis in grid],
+        source_guide_wait_fs=settings['2des'][1],
+        analysis_grid_fs=[axis.tolist() for axis in analysis_grid],
         metrics={},
         input_records=inputs,
         overlap_dimer={},
     )
-    arrays = {
-        'linear_time_fs': linear_times,
-        'linear_mean_correlation': linear_mean,
-        'rotating_frame_cm': frame,
-    }
+    arrays = {'rotating_frame_cm': frame}
+    if zero:
+        arrays.update(linear_time_fs=linear_times, linear_mean_correlation=linear_mean)
     b800 = calibration['measured_B800_cm']
+    pixel = np.gradient(native)
+    qy = (native >= 11000.) & (native <= 13000.)
     b850 = 11595 if temperature == 293 else 11448
     red, blue, se, esa = (11460, 11750, 11370, 11900) if temperature == 293 else (11340, 11590, 11350, 11750)
     pairs = [(red, se), (red, esa), (blue, se), (blue, esa)]
     exp_scale = float(exp['MA']['s_real'][:, np.flatnonzero(exp['MA']['t2'] == 20)[0], :].max())
     for origin in origins:
-        delta = calibration['delta_cm'] if origin == 'calibrated' else 0.0
+        delta = offsets[origin]
+        if zero:
+            supported = qy & (abs(native-frame-delta) + pixel/2 < np.pi/(models.CM_TO_RAD_FS*linear_times[1]))
+            w = native[supported]
+            line = instrument.linear_spectrum(linear_times, linear_mean, frame+delta, w, pixel[supported], linear_fwhm)
+            key = 'linear_' + origin
+            arrays[key+'_native_cm'], arrays[key+'_measurement'] = w, absorption[supported]
+            arrays[key+'_unnormalized_prediction'] = line
+            if 'predicted_B850_height' in calibration:
+                prediction = line/calibration['predicted_B850_height']
+                arrays[key+'_prediction_over_B850'] = prediction
+                report.setdefault('linear_scores', {})[origin] = dict(
+                    rmse=float(np.sqrt(np.mean((prediction-absorption[supported])**2))),
+                    Qy_interval_cm=[11000., 13000.], native_points=len(w))
         for tail in tails:
             label = f'{origin}_{tail}'
             results, sem = {}, {}
             observations = {}
+            esa_maps = {}
             group_sums = defaultdict(list)
             normalizations = []
             for pol in pols:
@@ -267,17 +344,22 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                 idx = np.ix_(np.isin(rec['w1'], w1), np.isin(rec['t2'], target), np.isin(rec['w3'], w3))
                 measured = rec['s_real'][idx]
                 total, weighted_mean, m2, mass = 0., 0., 0., 0
+                esa_total = 0.
                 for group in groups.values():
                     n = len(group)
                     sums = 0.
                     for draw in group:
                         maps = instrument.material_spectrum(
-                            t1, t2, t3, ordered_responses(sets[pol][draw], tuple(map(len, grid))),
+                            t1, t2, t3, ordered_responses(sets[pol][draw], shape),
                             frame + delta, w1, target, w3, tail=tail, resolution=resolution,
                         )
                         if not np.all(np.isfinite(maps)):
                             raise FloatingPointError(f'Nonfinite calculated map for {draw}, {pol}.')
                         sums += maps
+                        if separate_esa:
+                            esa_total += instrument.material_spectrum(
+                                t1, t2, t3, ordered_responses(sets[pol][draw], shape, (('R3',), ('R6',))),
+                                frame + delta, w1, target, w3, tail=tail, resolution=resolution)
                     total += sums
                     if G > 1:
                         if pol == 'MA':
@@ -293,6 +375,8 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                         weighted_mean += (n**2 / combined) * diff
                         mass = combined
                 results[pol] = total / N
+                if separate_esa:
+                    esa_maps[pol] = esa_total/N
                 if G > 1:
                     residual = m2 + mass * (weighted_mean - results[pol])**2
                     sem[pol] = (np.sqrt(G/(G-1)) / N) * np.sqrt(residual)
@@ -300,7 +384,10 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
             scale = results['MA'][:, np.flatnonzero(selected['MA'] == 20)[0], :].max()
             if not np.isfinite(scale) or scale <= 0:
                 raise ValueError('Expected a positive calculated MA maximum at 20 fs.')
-            score = dict(MA20_experiment=exp_scale, MA20_theory=float(scale), maps={})
+            fit_t = exp['MA']['t2'][(exp['MA']['t2'] >= 100) & (exp['MA']['t2'] <= 6000)]
+            complete_kinetics = len(fit_t) >= 3 and fit_t[0] == 100 and fit_t[-1] == 6000 and np.all(np.isin(fit_t, selected['MA']))
+            score = dict(MA20_experiment=exp_scale, MA20_theory=float(scale), maps={},
+                         complete_100_to_6000_fs_MA_series=bool(complete_kinetics))
             readings = {}
             if G > 1:
                 # Omit the same independent group in every channel. Keep the
@@ -320,6 +407,8 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                 w1, w3, t = (arrays[key + s] for s in ('_pump_cm', '_probe_cm', '_waiting_fs'))
                 maps, measured = results[pol] / scale, observations[pol] / exp_scale
                 arrays[key + '_prediction'], arrays[key + '_measurement'] = maps, measured
+                if separate_esa:
+                    arrays[key + '_signed_ESA_prediction'] = esa_maps[pol]/scale
                 if pol in sem:
                     arrays[key + '_ensemble_sem_over_MA20'] = sem[pol] / scale
                 score['maps'][pol] = dict(
@@ -336,8 +425,7 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                         )
                         trace = fixed_window(w1, w3, stack, temperature)
                         arrays[key + '_' + name + '_crosspeak'] = trace
-                        fit_t = exp[pol]['t2'][(exp[pol]['t2'] >= 100) & (exp[pol]['t2'] <= 6000)]
-                        if np.all(np.isin(fit_t, t)):
+                        if complete_kinetics:
                             score[name + '_crosspeak_tau_ps'] = kinetics(t, trace)
                             if name == 'prediction' and G > 1:
                                 taus = [kinetics(t, curve) for curve in normalized_area]
@@ -414,14 +502,19 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--response', type=Path, nargs='+', required=True)
-    p.add_argument('--linear', type=Path, nargs='+', required=True)
+    p.add_argument('--linear', type=Path, nargs='+', default=[],
+                   help='Matched linear files, required for independent calibration. Absolute/fixed numerical controls may omit them.')
     p.add_argument('--raw', type=Path, required=True, help='Original LH2_raw_data.zip (Zenodo v1).')
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--delays', help='Optional exact experimental delays (comma-separated fs).')
     p.add_argument('--pulse', nargs='+', choices=['taper', 'hard', 'impulsive'], default=['taper', 'hard'])
     p.add_argument(
-        '--origins', nargs='+', choices=['absolute', 'calibrated'], default=['absolute', 'calibrated']
+        '--origins', nargs='+', choices=['absolute', 'calibrated', 'fixed'], default=['absolute', 'calibrated']
     )
+    p.add_argument('--origin-from', type=Path, help='Use the linear calibration from this score file for the fixed origin.')
+    p.add_argument('--separate-esa', action='store_true', help='Also transform the signed R3 and R6 pathways by themselves.')
+    p.add_argument('--coherence-window', type=float, help='Analyze an exact t1 and t3 prefix of the completed material in fs.')
+    p.add_argument('--material-wait-end', type=float, help='Analyze a waiting prefix ending at this exact material delay in fs.')
     p.add_argument('--resolution', type=float, nargs=2, default=[33.0, 55.0], metavar=('PUMP', 'PROBE'))
     p.add_argument(
         '--linear-fwhm', type=float, default=0.0, help='Additional 1D instrumental Gaussian FWHM, cm⁻¹.'
@@ -448,6 +541,10 @@ def main():
         resolution=a.resolution,
         linear_fwhm=a.linear_fwhm,
         band=a.b800_band,
+        origin_from=a.origin_from,
+        separate_esa=a.separate_esa,
+        coherence_window=a.coherence_window,
+        material_wait_end=a.material_wait_end,
     )
     print(json.dumps(report, indent=2))
 

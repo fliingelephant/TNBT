@@ -26,51 +26,69 @@ def pulse_field(tail):
     return field
 
 
-def linear_origin(t, corr, frame, temp_k, fwhm_cm=0.0, band=None):
-    """Calibrate to the independent B800 peak after instrumental pixel averaging."""
+def measured_linear(temp_k):
+    """Native independent warm absorption or cold local-oscillator absorption."""
+    warm = temp_k == 293
+    name = 'keil_absorption_293K_spectrometer.csv' if warm else 'keil_absorption_local_oscillator.csv'
+    data = np.loadtxt(DATA_DIR / name, delimiter=',', skiprows=1)
+    w, y = (data[:, 1], data[:, 2]) if warm else (data[:, 0], data[:, 1])
+    order = np.argsort(w)
+    return name, w[order], y[order]
+
+
+def linear_spectrum(t, corr, frame, freq, pixel, fwhm_cm):
+    """Causal absorption on specified optical frequencies, averaged over each native pixel."""
+    t, freq = np.asarray(t), np.asarray(freq)
+    window = np.exp(-0.5 * (fwhm_cm * CM_TO_RAD_FS * t / 2.354820045) ** 2)
+    window[0] *= 0.5
+    pixels = np.sinc(np.asarray(pixel)[..., None] * CM_TO_RAD_FS * t / (2 * np.pi))
+    return freq * t[1] * ((np.exp(1j * CM_TO_RAD_FS * np.outer(freq-frame, t)) * pixels) @ (corr * window)).real
+
+
+def linear_origin(t, corr, frame, temp_k, fwhm_cm=0.0, band=None, *, require_b800=True):
+    """Locate the material bands and register B800 to its native measured linear peak."""
     t = np.asarray(t)
     if len(t) < 3 or t[0] != 0 or not np.allclose(np.diff(t), t[1]):
         raise ValueError('Linear calibration requires a uniform causal time record.')
-    if band is None:
-        h = np.loadtxt(DATA_DIR / f'H_vertical_{temp_k}K.csv', delimiter=',', skiprows=1)[:, 1:]
-        sites = np.genfromtxt(DATA_DIR / 'sites.csv', names=True, delimiter=',', dtype=None, encoding='utf8')
-        mu = np.column_stack([sites[f'dipole_{a}_source_units'] for a in 'xyz'])
-        eig, u = np.linalg.eigh(h)
-        strength = ((u.T @ mu) ** 2).sum(axis=1)
-        b800 = (u[1::3] ** 2).sum(axis=0) > 0.5
-        red, blue = [eig[np.argmax(np.where(mask, strength, -1))] for mask in (~b800, b800)]
-        band = (blue - (blue - red) / 2, blue + (blue - red) / 2)
-    target = 12468.83 if temp_k == 293 else 12458.63
-    source = (
-        'keil_absorption_293K_spectrometer.csv' if temp_k == 293 else 'keil_absorption_local_oscillator.csv'
-    )
-    data = np.loadtxt(DATA_DIR / source, delimiter=',', skiprows=1)
-    native = np.sort(data[:, int(temp_k == 293)])
-    k = np.searchsorted(native, target)
-    pixel = (native[k + 1] - native[k - 1]) / 2
+    h = np.loadtxt(DATA_DIR / f'H_vertical_{temp_k}K.csv', delimiter=',', skiprows=1)[:, 1:]
+    sites = np.genfromtxt(DATA_DIR / 'sites.csv', names=True, delimiter=',', dtype=None, encoding='utf8')
+    mu = np.column_stack([sites[f'dipole_{a}_source_units'] for a in 'xyz'])
+    eig, u = np.linalg.eigh(h)
+    strength = ((u.T @ mu) ** 2).sum(axis=1)
+    blue_mask = (u[1::3] ** 2).sum(axis=0) > 0.5
+    red, blue = [eig[np.argmax(np.where(mask, strength, -1))] for mask in (~blue_mask, blue_mask)]
+    radius = (blue-red)/2
+    source, native, measured = measured_linear(temp_k)
+    pixels = np.gradient(native)
     nyquist = np.pi / (CM_TO_RAD_FS * t[1])
-    if not (frame - nyquist < band[0] < band[1] < frame + nyquist) or fwhm_cm < 0:
-        raise ValueError('B800 band or linewidth outside the supported linear spectrum.')
-    freq = np.arange(np.ceil(band[0]), band[1] + 0.5, 1.0)
-    # First sample has half weight at the causal boundary. Pixel integration is a sinc in time.
-    window = np.sinc(pixel * CM_TO_RAD_FS * t / (2 * np.pi)) * np.exp(
-        -0.5 * (fwhm_cm * CM_TO_RAD_FS * t / 2.354820045) ** 2
-    )
-    window[0] *= 0.5
-    line = freq * (np.exp(1j * CM_TO_RAD_FS * np.outer(freq - frame, t)) @ (corr * window)).real
-    peak = int(np.argmax(line))
-    if peak in (0, len(freq) - 1) or line[peak] <= 0:
-        raise ValueError('The linear B800 maximum is unresolved inside the declared band.')
-    curvature = line[peak - 1] - 2 * line[peak] + line[peak + 1]
-    position = freq[peak] + 0.5 * (line[peak - 1] - line[peak + 1]) / curvature
-    return dict(
-        delta_cm=float(target - position),
-        predicted_B800_cm=float(position),
-        measured_B800_cm=target,
-        native_pixel_cm=float(pixel),
-        additional_fwhm_cm=fwhm_cm,
-        model_band_cm=list(band),
-    )
+    result = dict(measurement_source=source, additional_fwhm_cm=fwhm_cm)
+    for name, search, region in [('B800', band if band is not None else (blue-radius, blue+radius), (12050., 12850.)),
+                                 ('B850', (red-radius, red+radius), (11000., 12050.))]:
+        if not (frame-nyquist < search[0] < search[1] < frame+nyquist) or fwhm_cm < 0:
+            raise ValueError(f'{name} band or linewidth outside the supported linear spectrum.')
+        index = int(np.argmax(np.where((native >= region[0]) & (native <= region[1]), measured, -np.inf)))
+        result['measured_'+name+'_cm'] = float(native[index])
+        freq = np.arange(np.ceil(search[0]), search[1]+0.5, 1.0)
+        line = linear_spectrum(t, corr, frame, freq, pixels[index], fwhm_cm)
+        peak = int(np.argmax(line))
+        resolved = peak not in (0, len(freq)-1) and line[peak] > 0
+        if not resolved and name == 'B800' and require_b800:
+            raise ValueError('The linear B800 maximum is unresolved inside the declared band.')
+        if resolved:
+            curvature = line[peak-1] - 2*line[peak] + line[peak+1]
+            offset = 0.5*(line[peak-1]-line[peak+1])/curvature
+            result['predicted_'+name+'_cm'] = float(freq[peak]+offset)
+            if name == 'B850':
+                result['predicted_B850_height'] = float(line[peak]-0.5*curvature*offset**2)
+        else:
+            result['predicted_'+name+'_cm'] = None
+        if name == 'B800':
+            result.update(delta_cm=float(native[index]-result['predicted_B800_cm']) if resolved else None,
+                          native_pixel_cm=float(pixels[index]), model_band_cm=list(search))
+    result['measured_gap_cm'] = result['measured_B800_cm'] - result['measured_B850_cm']
+    if result['predicted_B850_cm'] is not None and result['predicted_B800_cm'] is not None:
+        result['predicted_gap_cm'] = result['predicted_B800_cm'] - result['predicted_B850_cm']
+    return result
 
 
 def _resolution_axis(native, fwhm):

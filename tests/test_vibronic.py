@@ -84,7 +84,10 @@ def test_guided_sweep_preserves_weak_complex_readout_after_basis_rotation(method
     bright = product_state([0, 1], (v.conj(), v.conj()))
     amplitude = 1.e-9 * np.exp(.71j)
     state = combine((dark, bright), (1., amplitude), 2)
-    h = VibronicHamiltonian(np.zeros((2, 2)), (((np.eye(2), np.zeros((2, 2))),),) * 2)
+    # Both branches are zero-energy eigenstates of this coupled Hamiltonian.
+    # Keep the covariance test on the actual TDVP path for each sweep method.
+    y = np.array([[0., -1j], [1j, 0.]])
+    h = VibronicHamiltonian(-2*np.eye(2), (((np.diag([1., -1.]), y),),) * 2)
     guide = fit_guide((bright,), (1.e-40,), 1)
     free = h.step(state, .1, 1, expansion=2, method=method)
     measured = h.step(state, .1, 1, expansion=2, method=method, guide=guide)
@@ -101,7 +104,7 @@ def test_bond_rank_schedule_tracks_nuclear_cut_positions(method):
     entangled = combine((left, right), (.8, .6j), caps)
     assert tuple(core.shape[-1] for core in entangled[:-1]) == caps
     z = np.diag([.1, -.1])
-    h = VibronicHamiltonian(np.zeros((2,2)), (((np.eye(2), z),),) * 3)
+    h = VibronicHamiltonian(np.zeros((2,2)), (((np.outer(e, e.conj()), z),),) * 3)
     evolved = h.step(entangled, .25, caps, method=method, expansion=2)
     expected = (np.exp(-.25j*.3/HBAR_EV_FS) * .8*amplitudes(left)
                 + np.exp(.25j*.1/HBAR_EV_FS) * .6j*amplitudes(right))
@@ -111,3 +114,31 @@ def test_bond_rank_schedule_tracks_nuclear_cut_positions(method):
     np.testing.assert_allclose(amplitudes(limited), .8*amplitudes(left), atol=3e-12)
     with pytest.raises(ValueError, match='3 positive bond ranks'):
         h.step(entangled, .25, (1, 2))
+
+
+def test_exact_separable_electronic_and_ancillary_oscillator_evolution():
+    # Scalar factors may occur on either side of the tensor product.
+    # The incoming packet entangles electronics, two vibrations, and an ancilla.
+    x = np.array([[0, 1.], [1., 0]])
+    y = np.array([[0, -1j], [1j, 0]])
+    z = np.diag([1., -1.])
+    e = np.eye(2)
+    terms = (((2*e, .27*y), (.15*x, 2*e)), ((e, .4*x),))
+    h = VibronicHamiltonian(.18*z, terms, (2, 1))
+    a = product_state([1, 0], (np.diag(np.sqrt([.7, .3])), [1, 0]))
+    b = product_state([0, 1], (np.array([[0, 1], [1j, 0]])/np.sqrt(2), [0, 1]))
+    initial = combine((a,b), (.8, .6j), 2)
+    dt = 11.75
+    axes = [.18*z+.3*x, .54*y, np.zeros((2,2)), .4*x]
+    matrix = reduce(np.kron, (expm(-1j*dt*op/HBAR_EV_FS) for op in axes))
+    expected = matrix @ amplitudes(initial)
+    # A one-dimensional Krylov space cannot evolve this wavepacket exactly.
+    final = h.step(initial, dt, (2,2), krylov=1)
+    np.testing.assert_allclose(amplitudes(final), expected, atol=4e-13)
+    assert [v.shape for v in initial] == [v.shape for v in final]
+    back = h.step(final, -dt, 2, krylov=1, method='two-site')
+    np.testing.assert_allclose(amplitudes(back), amplitudes(initial), atol=5e-13)
+    cropped = h.step(initial, dt, (1,2), krylov=1)
+    same_cut = combine((final,), (1.,), (1,2))
+    np.testing.assert_allclose(amplitudes(cropped), amplitudes(same_cut), atol=5e-13)
+    assert cropped[0].shape[-1] == 1

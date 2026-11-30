@@ -3,6 +3,7 @@ import argparse
 from hashlib import sha256
 import json
 import os
+import resource
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import perf_counter
@@ -11,9 +12,9 @@ import jax
 import numpy as np
 
 from tnbt.checkpoint import OpticalCheckpoint
-from tnbt.vibronic import VibronicHamiltonian, bond_ranks, electronic_apply, electronic_density, inner, product_state
+from tnbt.vibronic import HBAR_EV_FS, VibronicHamiltonian, bond_ranks, electronic_apply, inner, product_state
 from tnbt.vibronic_response import (GaussianPump, ProbeBranch, PumpHierarchy,
-    detector_guides, paired_correlation, spectral_kernel)
+    detector_guides, order_statistics, paired_correlation, spectral_kernel)
 from .score import first_bright_peak
 from .model import (C1, C2, G, GV, SOURCES, TREE_ORDER, V, build_model,
                     primitive_dimensions)
@@ -50,6 +51,15 @@ def write_npz(path, **arrays):
             os.replace(f.name, path)
         finally:
             Path(f.name).unlink(missing_ok=True)
+
+
+def compute_resources():
+    device = jax.devices()[0]
+    stats = device.memory_stats() or {}
+    return dict(device_kind=str(device.device_kind), peak_device_bytes=stats.get("peak_bytes_in_use", -1),
+                peak_host_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1024 if os.uname().sysname == "Linux" else 1),
+                allocated_cpus=int(os.environ.get("SLURM_CPUS_PER_TASK", -1)),
+                slurm_job_id=os.environ.get("SLURM_JOB_ID", ""))
 
 
 def fingerprint(data):
@@ -121,7 +131,7 @@ def static_band(args, m, physical, band):
     signal = (spectral_kernel(energies, lag, frame, fwhm_eV=resolution, lifetime_fs=lifetime) @ corr).real
     result = dict(lag_fs=lag, correlation_real=corr.real, correlation_imag=corr.imag, frame_eV=frame,
                   fwhm_eV=resolution, lifetime_fs=lifetime, fingerprint=key,
-                  wall_s=elapsed, settings=json.dumps(physical))
+                  wall_s=elapsed, settings=json.dumps(physical), **compute_resources())
     if band == 'nedge':
         peak = first_bright_peak(energies, signal)
         result.update(raw_nedge_eV=energies, nedge_cm2=signal, raw_peak_eV=peak, shift_eV=398.7-peak)
@@ -139,12 +149,11 @@ def pump_and_probe(args, m):
                          not args.carrier_resolved, args.carrier_phase)
     pu = m.pump.sum(axis=0) if args.impulsive else m.pump[AXES.index(args.pump_axis)]
     pump = PumpHierarchy.from_manifolds(m.block(GV), G, V, pu, pulse)
-    seed = np.zeros(6, dtype=np.complex128)
-    seed[0] = 1.
+    ground = product_state([1.], m.thermal)
+    initial = (ground, None, None)
     if args.impulsive:
-        seed[1:5] = pu[1:, 0] / np.linalg.norm(pu[1:, 0])
-        seed[-1] = -.5
-    initial = product_state(seed, m.thermal)
+        excited = electronic_apply(ground, pu[1:, :1] / np.linalg.norm(pu[1:, 0]))
+        initial = (ground, excited, electronic_apply(ground,np.array([[-.5]])))
     groups = {}
     for axis in args.probe_axes.split(','):
         if axis == 'scalar':
@@ -190,7 +199,7 @@ def pump_manifest(args, physical):
     valence_variant = 'sala' if args.variant == 'primary' else args.variant
     declaration = dict(physical, variant=valence_variant, axis=args.pump_axis, start_fs=args.start_fs,
                        pulse_eV=args.pump_eV, intensity=args.intensity, width=args.pump_width,
-                       impulsive=args.impulsive)
+                       impulsive=args.impulsive, optical_representation='separate-orders/v1')
     if args.carrier_resolved:
         declaration.update(carrier_resolved=True, carrier_phase=args.carrier_phase)
     return declaration
@@ -210,11 +219,35 @@ def guide_read(args, manifest):
     return payload['valence'], payload['cores'], payload['training']
 
 
+def population_bounds(pump, args, steps):
+    """Triangle bound on the first-order packet of the time-discrete optical pulse."""
+    if args.impulsive:
+        return None
+    times = args.start_fs + args.dt * np.arange(steps+1)
+    drive = pump.pulse.coupling(times)
+    if not pump.pulse.rotating_wave:
+        drive = drive * (2*np.abs(np.cos(pump.pulse.photon_eV*times/HBAR_EV_FS +
+                                         pump.pulse.carrier_phase)))
+    increments = .5*args.dt/HBAR_EV_FS * (drive[:-1]+drive[1:])
+    return (np.linalg.norm(pump.moment,2)*np.r_[0.,np.cumsum(increments)])**2
+
+
+def measure_orders(state, bounds, step):
+    values = order_statistics(state,len(V))
+    if not np.isfinite(values).all() or abs(values[0]-1.) > 1.e-8:
+        raise FloatingPointError(f'Invalid ground norm at step {step}: {values[0]:.10g}.')
+    if bounds is not None and values[1:-1].sum() > bounds[step]*(1.+1e-7)+1e-13:
+        raise FloatingPointError(f'Excited population {values[1:-1].sum():.10g} exceeds '
+                                 f'the finite-pump bound {bounds[step]:.10g} at step {step}.')
+    return values
+
+
 def prepare_pump(args, pump, initial, indices, key, guide):
     root = args.output
     axis = args.pump_axis
     cursor = OpticalCheckpoint(root / f'pump-{axis}' / 'cursor.npz', key)
     steps = set(int(t) for t in indices)
+    bounds = population_bounds(pump,args,max(steps))
     with cursor.locked():
         missing = [t for t in steps if not pump_snap(root, axis, t, key).path.exists()]
         if not missing:
@@ -229,6 +262,7 @@ def prepare_pump(args, pump, initial, indices, key, guide):
         tick = perf_counter()
         while k <= max(missing):
             if k in steps and k in missing:
+                measure_orders(state,bounds,k)
                 jax.block_until_ready(state)
                 pump_snap(root, axis, k, key).save((state, elapsed + perf_counter() - tick))
             if k == max(missing):
@@ -268,6 +302,12 @@ def run_probe(args, pump, initial, branches, indices, key, vguide, cguides, shif
             delay = args.start_fs + t * args.dt
             files[t, axis, number] = root / f'probe-{name}-t{delay:g}.npz'
 
+    bounds = population_bounds(pump,args,max(indices))
+    measurement_settings = dict(physical, intensity_W_cm2=args.intensity, pump_fwhm_fs=args.pump_width,
+                                pump_eV=args.pump_eV, start_fs=args.start_fs, impulsive=args.impulsive,
+                                rotating_wave=not args.carrier_resolved, carrier_phase_rad=(
+                                    args.carrier_phase if args.carrier_resolved else 0.),
+                                observability=args.observability)
     task = fingerprint(dict(components=list(configs.values()), delays=indices.tolist()))
     journal = OpticalCheckpoint(root / f'probe-{args.pump_axis}-{task[:12]}-cursor.npz', task)
     cost = root / f'probe-{args.pump_axis}-{task[:12]}-cost.npz'
@@ -307,13 +347,11 @@ def run_probe(args, pump, initial, branches, indices, key, vguide, cguides, shif
             step_tick = perf_counter()
             if future and step == future[-1]:
                 future.pop()
-                reduced = np.asarray(electronic_density(valence))
-                preparation[step] = np.r_[reduced[0,0].real, np.diag(reduced)[1:5].real,
-                                          2*reduced[-1,0].real]
+                preparation[step] = measure_orders(valence,bounds,step)
                 for (axis,number), branch in groups.items():
                     entry = (step,axis,number)
                     if entry in pending:
-                        active[entry] = electronic_apply(valence, branch.launch)
+                        active[entry] = branch.launch(valence)
                         history[entry] = np.zeros_like(lags, dtype=np.complex128)
             peak = max(peak, len(active))
             records = tuple(active)
@@ -330,18 +368,20 @@ def run_probe(args, pump, initial, branches, indices, key, vguide, cguides, shif
                         orders = preparation[t]
                         diagnostics = dict(ground_norm=orders[0], excited_populations=orders[1:5],
                                            ground_order_two=orders[-1], order_two_trace=orders[1:].sum())
+                        if bounds is not None:
+                            diagnostics['excited_population_bound'] = bounds[t]
                     write_npz(files[entry], pump_axis=args.pump_axis, probe_axis=axis, core=number,
                         delay_fs=delay, energy_eV=energies, sigma_cm2=(weights@corr).real,
                         lag_fs=lags, correlation_real=corr.real, correlation_imag=corr.imag,
                         frame_eV=FRAME_EV, shift_eV=shift, wall_s=prior+perf_counter()-tick,
                         fwhm_eV=args.fwhm, lifetime_fs=args.lifetime, bin_eV=args.bin_width,
-                        fingerprint=configs[axis,number], settings=json.dumps(physical), **diagnostics)
+                        fingerprint=configs[axis,number], settings=json.dumps(measurement_settings), **diagnostics)
                     print(f'probe {args.pump_axis}/{axis}/X{number} {delay:g} fs', flush=True)
                     del active[entry]
                 else:
-                    active[entry] = groups[axis,number].hamiltonian.step(active[entry], args.dt,
+                    active[entry] = groups[axis,number].step(active[entry], args.dt,
                                         args.rank, guide=cguides.get(axis, {}).get(number), **opts)
-                    ncore += 1
+                    ncore += sum(s is not None for s in active[entry])
             if active or (future and args.pump_dir is None):
                 valence = pump.step(valence, args.start_fs+step*args.dt, args.dt, args.rank,
                                     guide=vguide, **opts)
@@ -356,7 +396,7 @@ def run_probe(args, pump, initial, branches, indices, key, vguide, cguides, shif
         elapsed = prior+perf_counter()-tick
         write_npz(cost, wall_s=elapsed, fingerprint=task, n_delays=len(indices), lag_fs=args.lag_fs,
                   valence_steps=nval,core_steps=ncore,peak_active=peak,step_wall_s=durations,
-                  supplied_valence=bool(args.pump_dir),components=list(configs.values()))
+                  supplied_valence=bool(args.pump_dir),components=list(configs.values()), **compute_resources())
         journal.path.unlink(missing_ok=True)
         print(f'probe work {nval} shared valence steps, {ncore} core steps, {elapsed:.3f} s', flush=True)
 
@@ -437,6 +477,7 @@ def main():
                 merged.update({k: nedge[k] for k in ('raw_nedge_eV','nedge_cm2','raw_peak_eV','shift_eV')})
                 write_npz(args.output / 'static.npz', **merged)
         return
+    data['optical_representation'] = 'separate-orders/v1'
     indices = grid_steps(numbers(args.delays), args.start_fs, args.dt)
     if len(set(indices)) != len(indices):
         arg.error('The delay list must be unique.')
@@ -479,7 +520,7 @@ def main():
             cursor.save(dict(training=training, setup=json.dumps(setup), valence=valence,
                              cores=core_guides, wall_s=elapsed))
             write_npz(args.output / f'guides-{args.pump_axis}-cost.npz', wall_s=elapsed,
-                      settings=json.dumps(setup), fingerprint=training)
+                      settings=json.dumps(setup), fingerprint=training, **compute_resources())
             print(f'guides {args.pump_axis} {elapsed:.3f} s', flush=True)
         return
     vguide, cguides, guidekey = guide_read(args, guide_context)

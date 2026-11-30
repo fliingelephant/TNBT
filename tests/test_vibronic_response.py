@@ -3,9 +3,9 @@ import numpy as np
 import pytest
 from scipy.linalg import expm
 
-from tnbt.vibronic import HBAR_EV_FS, electronic_apply, electronic_density, inner, product_state
+from tnbt.vibronic import HBAR_EV_FS, inner, product_state
 from tnbt.vibronic_response import (CROSS_SECTION, GaussianPump, ProbeBranch, PumpHierarchy,
-                                    detector_guides, paired_correlation, spectral_kernel)
+                                    detector_guides, order_statistics, paired_correlation, spectral_kernel)
 
 
 @pytest.mark.parametrize('carrier_resolved', [False, True])
@@ -26,7 +26,7 @@ def test_thermal_paired_response_against_finite_field_density_at_overlap(record_
     probe = np.array([[.31, .39j]])
     p = PumpHierarchy.from_manifolds((hv, (val_ops,), (2,)), (0,), (1,), uv, pulse)
     branch = ProbeBranch.from_manifolds((hc, (core_ops,), (2,)), probe, (0,), (1,), optical, xray)
-    v = product_state([1, 0, 0], (np.diag(np.sqrt(weights)),))
+    v = (product_state([1.], (np.diag(np.sqrt(weights)),)), None, None)
     snapshots = [v]
     opts = dict(krylov=16, method='two-site')
     for t in tgrid[:-1]:
@@ -35,16 +35,15 @@ def test_thermal_paired_response_against_finite_field_density_at_overlap(record_
     traces = []
     got = []
     for t in (5, 8, 14):  # −0.75, 0 and +1.5 fs probe delays
-        c = electronic_apply(snapshots[t], branch.launch)
+        c = branch.launch(snapshots[t])
         sample = []
         for u in range(6):
             sample.append(complex(paired_correlation(snapshots[t+u], c, branch)))
             if u != 5:
-                c = branch.hamiltonian.step(c, dt, 8, **opts)
+                c = branch.step(c, dt, 8, **opts)
         got.append(sample)
     for state in snapshots:
-        rho = np.asarray(electronic_density(state))
-        traces.append(rho[1, 1].real + 2*rho[0, 2].real)
+        traces.append(order_statistics(state,1)[1:].sum())
     trace_error = np.max(np.abs(traces))
     record_property('order_two_trace_error', trace_error)
     assert trace_error < 3e-12
@@ -106,9 +105,9 @@ def test_coherent_detector_adjoints_for_both_partners(monkeypatch, record_proper
     mu = np.array([[.33+.12j, .48]])
     pump = PumpHierarchy.from_manifolds((bare,(val,),(1,)),(0,),(1,),q,pu)
     branch = ProbeBranch.from_manifolds((np.array([[3.6]]),(core,),(1,)),mu,(0,),(1,),.77,3.)
-    initial = product_state([1.,0.,0.],([1.,0.],))
-    direction = product_state([.1+.3j,.21j,.6],([.7,.4j],))
-    core_direction = product_state([.2j,.15,.36],([.38j,.87],))
+    initial = (product_state([1.],([1.,0.],)),None,None)
+    direction = tuple(product_state([a],([.7,.4j],)) for a in (.1+.3j,.21j,.6))
+    core_direction = tuple(product_state([a],([.38j,.87],)) for a in (.2j,.15,.36))
     dt, t, nu = .15, 2, 3
     opts = dict(krylov=12, method='two-site')
     monkeypatch.setattr(response, 'fit_guide', lambda states, weights, rank: states)
@@ -124,17 +123,19 @@ def test_coherent_detector_adjoints_for_both_partners(monkeypatch, record_proper
             states.append(pump.step(states[-1],-.3+i*dt,dt,8,**opts))
         return states
     v, dv = packets(initial), packets(direction)
-    c = electronic_apply(v[t],branch.launch)
-    dc = electronic_apply(dv[t],branch.launch)
+    c = branch.launch(v[t])
+    dc = branch.launch(dv[t])
     injected = core_direction
     dval, dcore = 0., 0.
     for u,w in enumerate(kernel):
         dval += (w*(paired_correlation(dv[t+u],c,branch)+paired_correlation(v[t+u],dc,branch))).real
         dcore += (w*paired_correlation(v[t+u],injected,branch)).real
         if u != nu:
-            c,dc,injected = (branch.hamiltonian.step(s,dt,8,**opts) for s in (c,dc,injected))
-    val_error = abs(float(inner(v_duals[-1],direction).real - dval))
-    core_error = abs(float(inner(c_duals['test'][0][-1],core_direction).real - dcore))
+            c,dc,injected = (branch.step(s,dt,8,**opts) for s in (c,dc,injected))
+    v_gradient = sum(inner(duals[-1],state).real for duals,state in zip(v_duals,direction))
+    c_gradient = sum(inner(duals[-1],state).real for duals,state in zip(c_duals['test'][0],core_direction))
+    val_error = abs(float(v_gradient-dval))
+    core_error = abs(float(c_gradient-dcore))
     record_property('valence_detector_adjoint_error', val_error)
     record_property('core_detector_adjoint_error', core_error)
     assert max(val_error,core_error) < 2e-11
@@ -164,9 +165,46 @@ def test_rotating_wave_checkpoint_identity_and_carrier_phase():
                            intensity=1e11, pump_width=30., impulsive=False,
                            carrier_resolved=False, carrier_phase=0.)
     baseline = dict(variant='sala', axis='x', start_fs=-80., pulse_eV=4.66, intensity=1e11,
-                    width=30., impulsive=False)
+                    width=30., impulsive=False, optical_representation='separate-orders/v1')
     assert pump_manifest(args, {}) == baseline
     args.carrier_phase = np.pi/2
     assert pump_manifest(args, {}) == baseline
     args.carrier_resolved = True
     assert pump_manifest(args, {}) == dict(baseline, carrier_resolved=True, carrier_phase=np.pi/2)
+
+
+def test_low_rank_molecule_preserves_dark_ground_and_scales_each_pump_order(record_property):
+    from benchmarks.pyrazine_gas_xas.model import C1, G, GV, V, build_model
+
+    model = build_model(modes=(7,5,10,24), dimensions=(3,2,2,3))
+    ground = product_state([1.],model.thermal)
+    initial = (ground,None,None)
+    start, dt, steps = -60., 1., 20
+    block = model.block(GV)
+    optical = 1239.841984332/266.
+    branch = ProbeBranch.from_manifolds(model.block(C1),model.probe.sum(axis=0)[:2],G,V,optical,400.)
+    stats, overlaps = [], []
+    for intensity in (0.,1e11,2.5e10):
+        pump = PumpHierarchy.from_manifolds(block,G,V,model.pump[1],GaussianPump(optical,30.,intensity))
+        state = initial
+        for i in range(steps):
+            state = pump.step(state,start+i*dt,dt,2,expansion=2,krylov=6)
+        values = order_statistics(state,4)
+        reference = product_state([1.],model.free_modes(steps*dt))
+        assert abs(complex(inner(reference,state[0]))-1) < 3e-12
+        if not intensity:
+            assert state[1:] == (None,None)
+            np.testing.assert_array_equal(values[1:],0.)
+            continue
+        assert values[1:5].sum() < 3.e-4
+        stats.append(np.r_[values[1:],float(inner(state[2],state[2]).real)])
+        core = branch.launch(state)
+        for u in range(2):
+            state = pump.step(state,start+(steps+u)*dt,dt,2,expansion=2,krylov=6)
+            core = branch.step(core,dt,2,expansion=2,krylov=6)
+        overlaps.append(complex(paired_correlation(state,core,branch)))
+    np.testing.assert_allclose(stats[1][:-1],stats[0][:-1]/4,rtol=3e-9,atol=1e-17)
+    np.testing.assert_allclose(stats[1][-1],stats[0][-1]/16,rtol=3e-9,atol=1e-22)
+    np.testing.assert_allclose(overlaps[1],overlaps[0]/4,rtol=3e-9,atol=1e-17)
+    record_property('low_rank_population_at_minus_40_fs',stats[0][:4].sum())
+    record_property('weak_signal_scaling_relative_error',abs(4*overlaps[1]/overlaps[0]-1))

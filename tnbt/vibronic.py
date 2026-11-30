@@ -5,7 +5,7 @@ MPS cores with an electronic site first. A mode site has a physical oscillator
 index and an optional passive ancilla index, fused in that order. Public state
 operations return the orthogonality center at the electronic site.
 """
-from functools import partial
+from functools import lru_cache, partial
 from operator import index
 from typing import NamedTuple
 
@@ -56,6 +56,14 @@ def inner(bra, ket):
     for b, k in zip(bra, ket, strict=True):
         overlap = _overlap_left(overlap, b, k)
     return overlap[0, 0]
+
+
+@jax.jit
+def _physical_gate(core, gate):
+    left, fused, right = core.shape
+    physical = len(gate)
+    data = core.reshape(left, physical, fused // physical, right)
+    return jnp.einsum('qp,lpar->lqar', gate, data).reshape(core.shape)
 
 
 @jax.jit
@@ -337,8 +345,13 @@ class VibronicHamiltonian:
                     register(data[:, i, k].real, transition + transition.T)
                     register(data[:, i, k].imag, 1j * (transition - transition.T))
         self.sites = [_Electronic(jnp.asarray(np.stack([onsite, *channels.values()])))]
+        free_electronic = onsite
+        free_local = []
+        factors = tuple(channels.values())
         offset = 0
         for terms, d in zip(modes, self.dimensions):
+            free_mode = np.zeros((d, d))
+
             diagonals, matrices, diag_ids, dense_ids = [], [], [], []
             for index, coeffs in enumerate(channels, 1):
                 coeffs = coeffs[offset:offset+len(terms)]
@@ -346,6 +359,14 @@ class VibronicHamiltonian:
                 if not values:
                     continue
                 value = sum(values)
+                if free_local is not None:
+                    factor = factors[index-1]
+                    if np.array_equal(factor, factor[0,0] * eye):
+                        free_mode = free_mode + factor[0,0] * value
+                    elif np.array_equal(value, value[0,0] * np.eye(d)):
+                        free_electronic = free_electronic + value[0,0] * factor
+                    else:
+                        free_local = None
                 diagonal = np.diag(value)
                 if np.array_equal(value, np.diag(diagonal)):
                     if np.any(diagonal):
@@ -359,7 +380,18 @@ class VibronicHamiltonian:
                                     jnp.asarray(dense_ids, dtype=jnp.int32),
                                     jnp.asarray(np.asarray(matrices).reshape(-1, d, d))))
             offset += len(terms)
+            if free_local is not None:
+                free_local.append(free_mode)
         self.sites = tuple(self.sites)
+        self._spectra = None
+        if free_local is not None:
+            self._spectra = tuple(tuple(map(jnp.asarray, np.linalg.eigh(matrix)))
+                                  for matrix in (free_electronic, *free_local))
+            self._cached_gates = lru_cache(maxsize=4)(self._product_gates)
+
+    def _product_gates(self, dt_fs):
+        return tuple((vectors * jnp.exp((-1j * dt_fs / HBAR_EV_FS) * values)) @ vectors.conj().T
+                     for values, vectors in self._spectra)
 
     @property
     def width(self):
@@ -372,6 +404,8 @@ class VibronicHamiltonian:
         before each mode in chain order. The one-site sweep expands each nuclear
         suffix to its cap + expansion and truncates to its cap on the return.
         The two-site sweep performs ordinary two-site projector splitting.
+        A separable Hamiltonian evolves by its exact product of local unitaries.
+        Only an incoming bond above the requested cap requires compression.
         """
         caps = bond_ranks(rank, len(self.sites) - 1)
         if expansion < 0 or krylov < 1 or method not in ('one-site', 'two-site'):
@@ -379,6 +413,13 @@ class VibronicHamiltonian:
         if (len(state) != len(self.sites) or state[0].shape[1] != self.sites[0].operators.shape[-1]
                 or any(c.shape[1] != d*a for c, d, a in zip(state[1:], self.dimensions, self.ancillas))):
             raise ValueError('Wavepacket site dimensions differ from the Hamiltonian.')
+        if self._spectra is not None:
+            gates = (self._product_gates(dt_fs) if isinstance(dt_fs, jax.core.Tracer)
+                     else self._cached_gates(float(dt_fs)))
+            evolved = tuple(_physical_gate(core, gate) for core, gate in zip(state, gates, strict=True))
+            if any(core.shape[-1] > cap for core, cap in zip(evolved[:-1],caps,strict=True)):
+                return combine((evolved,), (1.,), caps, guide=guide)
+            return evolved
         op = self.sites
         dt = jnp.asarray(dt_fs, dtype=jnp.float64) / HBAR_EV_FS
         edge = jnp.zeros((self.width, 1, 1), dtype=jnp.complex128).at[0].set(1)

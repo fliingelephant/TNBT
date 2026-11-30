@@ -29,8 +29,15 @@ def provenance():
     import tnbt
 
     root = Path(tnbt.__file__).resolve().parent.parent
-    git = subprocess.run(['git', '-C', str(root), 'rev-parse', 'HEAD'], capture_output=True, text=True)
-    return dict(solver_path=str(root / 'tnbt'), revision=git.stdout.strip() or os.environ.get('TNBT_REVISION'),
+    revision = os.environ.get('TNBT_REVISION')
+    if not revision and (root / '.git').exists():
+        try:
+            git = subprocess.run(['git', '-C', str(root), 'rev-parse', 'HEAD'], capture_output=True, text=True)
+        except OSError:
+            revision = None
+        else:
+            revision = git.stdout.strip() if git.returncode == 0 else None
+    return dict(solver_path=str(root / 'tnbt'), revision=revision or None,
                 jax_version=jax.__version__, device=jax.devices()[0].device_kind)
 
 

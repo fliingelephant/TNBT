@@ -156,7 +156,10 @@ def _electronic_expm(action, state, dt, krylov_dim, conserve):
                 out = jnp.einsum('txib,tzb->txiz', v, a)
             else:
                 out = jnp.einsum('txy,tyib->txib', a, v)
-            result = result.at[dst].add(out)
+            if dst.ndim == 2:
+                result += jnp.take(out, dst, axis=0, mode='fill', fill_value=0).sum(axis=1)
+            else:
+                result = result.at[dst].add(out)
         return result
 
     if conserve:

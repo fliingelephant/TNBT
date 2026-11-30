@@ -617,6 +617,13 @@ def _local_action(state, lk, lb, mpo, rk, rb, *, use_ket, use_bra):
     groups = {}
     for entry, items in terms.items():
         src, dst, a, b = zip(*items)
+        if jax.default_backend() == 'gpu' and len(set(dst)) < len(dst):
+            # Each block gathers its MPO terms in a fixed order. Padding reads zero.
+            rows = [[] for _ in keys]
+            for i, target in enumerate(dst):
+                rows[target].append(i)
+            width = max(map(len, rows))
+            dst = [row + [len(items)] * (width - len(row)) for row in rows]
         groups[entry] = (jnp.asarray(src, dtype=jnp.int32), jnp.asarray(dst, dtype=jnp.int32),
                          jnp.stack(a), None if b[0] is None else jnp.stack(b))
 

@@ -1,0 +1,110 @@
+{
+  "x": {
+    "cases": {
+      "0": {
+        "ground_norm": 0.9999999999999933,
+        "excited_populations": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "ground_order_two": 0.0,
+        "order_two_trace": 0.0,
+        "excited_population_bound": 0.0,
+        "sigma_cm2": [
+          0.0,
+          0.0
+        ]
+      },
+      "1": {
+        "ground_norm": 0.9999999999999933,
+        "excited_populations": [
+          4.138064798346373e-07,
+          1.4919873915242365e-07,
+          1.2834935551815565e-07,
+          1.366972456098626e-08
+        ],
+        "ground_order_two": -7.230617837194137e-07,
+        "order_two_trace": -1.8037484653210845e-08,
+        "excited_population_bound": 2.706141670998492e-05,
+        "sigma_cm2": [
+          9.722833242472955e-25,
+          5.423655903027234e-25
+        ]
+      },
+      "0.25": {
+        "ground_norm": 0.9999999999999933,
+        "excited_populations": [
+          1.0345161995865933e-07,
+          3.729968478810591e-08,
+          3.208733887953891e-08,
+          3.417431140246565e-09
+        ],
+        "ground_order_two": -1.8076544592985344e-07,
+        "order_two_trace": -4.509371163302711e-09,
+        "excited_population_bound": 6.76535417749623e-06,
+        "sigma_cm2": [
+          2.430708310618239e-25,
+          1.3559139757568086e-25
+        ]
+      }
+    },
+    "relative_excitation_scaling_error": 0.0,
+    "relative_signal_scaling_error": 0.0
+  },
+  "y": {
+    "cases": {
+      "0": {
+        "ground_norm": 0.9999999999999933,
+        "excited_populations": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "ground_order_two": 0.0,
+        "order_two_trace": 0.0,
+        "excited_population_bound": 0.0,
+        "sigma_cm2": [
+          0.0,
+          0.0
+        ]
+      },
+      "1": {
+        "ground_norm": 0.9999999999999933,
+        "excited_populations": [
+          7.86539375205752e-06,
+          7.655937767555936e-06,
+          0.00010834940911322094,
+          2.8145876983753916e-06
+        ],
+        "ground_order_two": -0.00012807027418713403,
+        "order_two_trace": -1.3849458559242358e-06,
+        "excited_population_bound": 0.00029113754553270176,
+        "sigma_cm2": [
+          2.2518065931711613e-23,
+          1.3656002179808848e-23
+        ]
+      },
+      "0.25": {
+        "ground_norm": 0.9999999999999933,
+        "excited_populations": [
+          1.96634843801438e-06,
+          1.913984441888984e-06,
+          2.7087352278305234e-05,
+          7.036469245938479e-07
+        ],
+        "ground_order_two": -3.201756854678351e-05,
+        "order_two_trace": -3.4623646398105896e-07,
+        "excited_population_bound": 7.278438638317544e-05,
+        "sigma_cm2": [
+          5.629516482927903e-24,
+          3.414000544952212e-24
+        ]
+      }
+    },
+    "relative_excitation_scaling_error": 0.0,
+    "relative_signal_scaling_error": 0.0
+  }
+}

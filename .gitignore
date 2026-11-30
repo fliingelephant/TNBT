@@ -13,6 +13,9 @@ benchmarks/external_data/
 benchmarks/fmo7_2des/data/
 *.npz
 !tests/data/lh2_gpu_svd_inputs.npz
+!benchmarks/pyrazine_gas_xas/results/calibration/*.npz
+!benchmarks/pyrazine_gas_xas/results/traces/*/correlations.npz
+!benchmarks/pyrazine_gas_xas/results/reference/*.npz
 *.npy
 *.mat
 *.zip

@@ -1,0 +1,50 @@
+{
+  "band_energies_eV": [
+    395.3,
+    396.4
+  ],
+  "all_delays_fs": [
+    -40.0,
+    -30.0,
+    -20.0,
+    -10.0,
+    0.0,
+    10.0,
+    20.0,
+    30.0,
+    40.0,
+    50.0,
+    60.0,
+    70.0,
+    80.0,
+    90.0,
+    100.0,
+    110.0,
+    120.0,
+    130.0,
+    140.0
+  ],
+  "baseline_OD": [
+    0.000786775,
+    -0.00099812
+  ],
+  "joint_L2_OD": 0.043288066638592214,
+  "contrast_at_90_fs": 0.14295013569590187,
+  "normalized_between_scan_sd_rms": 0.03362848143640744,
+  "static_peak_eV": 398.69999,
+  "transform_limited_pump_fwhm_eV": 0.06083170162284868,
+  "uv": [
+    {
+      "temperature_K": 298.0,
+      "bright_max_nm": 257.28,
+      "pump_weighted_cm2": 5.720616585393917e-18,
+      "beam_centre_excitation": 0.02439427162444331
+    },
+    {
+      "temperature_K": 353.0,
+      "bright_max_nm": 257.0,
+      "pump_weighted_cm2": 4.997652013594247e-18,
+      "beam_centre_excitation": 0.021326495091038296
+    }
+  ]
+}

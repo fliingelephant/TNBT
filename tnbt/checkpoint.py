@@ -1,4 +1,4 @@
-"""Atomic, data-only checkpoints for optical measurements and their material cursors."""
+"""Atomic, data-only checkpoints for measurements and evolution cursors."""
 from contextlib import contextmanager
 import json
 import os
@@ -10,8 +10,8 @@ import numpy as np
 _FORMAT = 2
 
 
-class OpticalCheckpoint:
-    """A single committed measurement cursor identified by the experiment fingerprint."""
+class Checkpoint:
+    """A committed numerical tree identified by its experiment fingerprint."""
 
     def __init__(self, path, key):
         self.path = Path(path)
@@ -45,7 +45,7 @@ class OpticalCheckpoint:
             if id(x) not in indices:
                 a = np.asarray(x)
                 if a.dtype.hasobject:
-                    raise TypeError(f'Unsupported optical checkpoint value: {type(x).__name__}')
+                    raise TypeError(f'Unsupported checkpoint value: {type(x).__name__}')
                 indices[id(x)] = len(arrays)
                 arrays.append(a)
             return ['array', indices[id(x)]]
@@ -75,7 +75,7 @@ class OpticalCheckpoint:
         with archive as data:
             version, key, tree = json.loads(str(data['manifest']))
             if version != _FORMAT or key != self.key:
-                raise ValueError('Checkpoint belongs to a different optical calculation or format.')
+                raise ValueError('Checkpoint belongs to a different calculation or format.')
 
             arrays = {}
 
@@ -95,5 +95,5 @@ class OpticalCheckpoint:
                     return tuple(decode(v) for v in item)
                 if kind == 'list':
                     return [decode(v) for v in item]
-                raise ValueError(f'Unknown optical checkpoint field: {kind}')
+                raise ValueError(f'Unknown checkpoint field: {kind}')
             return decode(tree)

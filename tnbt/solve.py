@@ -134,13 +134,24 @@ def solve(
     custom_gates=None,
     custom_metric=None,
     future_metric=None,
+    resume=None,
+    checkpoint=None,
+    checkpoint_stride=32,
+    propagator_id=None,
 ):
     """Evolve a single-exciton open quantum system on `comb_1ex`.
 
     `custom_metric` supplies the Gaussian bath norm and boundary coordinates
     under the LocalMetric contract. guide_times_fs selects lags on the integration grid.
     Their trapezoid weights can be replaced with guide_weights. The default uses the
-    entire finite horizon, including the immediate output.
+    entire finite horizon, including the immediate output. Electronic targets
+    can be Hermitian matrices or real one-dimensional vectors of diagonal entries.
+
+    checkpoint(cursor) receives the open Strang state, the fitted guide and the
+    next output index after every checkpoint_stride output intervals. It also
+    receives the initial and final cursors. Passing a saved cursor as resume
+    emits only the remaining outputs. A custom propagator or expansion hook
+    needs a stable propagator_id describing its parameters for checkpointing.
     """
     back_exact = exact_constraint(observability)
     n_sites, hamiltonian, rho0, bath_spec, dt_out, t_max = _unpack_case(case)
@@ -175,6 +186,22 @@ def solve(
     trace_vecs = [lm.trace_vec for lm in leg_metrics]
     arm_exacts = [None if back_exact is None else ('e0' if tv is None else tv) for tv in trace_vecs]
 
+    if resume is not None or checkpoint is not None:
+        if checkpoint is not None and (not isinstance(checkpoint_stride, (int, np.integer)) or checkpoint_stride < 1):
+            raise ValueError('checkpoint_stride must be a positive integer.')
+        if propagator_id is None:
+            if propagator is not None or (expander is not None and expander is not comb_1ex.expand_bond_cbe):
+                raise ValueError('Checkpointing a custom electronic evolution requires propagator_id.')
+            propagator_id = ('tdvp', expander is not None)
+        fingerprint = provenance(
+            'single-exciton/open-strang/v1', hamiltonian, rho0, bath_spec, custom_gates, leg_metrics,
+            t_max, dt_out, step_fs, degree, arm_rank, back_rank, basis, observability, observables,
+            dual_iters, max_lags, guide_times_fs, guide_weights, stop_tol, dual_arm_rank, dual_back_rank,
+            bundle_rank, backbone_bt, backbone_bundle_rank, seed, k_exp, krylov_dim, propagator_id, future_metric,
+        )
+        if resume is not None and resume['fingerprint'] != fingerprint:
+            raise ValueError('Cursor belongs to a different single-exciton calculation.')
+
     if propagator is None:
         propagator = comb_1ex.make_tdvp_propagator(
             hamiltonian, k_exp=k_exp, krylov_dim=krylov_dim, expander=expander,
@@ -198,9 +225,15 @@ def solve(
 
     site_dims = tuple((g.shape[-1],) * g.shape[0] for g in raw_gates_list)
     arm_cuts = any(site_dims)
-    fut = _guide(run_pass, observability, dual_iters, future_metric, observables,
-                 arm_cuts, backbone_bt and n_sites > 1, ('single-exciton', basis, site_dims, tuple(leg_metrics)),
-                 (hamiltonian, bath_spec, custom_gates), rho0)
+    if resume is None:
+        fut = _guide(run_pass, observability, dual_iters, future_metric, observables,
+                     arm_cuts, backbone_bt and n_sites > 1, ('single-exciton', basis, site_dims, tuple(leg_metrics)),
+                     (hamiltonian, bath_spec, custom_gates), rho0)
+    else:
+        fut = dict(resume['guide'])
+        for key in ('bundles', 'back_bundle', 'back_arm_bases'):
+            if key in fut:
+                fut[key] = jax.tree.map(jnp.asarray, fut[key])
 
     bundles, back_bundle = fut['bundles'], fut['back_bundle']
     schedule = output_schedule(t_max, dt_out, step_fs)
@@ -232,20 +265,29 @@ def solve(
     ))
     rotations = dict(zip(durations, spectral_maps(hamiltonian, jnp.asarray(durations, dtype=hamiltonian.real.dtype))))
 
-    arms = [
-        arm_ops.product_arm(site_dims[s], leg_metrics[s].init_vec, arm_rank, dtype=raw_gates_list[s].real.dtype)
-        for s in range(n_sites)
-    ]
-    arm_dims = [a[0].shape[0] if len(a) > 0 else 1 for a in arms]
-    roots = comb_1ex.canonicalize(comb_1ex.matrix_network(rho0), cap=back_rank, exact=back_exact, arm_dims=arm_dims)
-    arm_transfers = comb.initial_overlaps(fut, arms)
-    log_taus = (0.,) * n_sites
+    if resume is None:
+        arms = [
+            arm_ops.product_arm(site_dims[s], leg_metrics[s].init_vec, arm_rank, dtype=raw_gates_list[s].real.dtype)
+            for s in range(n_sites)
+        ]
+        arm_dims = [a[0].shape[0] if len(a) > 0 else 1 for a in arms]
+        roots = comb_1ex.canonicalize(comb_1ex.matrix_network(rho0), cap=back_rank, exact=back_exact, arm_dims=arm_dims)
+        arm_transfers = comb.initial_overlaps(fut, arms)
+        log_taus = (0.,) * n_sites
+        coarse = next_output = 0
+    else:
+        coarse, next_output = resume['coarse_step'], resume['next_output']
+        roots, arms, arm_transfers, log_taus = jax.tree.map(jnp.asarray, resume['state'])
     frame = (comb_1ex.output_frame(roots, log_taus=log_taus) if back_exact is not None
              else comb_1ex.output_frame(roots, arms, trace_vecs))
 
     times, rhos = [], []
-    coarse, center = 0, 0
-    for time_fs, target, offset in schedule:
+    center = n_sites - 1 if coarse else 0
+    if checkpoint is not None:
+        # The physical frame is reconstructed from the fingerprinted model.
+        saved_guide = {key: value for key, value in fut.items() if key != 'frame'}
+    for index in range(next_output, len(schedule)):
+        time_fs, target, offset = schedule[index]
         advanced = coarse < target
         while coarse < target:
             duration = step_fs / 2 if coarse == 0 else step_fs
@@ -275,12 +317,20 @@ def solve(
         else:
             times.append(time_fs)
             rhos.append(np.asarray(rho))
+        if checkpoint is not None and (index % checkpoint_stride == 0 or index + 1 == len(schedule)):
+            # Observation closes a separate view. Continue from the open integer-step state.
+            state = jax.tree.map(lambda x: x, (roots, arms, arm_transfers, log_taus))
+            checkpoint(dict(fingerprint=fingerprint, coarse_step=coarse, next_output=index + 1,
+                            state=state, guide=saved_guide))
 
     info = {
         **fut['info'], 'step_fs': step_fs, 'degree': degree, 'arm_rank': arm_rank,
         'back_rank': back_rank, 'shared_bath': shared_bath, 'basis': basis,
     }
-    return info if emit is not None else (np.asarray(times), np.stack(rhos), info)
+    if emit is not None:
+        return info
+    densities = np.stack(rhos) if rhos else np.empty((0, n_sites, n_sites), dtype=rho0.dtype)
+    return np.asarray(times), densities, info
 
 
 # ---------------------------------------------------------------------------

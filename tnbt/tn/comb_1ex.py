@@ -66,6 +66,10 @@ def _givens(matrix, index, c, s, axis):
 @jax.jit
 def _seed_spectrum(matrix, tol):
     matrix = matrix.astype(jnp.result_type(matrix, 0j))
+    if matrix.ndim == 1:
+        # A population detector has no coherence channels on any cut.
+        return (matrix.real, jnp.empty(0, matrix.real.dtype),
+                jnp.empty((matrix.size, 0), matrix.dtype), jnp.empty(0, bool))
     h = 0.5 * (matrix + matrix.conj().T)
     values, vectors = jnp.linalg.eigh(h)
     nonzero = jnp.abs(values) > tol * jnp.max(jnp.abs(values))
@@ -84,7 +88,7 @@ def _seed_site(diagonal, values, vectors, indices, site):
 
 
 def matrix_network(matrix, tol=None):
-    """Encode a Hermitian matrix in the supported single-exciton sectors."""
+    """Encode a Hermitian matrix, or its real diagonal supplied as a vector."""
     matrix = jnp.asarray(matrix)
     n = matrix.shape[0]
     rtol = n * jnp.finfo(jnp.result_type(matrix, 0j)).eps if tol is None else tol
@@ -1560,7 +1564,10 @@ def build_future(
         if isinstance(obs, (jnp.ndarray, np.ndarray)):
             mat = jnp.asarray(obs)
             if adjoint:
-                mat = mat - (jnp.trace(mat) / float(n_sites)) * jnp.eye(n_sites, dtype=mat.dtype)
+                if mat.ndim == 1:
+                    mat = mat - jnp.mean(mat)
+                else:
+                    mat = mat - (jnp.trace(mat) / float(n_sites)) * jnp.eye(n_sites, dtype=mat.dtype)
             return matrix_network(mat)
         if adjoint:
             return strip_global_identity(obs)

@@ -8,7 +8,15 @@ import pytest
 
 from tnbt import linear_absorption, solve, solve_2des, solve_manybody
 from tnbt.observability import lag_measure
-from tnbt.tn import comb, comb_multi, comb_pauli
+from tnbt.tn import comb, comb_1ex, comb_multi, comb_pauli
+
+
+def test_diagonal_detector_has_constant_bond_width():
+    diagonal = np.arange(9, dtype=np.float64) ** 2
+    roots = comb_1ex.matrix_network(diagonal)
+    assert max(max(block.shape) for site in roots for block in site.values()) == 1
+    actual = comb_1ex.contract_matrix(comb_1ex.output_frame(roots))
+    np.testing.assert_array_equal(actual, np.diag(diagonal))
 
 
 def test_nonuniform_time_quadrature_and_measured_covariance():
@@ -37,7 +45,7 @@ def test_density_pilots_report_the_same_physical_measure():
                 bath=None, dt_out=2., t_max=8.)
     options = dict(dual_iters=1, guide_times_fs=[0., 2., 8.], guide_weights=[2., 0., 3.],
                    k_exp=0, back_rank=2, dual_back_rank=2)
-    *_, fmo = solve(case, step_fs=2., observables=[np.diag([1., -1.])], **options)
+    *_, fmo = solve(case, step_fs=2., observables=[np.array([1., -1.])], **options)
     mpo = comb_pauli.build_superradiance_mpo(2, .01)
     adj = comb_pauli.build_superradiance_mpo(2, .01, adjoint=True)
     *_, qd = solve_manybody(mpo, adj, comb_pauli.all_excited_roots(2), 8., 2.,

@@ -7,7 +7,7 @@ from typing import NamedTuple
 import jax
 import numpy as np
 
-from tnbt.checkpoint import OpticalCheckpoint
+from tnbt.checkpoint import Checkpoint
 from tnbt.observability import build_observability, provenance, quadrature
 
 
@@ -305,7 +305,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                              dual_iters if observability == 'full' else 0, q_samples,
                              t2_pilot_samples, t3_pilot_samples, sample_stride, t1_batch_size)
             directory = Path(checkpoint) / f'source-{group}'
-            journal = OpticalCheckpoint(directory / 'cursor.npz', key)
+            journal = Checkpoint(directory / 'cursor.npz', key)
 
         def accumulate(block):
             begin, stop, ids = block['begin'], block['stop'], block['wait_indices']
@@ -316,12 +316,12 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
             progress = journal.load(array=material.restore_array) if journal else None
             progress = progress or dict(blocks=0, begin=0, resume=None, done=False)
             for j in range(progress['blocks']):
-                accumulate(OpticalCheckpoint(directory / f'block-{j}.npz', key).load())
+                accumulate(Checkpoint(directory / f'block-{j}.npz', key).load())
             if progress['done']:
                 reports.append(progress['report'])
                 return
 
-            training = OpticalCheckpoint(directory / 'training.npz', key) if journal else None
+            training = Checkpoint(directory / 'training.npz', key) if journal else None
             saved = training.load(array=material.restore_array) if training else None
             if saved is None:
                 pump_seed = material.apply(material.boundary(), KET_UP, first)
@@ -408,7 +408,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                     if len(ids) == checkpoint_stride or t == t2[-1]:
                         block = dict(begin=start, stop=start+len(delays), wait_indices=ids,
                                      values={k: np.stack(v, axis=-2) for k, v in pending.items()})
-                        OpticalCheckpoint(directory / f'block-{progress["blocks"]}.npz', key).save(block)
+                        Checkpoint(directory / f'block-{progress["blocks"]}.npz', key).save(block)
                         accumulate(block)
                         end = t == t2[-1]
                         progress = dict(blocks=progress['blocks']+1, begin=start+len(delays) if end else start,

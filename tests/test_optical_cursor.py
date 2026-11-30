@@ -3,7 +3,7 @@ import jax
 import numpy as np
 import pytest
 
-from tnbt.checkpoint import OpticalCheckpoint
+from tnbt.checkpoint import Checkpoint
 from tnbt.material import FrenkelMaterial
 
 
@@ -26,7 +26,7 @@ def test_checkpoint_fingerprint_identifies_the_prepared_gates_after_input_mutati
 
 
 def test_checkpoint_keeps_one_copy_of_shared_detector_arrays(tmp_path):
-    journal = OpticalCheckpoint(tmp_path / 'guide.npz', 'test')
+    journal = Checkpoint(tmp_path / 'guide.npz', 'test')
     detector = np.eye(4, dtype=np.complex128)
     journal.save({(np.int64(0), np.int64(1)): [detector, detector]})
     with np.load(journal.path, allow_pickle=False) as archive:
@@ -87,7 +87,7 @@ def test_open_wait_resume_equals_uninterrupted_weighted_evolution(tmp_path, ense
     guide = material.fit(list(pilots.values()), [.5,.5], 3)
     records = material.stream(packed,range(4),(2,2),guide=guide,batched=True)
     start, _, at_two, final = records
-    journal = OpticalCheckpoint(tmp_path/'waiting.npz',material.fingerprint)
+    journal = Checkpoint(tmp_path/'waiting.npz',material.fingerprint)
     with journal.locked():
         journal.save({'cursor':at_two[2]})
         with pytest.raises(BlockingIOError):
@@ -120,5 +120,5 @@ def test_open_wait_resume_equals_uninterrupted_weighted_evolution(tmp_path, ense
     for resumed_lane, initial_lane in zip(material.unpack(resumed[0][1],3),material.unpack(start[1],3)):
         np.testing.assert_allclose(material.inner(identity,resumed_lane), material.inner(identity,initial_lane),
                                    atol=1e-13,rtol=1e-13)
-    with pytest.raises(ValueError,match='different optical'):
-        OpticalCheckpoint(journal.path,'other model').load()
+    with pytest.raises(ValueError,match='different'):
+        Checkpoint(journal.path,'other model').load()

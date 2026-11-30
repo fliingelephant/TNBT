@@ -49,7 +49,7 @@ def test_strata_are_reproducible_across_shards_and_unbiased_on_complete_blocks()
 
 
 def test_resuming_an_interrupted_population_chunk_preserves_every_signed_sample(tmp_path, monkeypatch):
-    from tnbt.checkpoint import OpticalCheckpoint
+    from tnbt.checkpoint import Checkpoint
 
     h = np.array([[18., 71.], [71., -31.]])
     b = dict(freq=[160.], rate=[17.], hr=[.13], temp=[260.])
@@ -58,7 +58,7 @@ def test_resuming_an_interrupted_population_chunk_preserves_every_signed_sample(
             t1_batch_size=2, k_exp=1, q_samples=2, t2_pilot_samples=2, basis='wh')
     ref = solve_2des(*args, **kw)[3]
     stream = FrenkelMaterial.stream
-    save = OpticalCheckpoint.save
+    save = Checkpoint.save
     committed = {}
 
     def remember(journal, block):
@@ -73,7 +73,7 @@ def test_resuming_an_interrupted_population_chunk_preserves_every_signed_sample(
                 raise InterruptedError('end of allocation')
     with monkeypatch.context() as m:
         m.setattr(FrenkelMaterial, 'stream', interrupt)
-        m.setattr(OpticalCheckpoint, 'save', remember)
+        m.setattr(Checkpoint, 'save', remember)
         with pytest.raises(InterruptedError):
             solve_2des(*args, checkpoint=tmp_path, checkpoint_stride=2, **kw)
     result = solve_2des(*args, checkpoint=tmp_path, checkpoint_stride=2, **kw)[3]
@@ -87,7 +87,7 @@ def test_resuming_an_interrupted_population_chunk_preserves_every_signed_sample(
         loaded = solve_2des(*args, checkpoint=tmp_path, **kw)[3]
         for s in result:
             np.testing.assert_array_equal(loaded[s], result[s])
-    with pytest.raises(ValueError, match='different optical'):
+    with pytest.raises(ValueError, match='different'):
         solve_2des(*args, checkpoint=tmp_path, **(kw|{'arm_rank': 3}))
 
 
@@ -185,7 +185,7 @@ def test_prepared_material_uses_the_same_trace_contract_as_the_public_solvers():
 
 @pytest.mark.parametrize('basis', ['bargmann', 'wh', 'fock'])
 def test_free_ground_wait_dense_sparse_and_ground_only_restart(tmp_path, monkeypatch, basis):
-    from tnbt.checkpoint import OpticalCheckpoint
+    from tnbt.checkpoint import Checkpoint
 
     h = np.array([[63., 47.], [47., -12.]])
     bath = dict(freq=[160.], rate=[31.], hr=[.24], temp=[205.])
@@ -208,7 +208,7 @@ def test_free_ground_wait_dense_sparse_and_ground_only_restart(tmp_path, monkeyp
         assert sparse[name].tobytes() == dense[name][:, ids, :].tobytes()
         assert abs(sparse[name][0, -1, 0] - sparse[name][0, 0, 0]) > 1e-6
 
-    save = OpticalCheckpoint.save
+    save = Checkpoint.save
     def interrupt(journal, payload):
         save(journal, payload)
         if journal.path.name == 'cursor.npz' and payload['blocks'] == 1:
@@ -216,7 +216,7 @@ def test_free_ground_wait_dense_sparse_and_ground_only_restart(tmp_path, monkeyp
             raise InterruptedError
     waits.clear()
     with monkeypatch.context() as m:
-        m.setattr(OpticalCheckpoint, 'save', interrupt)
+        m.setattr(Checkpoint, 'save', interrupt)
         with pytest.raises(InterruptedError):
             solve_2des(*args, t2_save=ids, checkpoint=tmp_path, checkpoint_stride=2, dual_iters=0, **opts)
     assert waits == ids[:2]

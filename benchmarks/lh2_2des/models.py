@@ -1,4 +1,7 @@
 """Deposited Cupellini inputs and the historical 1NKZ sensitivity model (cm⁻¹, fs)."""
+import csv
+import hashlib
+import io
 import re
 import zipfile
 from collections import defaultdict
@@ -6,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 from scipy.optimize import least_squares
+from tnbt.bath import RationalBath, pair_complex_poles
 
 CM_TO_RAD_FS = 1.8836515661233488e-4
 KB_CM_PER_K = 0.6950348
@@ -215,27 +219,46 @@ def lh2_hamiltonian_for_temp(temp_k=293.0, *, add_reorg=True, sigma_b850=0.0, si
     return h, dipoles, baths, diag
 
 
-def cupellini(temp_k, bins):
-    """Bin the three linearly interpolated q=J/pi tables, preserving ∫q and ∫q/ν."""
+def cupellini(temp_k, bins=128, *, compact_modes=None):
+    """Use moment-preserving native bins or the deposited Brownian–Padé fit of the same q=J/π."""
     if temp_k not in (293, 80):
         raise ValueError('The Cupellini reference temperatures are 293 K and 80 K.')
     tab = np.loadtxt(DATA_DIR / f'bath_q_{temp_k}K.csv', delimiter=',', skiprows=1)
     nu, q = tab[:, 0], tab[:, 1:]
-    if not 1 <= bins < len(nu):
-        raise ValueError(f'bath bins must be in 1..{len(nu) - 1}.')
     width = np.diff(nu)[:, None]
     slope = np.diff(q, axis=0) / width
-    area = width * (q[:-1] + q[1:]) / 2
     lam = slope * width
     lam[1:] += (q[1:-1] - nu[1:-1, None] * slope[1:]) * np.log1p(width[1:] / nu[1:-1, None])
-    edges = np.linspace(0, len(area), bins + 1, dtype=int)[:-1]
-    g2 = np.add.reduceat(area, edges, axis=0)
-    lam_bins = np.add.reduceat(lam, edges, axis=0)
+    classes = ('B850_alpha', 'B850_beta', 'B800')
+    info = dict(lambda_cm=dict(zip(classes, lam.sum(axis=0).tolist())), bandwidth_cm=float(nu[-1]))
     baths = {}
-    for cls, weight, shift in zip(('B850_alpha', 'B850_beta', 'B800'), g2.T, lam_bins.T):
-        keep = weight > 0
-        f = weight[keep] / shift[keep]
-        baths[cls] = dict(freq=f, rate=np.zeros_like(f), hr=weight[keep] / f**2, temp=np.full_like(f, temp_k))
+    if compact_modes is None:
+        if not 1 <= bins < len(nu):
+            raise ValueError(f'bath bins must be in 1..{len(nu) - 1}.')
+        area = width * (q[:-1] + q[1:]) / 2
+        edges = np.linspace(0, len(area), bins + 1, dtype=int)[:-1]
+        g2 = np.add.reduceat(area, edges, axis=0)
+        lam_bins = np.add.reduceat(lam, edges, axis=0)
+        for cls, weight, shift in zip(classes, g2.T, lam_bins.T):
+            keep = weight > 0
+            f = weight[keep] / shift[keep]
+            baths[cls] = dict(freq=f, rate=np.zeros_like(f), hr=weight[keep] / f**2, temp=np.full_like(f, temp_k))
+        info.update(representation='native_bins', bins=bins)
+    else:
+        if compact_modes not in (72, 96):
+            raise ValueError('The deposited compact bath budgets are 72 and 96 modes per site.')
+        coefficients = DATA_DIR / 'bath_brownian_pade.csv'
+        contents = coefficients.read_bytes()
+        rows = [r for r in csv.DictReader(io.StringIO(contents.decode('ascii')))
+                if int(r['temperature_K']) == temp_k and int(r['mode_budget']) == compact_modes]
+        order, = {int(r['pade_order']) for r in rows}
+        for cls in classes:
+            oscillators = [[float(r[k]) for k in ('lambda_cm', 'omega0_cm', 'gamma_cm')]
+                           for r in rows if r['pigment'] == cls]
+            baths[cls] = RationalBath.brownian_pade(temp_k, order, brownian=oscillators)
+        info.update(representation='brownian_pade', compact_modes=compact_modes, pade_order=order,
+                    coefficient_file=coefficients.name, coefficient_sha256=hashlib.sha256(contents).hexdigest(),
+                    packed_modes={cls: len(pair_complex_poles(b.exponents, b.residues)) for cls, b in baths.items()})
     sites = np.genfromtxt(DATA_DIR / 'sites.csv', delimiter=',', names=True, dtype=None, encoding='utf-8')
     h = np.loadtxt(DATA_DIR / f'H_vertical_{temp_k}K.csv', delimiter=',', skiprows=1)[:, 1:]
     mu = np.column_stack([sites[f'dipole_{axis}_source_units'] for axis in 'xyz'])
@@ -244,15 +267,15 @@ def cupellini(temp_k, bins):
         mu,
         [baths[name] for name in sites['pigment']],
         sites[f'sigma_{temp_k}_cm1'],
-        dict(lambda_cm=dict(zip(baths, lam.sum(axis=0).tolist())), bins=bins, bandwidth_cm=float(nu[-1])),
+        info,
     )
 
 
-def instance(preset, temp_k, draw, *, bins=128, top_vib=50, vib_gamma=0.0, legacy_sigmas=(135.0, 80.0)):
+def instance(preset, temp_k, draw, *, bins=128, compact_modes=None, top_vib=50, vib_gamma=0.0, legacy_sigmas=(135.0, 80.0)):
     """One frozen disorder realization, drawn in original source order before folding the ring."""
     units = np.array([0, 8, 1, 7, 2, 6, 3, 5, 4])
     if preset == 'cupellini':
-        h, mu, baths, sigma, info = cupellini(temp_k, bins)
+        h, mu, baths, sigma, info = cupellini(temp_k, bins, compact_modes=compact_modes)
         order = (3 * units[:, None] + np.arange(3)).ravel()
         frame = float(np.trace(h) / len(h))
     elif preset == 'legacy_50':
@@ -309,10 +332,10 @@ def load_lh2_exp_2des(temp_k=293, pol='MA', t2_list=None, zip_path=EXP_ZIP):
     return dict(w1=w1, w3=w3, t2=t2, s_real=np.stack(maps, axis=1), folder=files[t2[0]].rsplit('/', 1)[0])
 
 
-def cupellini_correlation(temp_k, bins, times):
+def cupellini_correlation(temp_k, bins, times, *, compact_modes=None):
     """Compare each finite-bath C(t) to Gauss integration of the original linear table."""
     times = np.asarray(times, dtype=float)
-    _, _, baths, _, _ = cupellini(temp_k, bins)
+    _, _, baths, _, _ = cupellini(temp_k, bins, compact_modes=compact_modes)
     tab = np.loadtxt(DATA_DIR / f'bath_q_{temp_k}K.csv', delimiter=',', skiprows=1)
     nodes, weights = np.polynomial.legendre.leggauss(4)
     frac = 0.5 * (1 + nodes)
@@ -328,6 +351,9 @@ def cupellini_correlation(temp_k, bins, times):
         phases = np.outer(CM_TO_RAD_FS * times[sl], w)
         exact[sl] = np.cos(phases) @ thermal - 1j * np.sin(phases) @ areas
     for c, b in enumerate((baths[0], baths[2], baths[1])):
+        if isinstance(b, RationalBath):
+            approx[:, c] = (np.exp(np.outer(times, b.exponents)) @ b.residues) / CM_TO_RAD_FS**2
+            continue
         freq = b['freq']
         g2 = b['hr'] * freq**2
         phases = np.outer(times * CM_TO_RAD_FS, freq)

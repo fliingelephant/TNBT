@@ -36,9 +36,12 @@ def main():
     p.add_argument('--mode', choices=['linear', '2des', 'bath'], default='2des')
     p.add_argument('--temp-k', type=int, choices=[293, 80], default=293)
     p.add_argument('--draw', help='Independent nonnegative integer seed, or clean for zero shifts.')
-    p.add_argument(
+    bath_group = p.add_mutually_exclusive_group()
+    bath_group.add_argument(
         '--bath-bins', type=int, default=128, help='Bins per Cupellini site over the entire source grid.'
     )
+    bath_group.add_argument('--compact-modes', type=int, choices=(72, 96),
+                            help='Brownian–Padé mode budget per Cupellini site, including shared thermal poles.')
     p.add_argument('--t1', type=float, default=160.0)
     p.add_argument('--t3', type=float, default=160.0)
     p.add_argument(
@@ -84,13 +87,16 @@ def main():
     p.add_argument('--basis', choices=['bargmann', 'wh', 'fock'], default='bargmann')
     p.add_argument('--orientation-seed', type=int,
                    help='Use one independently randomized six-frame stratum per global disorder draw.')
-    p.add_argument('--checkpoint', type=Path, help='Directory for resumable material trajectories and response blocks.')
-    p.add_argument('--checkpoint-stride', type=int, default=32, help='Commit a checkpoint every N observed waiting times.')
+    p.add_argument('--checkpoint', type=Path, help='Directory for resumable linear or third-order trajectories.')
+    p.add_argument('--checkpoint-stride', type=int, default=32,
+                   help='Commit every N linear propagation steps or observed third-order waits.')
     p.add_argument('--out', type=Path, required=True,
                    help='Joint channels are written separately as <stem>-MA.npz, <stem>-AP.npz, and <stem>-CP.npz.')
     args = p.parse_args()
     jax.config.update('jax_enable_x64', True)
 
+    if args.compact_modes is not None and (args.preset != 'cupellini' or args.basis != 'bargmann'):
+        p.error('The compact Cupellini bath requires --preset cupellini --basis bargmann.')
     if args.preset != 'legacy_50' and any(
         v is not None
         for v in (args.top_vib, args.vib_gamma, args.sigma_b850, args.sigma_b800, args.disorder_seed)
@@ -117,8 +123,10 @@ def main():
     if args.mode == 'linear' and (args.pol_idx is not None or args.polarization is not None):
         p.error('Linear calibration uses the three-axis isotropic average.')
 
-    if args.mode != '2des' and (args.checkpoint is not None or args.orientation_seed is not None):
-        p.error('Optical checkpoints and orientation strata apply to 2DES.')
+    if args.mode != '2des' and args.orientation_seed is not None:
+        p.error('Orientation strata apply to 2DES.')
+    if args.mode == 'bath' and args.checkpoint is not None:
+        p.error('Checkpoints apply to linear and 2DES propagation.')
     if args.orientation_seed is not None and polarization.startswith('p'):
         p.error('Use an isotropic polarization for stratified orientation sampling.')
 
@@ -131,15 +139,17 @@ def main():
             p.error('Bath convergence uses the canonical tables and a positive time grid.')
         count = int(np.ceil(args.t1 / args.dt))
         times = np.linspace(0, args.t1, count + 1)
-        exact, approx = models.cupellini_correlation(args.temp_k, args.bath_bins, times)
+        exact, approx = models.cupellini_correlation(args.temp_k, args.bath_bins, times, compact_modes=args.compact_modes)
         error = abs(exact - approx) / exact[0].real
         meta = dict(
             preset=args.preset,
             temp_k=args.temp_k,
-            bins=args.bath_bins,
+            bins=args.bath_bins if args.compact_modes is None else None,
+            compact_modes=args.compact_modes,
             classes=['B850_alpha', 'B850_beta', 'B800'],
+            correlation_units='cm^-2', dtype=str(exact.dtype),
             max_relative_C0=error.max(axis=0).tolist(),
-            rms_relative_C0=np.sqrt((error**2).mean(axis=0)).tolist(),
+            rms_relative_C0=np.sqrt(np.trapezoid(error**2, times, axis=0) / times[-1]).tolist(),
         )
         save_npz(args.out, times_fs=times, C_reference=exact, C_modes=approx, meta=json.dumps(meta))
         print(json.dumps(meta))
@@ -149,6 +159,7 @@ def main():
         args.temp_k,
         draw,
         bins=args.bath_bins,
+        compact_modes=args.compact_modes,
         top_vib=50 if args.top_vib is None else args.top_vib,
         vib_gamma=args.vib_gamma or 0.0,
         legacy_sigmas=(
@@ -176,6 +187,8 @@ def main():
     n1, n3 = np.rint(np.array([args.t1, args.t3]) / args.dt).astype(int)
     if not np.allclose(np.array([n1, n3]) * args.dt, [args.t1, args.t3], atol=1e-8, rtol=0):
         p.error('Coherence windows must lie on the propagation grid.')
+    counts = {id(b): (len(models.pair_complex_poles(b.exponents, b.residues)) if isinstance(b, models.RationalBath)
+                      else len(b['freq'])) for b in {id(b): b for b in baths}.values()}
     meta = dict(
         **provenance(),
         preset=args.preset,
@@ -186,14 +199,16 @@ def main():
         dt=args.dt,
         sample_stride=args.sample_stride,
         basis=args.basis,
+        jax_enable_x64=bool(jax.config.x64_enabled), real_dtype=str(h.dtype),
         observability=settings['observability'],
         bath_diag=physical,
         solver_settings=settings.copy(),
-        modes_per_site=[len(b['freq']) for b in baths],
+        modes_per_site=[counts[id(b)] for b in baths],
     )
+    runtime = dict(checkpoint=args.checkpoint, checkpoint_stride=args.checkpoint_stride)
     if args.mode == 'linear':
         with measure() as cost:
-            times, corr, frame, info = spectroscopy.isotropic_linear(h, baths, mu, n1, args.dt, **settings)
+            times, corr, frame, info = spectroscopy.isotropic_linear(h, baths, mu, n1, args.dt, **settings, **runtime)
         data = dict(times=times, corr=corr, w_ref=frame)
     else:
         if n1 % args.sample_stride or n3 % args.sample_stride:
@@ -223,7 +238,6 @@ def main():
             backbone_bt=args.backbone_bt,
         )
         meta['solver_settings'] = settings.copy()
-        runtime = dict(checkpoint=args.checkpoint, checkpoint_stride=args.checkpoint_stride)
         meta['solver_settings']['orientation_seed'] = args.orientation_seed
         with measure() as cost:
             if polarization.startswith('p'):

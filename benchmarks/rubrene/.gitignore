@@ -1,1 +1,3 @@
 !/data/*.csv
+/runs/
+!/results/*.csv

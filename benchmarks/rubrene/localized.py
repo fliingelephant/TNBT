@@ -18,6 +18,7 @@ from benchmarks.runtime import guide_times, measure, provenance, save_npz
 from tnbt import solve
 from tnbt.checkpoint import Checkpoint
 from tnbt.bath import KB_CM_PER_K
+from tnbt.tn import comb_1ex
 
 
 DATA = Path(__file__).with_name('data')
@@ -37,6 +38,10 @@ def main(argv=None):
     parser.add_argument('--degree', type=int, default=6)
     parser.add_argument('--arm-rank', type=int, default=12)
     parser.add_argument('--back-rank', type=int, default=16)
+    parser.add_argument('--propagator', choices=('tdvp', 'tebd'), default='tdvp',
+                        help='Electronic integrator inside the electron–phonon Strang split.')
+    parser.add_argument('--electronic-substeps', type=int, default=1,
+                        help='Electronic substeps per backbone interval.')
     parser.add_argument('--observability', choices=('none', 'trace_only', 'full'), default='trace_only')
     parser.add_argument('--guide-horizon-fs', type=float, default=32., help='Maximum pilot duration.')
     parser.add_argument('--guide-samples', type=int, default=9)
@@ -55,6 +60,8 @@ def main(argv=None):
     a = parser.parse_args(argv)
     if a.sites < 2 or a.temp <= 0 or min(a.t_max_fs, a.dt_fs, a.dt_out_fs) <= 0:
         parser.error('Use at least two sites and positive temperature and times.')
+    if a.electronic_substeps < 1:
+        parser.error('At least one electronic substep is required.')
     if not np.isclose(a.t_max_fs / a.dt_out_fs, round(a.t_max_fs / a.dt_out_fs), rtol=0, atol=1e-9):
         parser.error('The final time must lie on the output grid.')
     if a.t_max_fs >= 350 and not np.isclose(50 / a.dt_out_fs, round(50 / a.dt_out_fs), rtol=0, atol=1e-9):
@@ -91,6 +98,19 @@ def main(argv=None):
             targets.append(centered / np.linalg.norm(centered))
         pilot['guide_times_fs'] = guide_times(min(a.t_max_fs, a.guide_horizon_fs), a.dt_fs, a.guide_samples)
 
+    electronic = {}
+    electronic_settings = dict(method=a.propagator, substeps=a.electronic_substeps)
+    if a.propagator == 'tebd':
+        electronic_settings['slack'] = 2
+        electronic = dict(propagator=comb_1ex.make_tebd_propagator(hamiltonian, n_substeps=a.electronic_substeps, slack=2),
+                          propagator_id=electronic_settings)
+    else:
+        electronic_settings.update(k_exp=a.k_exp, krylov_dim=a.krylov_dim)
+        if a.electronic_substeps > 1:
+            electronic = dict(propagator=comb_1ex.make_tdvp_propagator(
+                hamiltonian, n_substeps=a.electronic_substeps, k_exp=a.k_exp, krylov_dim=a.krylov_dim),
+                propagator_id=electronic_settings)
+
     reference = np.genfromtxt(DATA / 'rubrene_model_mobility.csv', delimiter=',', names=True)
     matching = reference[reference['temperature_K'] == a.temp]['Huang2026_SPA_R1']
     source_mu = float(matching[0]) if len(matching) else None
@@ -98,7 +118,7 @@ def main(argv=None):
     meta = dict(**provenance(), args=dict(vars(a), restart_dir=str(a.restart_dir) if a.restart_dir else None), source='arXiv:2609.28318, SI Tables III–IV and section V.B',
                 model='one hole, open chain, independent undamped site-local quantum oscillators',
                 preparation='localized site projector times free thermal phonons',
-                bath_input='huang2026_tableIII_modes.csv', initial_site_zero_based=initial_site,
+                electronic_integrator=electronic_settings, bath_input='huang2026_tableIII_modes.csv', initial_site_zero_based=initial_site,
                 hopping_meV=HOPPING_MEV, spacing_angstrom=SPACING_ANGSTROM,
                 reorganization_sum_cm_inv=float(reorganization.sum()),
                 thermal_force_variance_cm_inv_squared=float(np.sum(
@@ -203,7 +223,7 @@ def main(argv=None):
                          dual_arm_rank=a.dual_arm_rank, dual_back_rank=a.dual_back_rank,
                          bundle_rank=a.bundle_rank, backbone_bundle_rank=a.backbone_bundle_rank,
                          k_exp=a.k_exp, krylov_dim=a.krylov_dim, resume=resume, checkpoint=commit if journal else None,
-                         checkpoint_stride=a.checkpoint_every, **pilot)
+                         checkpoint_stride=a.checkpoint_every, **electronic, **pilot)
         meta.update(info=info, cost=cost, cost_scope='final solver invocation')
         save(True)
 

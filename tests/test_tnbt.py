@@ -678,7 +678,7 @@ def test_backbone_bundle_metric_matches_exact_sum_of_squares():
 
 
 def test_custom_gates_full_bt_identity():
-    """Verify `brownian_pair_gate` matches `mode_gates` to machine precision under both TDVP and TEBD."""
+    """Check the equivalent Gaussian intervals and exact custom-gate dispatch under TDVP and TEBD."""
     n_sites = 5
     h = np.diag(np.full(n_sites - 1, 120.0), 1); h = h + h.T
     rho0 = np.zeros((n_sites, n_sites), dtype=np.complex128); rho0[2, 2] = 1.0
@@ -688,16 +688,15 @@ def test_custom_gates_full_bt_identity():
 
     coth = 1.0 / np.tanh(om / (2.0 * bath.KB_CM_PER_K * temp))
     amp = hr * (om * bath.CM_TO_RAD_FS) ** 2
-    gf = jnp.stack([
-        bath.brownian_pair_gate(om[k] * bath.CM_TO_RAD_FS, rate[k] * bath.CM_TO_RAD_FS,
-                                amp[k] * coth[k], 0.0, amp[k], 0.0, 2.0, degree=6, adjoint=False)
-        for k in range(2)
-    ], axis=0)
-    gb = jnp.stack([
-        bath.brownian_pair_gate(om[k] * bath.CM_TO_RAD_FS, rate[k] * bath.CM_TO_RAD_FS,
-                                amp[k] * coth[k], 0.0, amp[k], 0.0, 2.0, degree=6, adjoint=True)
-        for k in range(2)
-    ], axis=0)
+    params = bath.bath_parameters(bath.normalize_bath(case['bath'], n_sites)[0][0])
+    native = tuple(bath.mode_gates(params, 2., degree=6, adjoint=adjoint) for adjoint in (False, True))
+    for adjoint, expected in zip((False, True), native):
+        brownian = jnp.stack([
+            bath.brownian_pair_gate(om[k] * bath.CM_TO_RAD_FS, rate[k] * bath.CM_TO_RAD_FS,
+                                    amp[k] * coth[k], 0.0, amp[k], 0.0, 2., degree=6, adjoint=adjoint)
+            for k in range(len(om))
+        ])
+        np.testing.assert_allclose(brownian, expected, rtol=0., atol=1e-14)
 
     obs5 = comb_1ex.shadow_observables(n_sites, 2, seed=0)
     for obs in ('trace_only', 'full'):
@@ -707,10 +706,9 @@ def test_custom_gates_full_bt_identity():
                       max_lags=6, dual_arm_rank=6, dual_back_rank=6, bundle_rank=10,
                       backbone_bt=True, dual_iters=1, propagator=prop)
             _, r_ref, _ = solve(case, **kw)
-            _, r_got, _ = solve(case, **kw, custom_gates=(gf, gb))
-            diff = float(np.max(np.abs(r_got - r_ref)))
-            tol = 1e-14 if name == 'tebd' else 5e-5
-            assert diff < tol, f'{name} {obs}: custom_gates diff={diff:.3e}'
+            # A dispatch identity requires identical intervals during both guide fitting and evolution.
+            _, r_got, _ = solve(case, **kw, custom_gates=native)
+            np.testing.assert_array_equal(r_got, r_ref, err_msg=f'{name} {obs}')
 
 
 def test_biorthogonal_dual_basis_invariants():

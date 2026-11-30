@@ -44,6 +44,31 @@ def test_odd_trajectory_batch_accepts_single_pass_observation_steps():
     np.testing.assert_array_equal(next(iter(frames[0][0][0].values())).ravel(), np.ones(3))
 
 
+@pytest.mark.parametrize('lanes', [1, 2, 4, 8, 21])
+def test_disorder_draws_and_trajectory_lanes_follow_their_own_hamiltonian(lanes):
+    from scipy.linalg import expm
+    from tnbt import bath
+    from tnbt.optical import KET_UP
+
+    h = np.array([[30., 12.-7j], [12.+7j, -20.]])
+    shifts = np.array([[13., -4.], [-3., 19.]])
+    material = FrenkelMaterial(h, None, 2., frame_freq=0., site_energy_shifts=shifts, k_exp=0)
+    dipoles = np.random.default_rng(692).normal(size=(lanes, 2, 2)).astype(complex)
+    dipoles[:, 1, 0] += 1j
+    seeds = [material.apply(material.boundary(), KET_UP, mu) for mu in dipoles]
+    detectors = material.detectors([material.apply(material.boundary(adjoint=True), KET_UP, mu)
+                                    for mu in np.eye(2)])
+    expected = np.stack([dipoles[:, i] @ expm(-2j*bath.CM_TO_RAD_FS*(h+np.diag(shift))).T
+                         for i, shift in enumerate(shifts)])
+    state = material.evolve(material.pack(seeds), [1], (1, 2), batched=True)[1]
+    values = material.read(detectors, state, batched=True)
+    assert values.shape == (2, lanes, 2)
+    np.testing.assert_allclose(values, expected, rtol=2e-13, atol=2e-13)
+    if lanes == 1:
+        scalar = material.evolve(seeds[0], [1], (1, 2))[1]
+        np.testing.assert_allclose(material.read(detectors, scalar), expected[:, 0], rtol=2e-13, atol=2e-13)
+
+
 @pytest.mark.parametrize('ensemble', (False, True))
 def test_open_wait_resume_equals_uninterrupted_weighted_evolution(tmp_path, ensemble):
     from tnbt.optical import KET_UP, BRA_UP

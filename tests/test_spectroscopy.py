@@ -377,12 +377,14 @@ def test_spectroscopy_wh_amplitude_monomer_complex_h_and_dark_state_cbe():
 
     # 4. Destructive interference in the right hopping channel of the three-site dark state.
     h3 = np.array([[0.0, 100.0, 100.0], [100.0, 0.0, 0.0], [100.0, 0.0, 0.0]])
-    mpo3 = comb_multi.build_mpo(h3)
-    psi_d = comb_multi.kick_ket(comb_multi.vacuum_network(3), np.array([0.0, 1.0, -1.0]) / np.sqrt(2.0), create=True)
-    psi_d = comb_multi.canonicalize(comb_multi.ensure_sectors(psi_d))
-    rk2 = comb_multi._update_right_env({}, psi_d[2], mpo3[2], 0)
-    right = comb_multi._right_hop_leg(psi_d[1], mpo3[1], rk2, (1, 0), (0, 0), 2, 0)
-    assert right is None or float(jnp.linalg.norm(right)) < 1e-13
+    amplitudes = np.array([0.0, 1.0, -1.0]) / np.sqrt(2.0)
+    vacuum = comb_multi.vacuum_network(3)
+    psi_d = comb_multi.kick_ket(vacuum, amplitudes)
+    prep = comb_multi.prepare_propagator(h3, None, 4.)
+    primal, dual = prep['boundaries']
+    evolved = comb_multi.evolve_state(psi_d, primal, h3, None, 1, 4., k_exp=2, back_rank=1, prebuilt=prep)
+    measured = [comb_multi.comb_inner(comb_multi.kick_ket(vacuum, row), dual, *evolved) for row in np.eye(3)]
+    np.testing.assert_allclose(measured, amplitudes, rtol=0, atol=1e-13)
 
     # 5. spectrum_2des handles dt1 != dt3 and single probe time len(t3) == 1
     t1 = np.arange(8, dtype=np.float64) * 2.0

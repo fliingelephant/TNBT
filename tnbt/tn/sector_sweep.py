@@ -1,15 +1,44 @@
-"""Batched electronic TDVP on fixed-capacity CPU charge blocks."""
+"""Electronic TDVP on fixed-capacity charge blocks."""
+from dataclasses import dataclass, field
 from functools import lru_cache, partial
 import math
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from tnbt.evolve import tdvp
-from tnbt.tn import sector_cut as cut, sector_electronic as electronic
+from tnbt.tn import comb, sector_cut as cut, sector_electronic as electronic
 from tnbt.tn.sector_layout import gauge_layout, layout as sweep_layout, root_shapes
+
+
+def bond_probes(shapes, arms, cap, extra, dtype, *, arm_rank=1):
+    """Prepare Gaussian streams only on potentially truncated oriented sectors."""
+    sector = shapes[-1][0][0][1]
+    widths = tuple(max(a.shape[-3], a.shape[-1], site[0][1][1], arm_rank if a.shape[-4] else 1)
+                   for a, site in zip(arms, shapes))
+    ambient = tuple(min(w, a.shape[-2] ** a.shape[-4]) for w, a in zip(widths, arms))
+    full = comb.physical_sides(ambient, None, sector, cap)
+    requests = []
+    for i, root in enumerate(shapes[:-1]):
+        charges = sorted({r for (_, r), _ in root})
+        forward = [q for q in charges if q not in full[i][0]]
+        reverse = [tuple(m - k for m, k in zip(sector, q)) for q in charges if q not in full[i + 1][1]]
+        requests.append((forward, reverse))
+
+    addresses = [(i, q) for i, (left, right) in enumerate(requests) for q in sorted(set(left) | set(right))]
+    bank = {}
+    if addresses:
+        rank = max(cap + extra, *(max(l, r) for site in shapes for _, (l, _, r) in site))
+        # One bond for each local channel; a hopping channel can address every
+        # opposite-root occupation, bath coordinate, and incoming bond slot.
+        orbitals = 2 ** sum(bool(k) for k in sector)
+        width = orbitals * max(widths)
+        channels = sum(1 + min(2, k) * width for k in sector if k)
+        seeds = jnp.asarray([101 * i + 17 * q[0] + 3 * q[1] for i, q in addresses], dtype=jnp.uint32)
+        values = tdvp.gaussian_probes(seeds, rank * channels, cap + extra, dtype)
+        bank = dict(zip(addresses, values))
+    return tuple(tuple({q: bank[i, q] for q in side} for side in sides) for i, sides in enumerate(requests))
 
 
 class Operator(NamedTuple):
@@ -64,7 +93,7 @@ def prepare(mpo, probes, backbone, *, sector):
 
 
 @partial(jax.jit, static_argnames=('sector', 'width', 'arm'))
-def _pack_roots(roots, *, sector, width, arm):
+def pack_roots(roots, *, sector, width, arm):
     edges = electronic.charge_edges(sector)[1]
     packed = []
     for site in roots:
@@ -79,10 +108,56 @@ def _pack_roots(roots, *, sector, width, arm):
 
 
 @partial(jax.jit, static_argnames=('sector', 'shapes'))
-def _unpack_roots(roots, *, sector, shapes):
+def unpack_roots(roots, *, sector, shapes):
     edges = electronic.charge_edges(sector)[1]
     return [{key: root[..., edges.index(key), :l, :a, :r] for key, (l, a, r) in site}
             for root, site in zip(roots, shapes)]
+
+
+@partial(jax.jit, static_argnames=('width', 'arm'))
+def _resize(roots, width, arm):
+    def resize(site):
+        core = site[..., :width, :arm, :width]
+        return jnp.pad(core, ((0, 0),) * (core.ndim - 3) +
+                       ((0, width-core.shape[-3]), (0, arm-core.shape[-2]), (0, width-core.shape[-1])))
+    return tuple(map(resize, roots))
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class Backbone:
+    """Bounded numerical blocks and the logical shape of each represented edge."""
+    blocks: tuple
+    shapes: tuple = field(metadata={'static': True})
+
+    @property
+    def sector(self):
+        return self.shapes[-1][0][0][1]
+
+    @classmethod
+    def pack(cls, roots, *, reserve=0, protected=0, arm=0):
+        shapes = root_shapes(roots)
+        sector = shapes[-1][0][0][1]
+        width = max(reserve, max(max(l, r) for site in shapes for _, (l, _, r) in site) + protected)
+        arm = max(arm, max(site[0][1][1] for site in shapes))
+        return cls(pack_roots(roots, sector=sector, width=width, arm=arm), shapes)
+
+    def resized(self, width, arm):
+        if self.blocks[0].shape[-3:] == (width, arm, width):
+            return self.blocks
+        return _resize(self.blocks, width, arm)
+
+    def unpack(self):
+        return unpack_roots(self.blocks, sector=self.sector, shapes=self.shapes)
+
+
+@partial(jax.jit, static_argnames=('sector', 'arm'))
+def pack_identity(rows, *, sector, arm):
+    if rows is None:
+        return None
+    charges = electronic.electronic_plan(sector).charges
+    return jnp.pad(rows[:, charges[:, 0], :, :arm],
+                   ((0, 0), (0, 0), (0, 0), (0, max(0, arm-rows.shape[-1]))))
 
 
 class Physical(NamedTuple):
@@ -109,11 +184,7 @@ def _physical(spaces, identities, *, sector, arm, budget, lanes, length):
                 parents = jnp.stack([jnp.broadcast_to(side.parents[q], (lanes,)) for q in charges], axis=-1)
                 if side.arm is not None:
                     mask = jnp.pad(side.arm[..., :arm], ((0, 0), (0, max(0, arm-side.arm.shape[-1]))))
-            identity = None
-            if identities is not None and identities[i][d] is not None:
-                rows = identities[i][d]
-                identity = jnp.pad(rows[:, np.asarray(charges)[:, 0], :, :arm],
-                                   ((0, 0), (0, 0), (0, 0), (0, max(0, arm-rows.shape[-1]))))
+            identity = pack_identity(identities[i][d], sector=sector, arm=arm) if identities is not None else None
             pair.append(Physical(sizes.astype(jnp.int32), parents.astype(jnp.int32), mask, identity)
                         if budget else Physical(None, None, None, identity))
         sides.append(tuple(pair))
@@ -169,6 +240,8 @@ def _factor(roots, layout, physical, weight, *, sector, right, budget, cap):
         root, side, sensor = values
         return cut.split(root, cut.CutSide(*geometry, *side, budget), sensor,
                          indices=indices, sector=sector, right=right, cap=cap)
+    if jax.default_backend() == 'gpu':
+        return jax.vmap(lane)((roots, physical, weight))
     return jax.lax.map(lane, (roots, physical, weight))
 
 
@@ -193,10 +266,11 @@ def _read(guide, transfer, overlap, present, *, sector):
 
 
 def _carry(reading, root, *, sector):
-    parents = electronic.electronic_plan(sector).edges[:, 0]
+    plan = electronic.electronic_plan(sector)
     values, live = reading
     tmp = jnp.einsum('ekar,elar->ekl', values, root.conj())
-    return jnp.zeros((len(live), *tmp.shape[1:]), tmp.dtype).at[parents].add(tmp), live
+    empty = jnp.zeros((len(live), *tmp.shape[1:]), tmp.dtype)
+    return electronic.add_terms(empty, plan.edges[:, 0], tmp, plan.by_charge[0]), live
 
 
 @lru_cache(maxsize=128)
@@ -260,72 +334,58 @@ def _sweep(sector, cap, extra, krylov_dim, conserve, weighted):
         pre_expand_left_fn=reverse_split if extra else None, fuse_updates=False, environment=lambda s: s.op)
 
 
-def _move_packed(roots, layout, physical, sector, right):
-    iso, bond = _factor(roots[0 if right else 1], layout, physical, None,
-                        sector=sector, right=right, budget=0, cap=math.inf)
+def gauge_move(blocks, shapes, i, identity, *, sector, right, storage, cap=math.inf):
+    """Move the center across bond i+1 in the given direction."""
+    width, arm, _ = blocks[i].shape[-3:]
+    layout, out = gauge_layout(tuple(shapes[i:i+2]), sector, right, storage, width, arm,
+                               identity is not None, cap)
+    side = Physical(None, None, None, pack_identity(identity, sector=sector, arm=arm))
+    iso, bond = _factor(blocks[i if right else i+1], layout, side, None,
+                        sector=sector, right=right, budget=0, cap=cap)
     if right:
         absorb = _batch(_absorb_left, (0, 0), sector=sector)
-        return iso, absorb(bond, roots[1])
-    absorb = _batch(_absorb_right, (0, 0), sector=sector)
-    return absorb(roots[0], bond), iso
+        blocks[i:i+2] = iso, absorb(bond, blocks[i+1])
+    else:
+        absorb = _batch(_absorb_right, (0, 0), sector=sector)
+        blocks[i:i+2] = absorb(blocks[i], bond), iso
+    shapes[i:i+2] = out
 
 
-def shift_right(left, right, identity, *, sector, storage, capacity, arm):
-    """Move the center between successive CPU bath updates."""
-    pair = (left, right)
-    shapes = root_shapes(pair)
-    # External pulse bonds can exceed the configured propagation rank.
-    current = max(max(l, r) for site in shapes for _, (l, _, r) in site)
-    capacity = max(capacity, current + int(identity is not None))
-    layout, shapes = gauge_layout(shapes, sector, True, storage, capacity, arm, identity is not None)
-    packed = _pack_roots(pair, sector=sector, width=capacity, arm=arm)
-    physical = _physical(None, ((identity, None),), sector=sector, arm=arm,
-                         budget=0, lanes=packed[0].shape[0], length=1)[0][0]
-    result = _move_packed(packed, layout, physical, sector, True)
-    return _unpack_roots(result, sector=sector, shapes=shapes)
-
-
-def canonicalize(roots, identities, *, sector, storage, arm_dims):
-    """Admit a batch of pulse seeds with the same physical cuts used during propagation."""
-    shapes = list(root_shapes(roots))
-    arm = max(arm_dims) if arm_dims else max(a for site in shapes for _, (_, a, _) in site)
-    width = max(max(l, r) for site in shapes for _, (l, _, r) in site)
-    # Each of the two lossless traversals can add one protected row to a given bond.
-    capacity = max(width + 2 * int(identities is not None), max(storage, default=0))
-    data = list(_pack_roots(roots, sector=sector, width=capacity, arm=arm))
-    sides = _physical(None, identities, sector=sector, arm=arm, budget=0,
-                      lanes=data[0].shape[0], length=len(data))
+def canonicalize(roots, identities, *, cap=math.inf, storage=(), arm_dims=None):
+    """Admit a pulse at site zero. Each traversal can add one protected direction."""
+    state = Backbone.pack(roots, reserve=max(storage, default=0), protected=2*int(identities is not None),
+                          arm=max(arm_dims or (), default=0))
+    blocks, shapes = list(state.blocks), list(state.shapes)
     for right in (True, False):
-        indices = range(len(data)-1) if right else range(len(data)-2, -1, -1)
+        indices = range(len(blocks)-1) if right else range(len(blocks)-2, -1, -1)
         for i in indices:
             source = i if right else i+1
-            physical = sides[source][0 if right else 1]
-            reserve = storage[i+1] if storage and not right else 0
-            layout, new_shapes = gauge_layout(tuple(shapes[i:i+2]), sector, right, reserve, capacity, arm,
-                                              physical.identity is not None)
-            data[i:i+2] = _move_packed(data[i:i+2], layout, physical, sector, right)
-            shapes[i:i+2] = new_shapes
+            row = identities[source][0 if right else 1] if identities is not None else None
+            gauge_move(blocks, shapes, i, row, sector=state.sector, right=right,
+                       storage=storage[i+1] if storage and not right else 0,
+                       cap=math.inf if right else cap)
     if arm_dims:
-        shapes = [tuple((key, (l, arm_dims[i], r)) for key, (l, a, r) in site)
+        shapes = [tuple((key, (l, max(a, arm_dims[i]), r)) for key, (l, a, r) in site)
                   for i, site in enumerate(shapes)]
-    return _unpack_roots(data, sector=sector, shapes=tuple(shapes))
+    return Backbone(tuple(blocks), tuple(shapes))
 
 
-def apply(roots, mpo, duration, center, cap, *, probes, k_exp, krylov_dim, spaces, identities,
+def apply(state, mpo, duration, center, cap, *, probes, k_exp, krylov_dim, spaces, identities,
           overlaps, prepared):
-    sector = next(iter(roots[-1]))[1]
-    width, geometry, out_shapes = sweep_layout(roots, mpo, probes, spaces, identities, sector, cap, k_exp, center)
+    sector = state.sector
+    width, geometry, out_shapes = sweep_layout(state.shapes, mpo, probes, spaces, identities,
+                                              sector, cap, k_exp, center)
     operators, streams, guide = prepared
-    arm = max(next(iter(root.values())).shape[-2] for root in roots)
-    packed = _pack_roots(roots, sector=sector, width=width, arm=arm)
+    arm = max(site[0][1][1] for site in state.shapes)
+    packed = state.resized(width, arm)
     lanes = packed[0].shape[0]
-    physical = _physical(spaces, identities, sector=sector, arm=arm, budget=cap, lanes=lanes, length=len(roots))
+    physical = _physical(spaces, identities, sector=sector, arm=arm, budget=cap, lanes=lanes, length=len(packed))
     sites = []
     charges, _ = electronic.charge_edges(sector)
     for i, (g, op) in enumerate(zip(geometry, operators)):
         w = Operator(op, g.edges, g.left_charges)
         before = (operators[i-1], streams[i-1][1] if streams else None) if i else (None, None)
-        after = (operators[i+1], streams[i][0] if streams else None) if i+1 < len(roots) else (None, None)
+        after = (operators[i+1], streams[i][0] if streams else None) if i+1 < len(packed) else (None, None)
         target = None
         if guide is not None:
             ov = overlaps[i]
@@ -340,4 +400,4 @@ def apply(roots, mpo, duration, center, cap, *, probes, k_exp, krylov_dim, space
         transfer = seeds.at[:, -1, 0, 0].set(1), jnp.broadcast_to(last, (lanes, len(charges)))
     sweep = _sweep(sector, cap, k_exp, krylov_dim, identities is not None, guide is not None)
     result = sweep(packed, duration, center, sites=sites, edge=edge, transfer=transfer)
-    return _unpack_roots(result, sector=sector, shapes=out_shapes)
+    return Backbone(tuple(result), out_shapes)

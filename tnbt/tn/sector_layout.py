@@ -90,9 +90,8 @@ def root_shapes(roots):
     return tuple(tuple((key, site[key].shape[-3:]) for key in sorted(site)) for site in roots)
 
 
-def layout(roots, mpo, probes, spaces, identities, sector, cap, k_exp, center):
+def layout(shapes, mpo, probes, spaces, identities, sector, cap, k_exp, center):
     """Use only array shapes and physical charge membership to prepare the sweep."""
-    shapes = root_shapes(roots)
     operators = tuple(tuple((k, v.shape[-2:]) for k, v in site.items()) for site in mpo)
     probes = tuple((tuple(fwd), tuple(back)) for fwd, back in probes) if probes is not None else ()
     sides = (tuple(tuple(tuple((q, side.certain, side.static_size) for q, side in cut.items())
@@ -102,8 +101,8 @@ def layout(roots, mpo, probes, spaces, identities, sector, cap, k_exp, center):
 
 
 @lru_cache(maxsize=512)
-def gauge_layout(pair, sector, right, storage, capacity, arm, pinned):
-    """Describe a lossless center move. The physical cut may add one identity direction."""
+def gauge_layout(pair, sector, right, storage, capacity, arm, pinned, cap):
+    """Size a center move, including its protected direction and reserved output slots."""
     charges, edges = charge_edges(sector)
     first, second = map(dict, pair)
     source = first if right else second
@@ -113,7 +112,7 @@ def gauge_layout(pair, sector, right, storage, capacity, arm, pinned):
                             np.asarray([left.get(q, 0) for q in charges], dtype=np.int32),
                             np.asarray([end.get(q, 0) for q in charges], dtype=np.int32),
                             np.int32(next(iter(source.values()))[1]))
-    sizes, live = frame_sizes(geometry, sector, right, math.inf, 0, pinned, {})
+    sizes, live = frame_sizes(geometry, sector, right, cap, 0, pinned, {})
     widths = dict(zip(charges, np.maximum(live, storage).tolist()))
     shapes = (tuple((e, (l, a, widths[e[1]])) for e, (l, a, r) in first.items()),
               tuple((e, (widths[e[0]], a, r)) for e, (l, a, r) in second.items()))

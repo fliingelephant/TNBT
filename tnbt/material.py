@@ -109,7 +109,7 @@ class FrenkelMaterial:
         return comb.stream_state(*state, self.prep, max(steps), self.step_fs, save_steps=steps,
             arm_rank=ranks[0], back_rank=ranks[1], k_exp=self.options['k_exp'], krylov_dim=self.options['krylov_dim'],
             adjoint=adjoint, fut=guide, exact=self.exact, batched=batched,
-            outer_axes=('draw',) if self.ensemble_shape else (), ensemble=bool(self.ensemble_shape),
+            ensemble=bool(self.ensemble_shape),
             canonical_arms=True, resume=resume)
 
     def ground(self, state, step, *, adjoint=False, orthogonalize=False):

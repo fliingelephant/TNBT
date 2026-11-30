@@ -6,8 +6,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tnbt.tn import comb, comb_multi as sparse, sector_cut
-from tnbt.tn.sector_electronic import charge_edges, pack_mpo
+from tests.sector_reference import charge_environment, dense_environments, dense_mpo, dense_root
+from tnbt import bt
+from tnbt.evolve import tdvp
+from tnbt.tn import comb_multi as sparse, sector_cut
+from tnbt.tn.sector_electronic import charge_edges, electronic_plan, pack_mpo
 from tnbt.tn.sector_layout import cut_indices, frame_sizes
 
 
@@ -45,27 +48,46 @@ def test_packed_physical_and_weighted_cuts(right):
     for i, (k, j) in enumerate(charges):
         if k == j:
             identities[i, :, :d] = identity[k]
-    parents = dict.fromkeys(charges, 1)
     complete = (0, 0) if right else (1, 1)
-    spaces = {complete: comb.PhysicalSide(2, parents, jnp.array([True, True]), True)}
     cuts = sector_cut.CutSide(jnp.array(on), jnp.array(left), jnp.array(right_dims), d,
                               jnp.array([2 if q == complete else 3 for q in charges]),
                               jnp.ones(n, dtype=int), jnp.array([True, True, False]), jnp.array(identities), cap)
-    c, q = sparse._sector_split(raw, by_charge, spaces, identity, right=right, cap=cap, budget=cap)
-    expected = sparse.absorb_right(c, q) if right else sparse.absorb_left(c, q)
     fn = jax.jit(partial(sector_cut.split, right=right, sector=sector, cap=cap))
     head_rows = jnp.array([by_charge[q].shape[0] if q in by_charge else 0 for q in charges])
     sizes, _ = frame_sizes(cuts, sector, right, cap, cap, True, {complete: (True, 0)})
     indices = cut_indices(cuts, sector, right, b, a, sizes)
     iso, center = fn(jnp.array(packed), cuts, (jnp.array(weights), head_rows), indices=indices)
-    for i, (l, r) in enumerate(edges):
-        if on[i]:
-            dl, _, dr = raw[l, r].shape
+    for q in charges:
+        keys = [e for e in sorted(raw) if e[int(right)] == q]
+        if not keys:
+            continue
+        matrices, traces, outputs = [], [], []
+        for l, r in keys:
+            i = edges.index((l, r))
+            val = raw[l, r]
+            dl, _, dr = val.shape
             if right:
                 data = jnp.einsum('aix,xy->aiy', iso[i], center[charges.index(r)])
+                matrices.append(val.reshape(dl*d, dr).conj().T)
+                outputs.append(data[:dl, :d, :dr].reshape(dl*d, dr).conj().T)
             else:
                 data = jnp.einsum('ax,xiy->aiy', center[charges.index(l)], iso[i])
-            np.testing.assert_allclose(data[:dl, :d, :dr], expected[l, r], atol=2.5e-13)
+                matrices.append(val.reshape(dl, d*dr))
+                outputs.append(data[:dl, :d, :dr].reshape(dl, d*dr))
+            other = l if right else r
+            row = identity[q[0], r[0]-l[0]] if other[0] == other[1] else np.zeros(d)
+            first = np.eye(1, dl if right else dr).ravel()
+            traces.append(np.kron(first, row) if right else np.kron(row, first))
+        matrix = jnp.concatenate(matrices, axis=1)
+        trace = jnp.concatenate(traces) if q[0] == q[1] else None
+        if q == complete:
+            # This terminal charge has one live parent coordinate and both arm coordinates.
+            mask = np.kron(first, np.ones(d)) if right else np.kron(np.ones(d), first)
+            expected = matrix*mask
+        else:
+            left_factor, frame = bt._cut(matrix, cap, exact=trace, weight=by_charge.get(q), active=True)
+            expected = left_factor @ frame
+        np.testing.assert_allclose(jnp.concatenate(outputs, axis=1), expected, atol=2.5e-13)
 
 
 def test_packed_guide_padding_preserves_a_resolvable_measured_action():
@@ -75,8 +97,7 @@ def test_packed_guide_padding_preserves_a_resolvable_measured_action():
     matrix = jnp.array([[1., 1. + delta, 0., 0.], [0., 0., 10., 0.], [0., 0., 0., .2]])
     head = jnp.array([[1., -1., 0., 0.]])
     q = (0, 0)
-    center, core = sparse.split_left({(q, q): matrix[..., None]}, {q: head}, cap=1, budget=1)
-    expected = center[q] @ core[q, q][..., 0]
+    expected = jnp.zeros_like(matrix).at[0].set(matrix[0])
 
     sector = (1, 0)
     charges, edges = charge_edges(sector)
@@ -113,62 +134,115 @@ def test_packed_ragged_cbe_preserves_generator_and_trial(reverse):
         packed.append(jnp.array(tensor))
     h = rng.normal(size=(n, n))
     mpo = sparse.build_mpo(h+h.T)
-    l, r = raw[cut:cut+2]
-    wl, wr = mpo[cut:cut+2]
+    width_h = max(max(v.shape) for w in mpo for v in w.values())
+    original_dense = [dense_root(x, charges, edges) for x in packed]
     el, er = [], []
     for leg in range(2):
-        l_env, r_env = {}, {}
-        for s in range(cut):
-            l_env = sparse._update_left_env(l_env, raw[s], mpo[s], leg)
-        for s in range(n-1, cut+1, -1):
-            r_env = sparse._update_right_env(r_env, raw[s], mpo[s], leg)
-        el.append(l_env)
-        er.append(r_env)
-    def flip(q):
-        return tuple(i-j for i, j in zip(sector, q))
-    targets = sorted({flip(p) if reverse else q for p, q in (r if reverse else l)})
-    target = r if reverse else l
-    selected = {k: jnp.zeros_like(v) for k, v in target.items()}
-    shapes = lambda tree: jax.tree.map(lambda v: v.shape, tree)
-    rank, samples = sector_cut.cbe_extent(*(shapes(x) for x in (l, r, wl, wr, el, er)), targets, cap,
-                                          sector=sector, reverse=reverse)
-    *operands, geometry = sparse._cbe_coordinates(selected, l, r, wl, wr, *el, *er,
-                        charges=tuple(targets), reverse=sector if reverse else None, use_ket=True,
-                        use_bra=True, capacity=cap)
-    assert (rank, samples) == (geometry.rank, geometry.samples)
-    args = sparse._pack_cbe(*operands, [cap+1]*len(geometry.charges), geometry.rows, geometry.mask, cap,
-                            charges=geometry.coordinates, use_ket=True, use_bra=True, batch_axis=None)
-    streams = jnp.array(rng.normal(size=(len(charges), 600)) + 1j*rng.normal(size=(len(charges), 600)))
-    ref = sparse._grow_cbe(*args, streams[[charges.index(q) for q in geometry.charges], :],
-                           cap, rank, samples)
-    hwidth = max(max(v.shape) for w in (wl, wr) for v in w.values())
-    def env(values):
-        out = np.zeros((4, len(charges), b, hwidth, b), complex)
-        for (m, q, p), v in values.items():
-            x, h, y = v.shape
-            out[m, charges.index(q), :x, :h, :y] = v
-        return jnp.array(out)
-    def side(s):
-        return sector_cut.CutSide(jnp.array([k in raw[s] for k in edges]),
-            jnp.array([width(s, q) for q in charges]), jnp.array([width(s+1, q) for q in charges]),
-            a, jnp.full(len(charges), cap+1), jnp.zeros(len(charges), int), jnp.ones(a, bool), None, cap)
+        operators = [dense_mpo(site, width_h, leg) for site in mpo]
+        left = dense_environments(original_dense[:cut], operators[:cut])[-1]
+        right = dense_environments(original_dense[:cut+1:-1], operators[:cut+1:-1], True)[-1]
+        el.append(jnp.asarray(charge_environment(left, charges, leg)))
+        er.append(jnp.asarray(charge_environment(right, charges, leg, True)))
+
+    # Orient the reference by reversing the physical chain, then contract dense
+    # MPO channels into the two adjacent MPS tensors. The direct channel stops
+    # on the first site. The two hopping channels also contract the second site.
+    plan = electronic_plan(sector)
+    left, right = packed[cut:cut+2]
+    wl, wr = (pack_mpo(w, width_h) for w in mpo[cut:cut+2])
+    if reverse:
+        tensors = [x[plan.mirror].swapaxes(1, 3) for x in reversed(packed)]
+        operators = [{(3-mr, 3-ml): v.T for (ml, mr), v in w.items()} for w in reversed(mpo)]
+        position = n-2-cut
+        left_op, right_op = (w[::-1, ::-1].transpose(1, 0, 3, 2) for w in (wr, wl))
+        prefix, suffix = (tuple(e[::-1, ::-1] for e in env) for env in (er, el))
+    else:
+        tensors, operators, position = packed, mpo, cut
+        left_op, right_op, prefix, suffix = wl, wr, el, er
+    parents = sector_cut._cut_indices(sector, True)[0]
+    children = sector_cut._cut_indices(sector, False)[0]
+    direct, lhs, rhs = sector_cut._factors(*tensors[position:position+2], left_op, right_op,
+                                          prefix, suffix, plan, parents, children)
+    dense = [dense_root(x, charges, edges) for x in tensors]
+    channels = []
+    for leg in range(2):
+        ops = [dense_mpo(w, width_h, leg) for w in operators]
+        env_l = dense_environments(dense[:position], ops[:position])[-1]
+        env_r = dense_environments(dense[:position+1:-1], ops[:position+1:-1], True)[-1]
+        precursor = np.einsum('uxy,uvop,pyak->voxak', env_l, ops[position], dense[position], optimize=True)
+        successor = np.einsum('uvop,pkaw,vzw->uokaz', ops[position+1], dense[position+1], env_r, optimize=True)
+        channels.append((precursor, successor))
+
+    targets = sorted({(tuple(x-y for x,y in zip(sector, e[0])) if reverse else e[1])
+                       for e in raw[cut+int(reverse)]})
+    def sizes(env, boundary):
+        values = []
+        for leg, array in enumerate(env):
+            side = {}
+            for m, change in enumerate((0, -1, 1, 0)):
+                for qi, q in enumerate(charges):
+                    p = list(q)
+                    p[leg] -= change
+                    if tuple(p) in charges and np.any(np.asarray(array[m, qi])):
+                        side[m, q, tuple(p)] = (width(boundary, q), width_h if m in (1, 2) else 1,
+                                                width(boundary, tuple(p)))
+            values.append(side)
+        return values
+    left_shapes, right_shapes = ({e: v.shape for e, v in site.items()} for site in raw[cut:cut+2])
+    op_shapes = [{e: v.shape for e, v in w.items()} for w in mpo[cut:cut+2]]
+    rank, samples = sector_cut.cbe_extent(left_shapes, right_shapes, *op_shapes, sizes(el, cut), sizes(er, cut+2),
+                                          targets, cap, sector=sector, reverse=reverse)
+    assert (rank, samples) == (cap, cap + tdvp._CBE_OVERSAMPLE)
+    streams = jnp.asarray(rng.normal(size=(len(charges), 600)) + 1j*rng.normal(size=(len(charges), 600)))
     i = cut+int(reverse)
+    side = sector_cut.CutSide(jnp.array([k in raw[i] for k in edges]),
+        jnp.array([width(i, q) for q in charges]), jnp.array([width(i+1, q) for q in charges]),
+        a, jnp.full(len(charges), cap+1), jnp.zeros(len(charges), int), jnp.ones(a, bool), None, cap)
     grown, _ = jax.jit(partial(sector_cut.expand, sector=sector, reverse=reverse, capacity=cap))(
-        jnp.zeros_like(packed[i]), jnp.zeros((len(charges), b, b)), *packed[cut:cut+2],
-        pack_mpo(wl, hwidth), pack_mpo(wr, hwidth), tuple(map(env, el)), tuple(map(env, er)),
-        side(i), streams, (rank, samples))
-    panel = next(iter(operands[0].values())).shape[0]
+        jnp.zeros_like(packed[i]), jnp.zeros((len(charges), b, b)), left, right,
+        wl, wr, tuple(el), tuple(er), side, streams, (rank, samples))
+    if reverse:
+        grown = grown[plan.mirror].swapaxes(1, 3)
     for q in targets:
-        qi = geometry.charges.index(q)
-        keys = [k for k in geometry.charges if all(n-j in (0, 1) for j, n in zip(k, q))]
-        candidate, expected = [], []
-        for p in keys:
-            key = (flip(q), flip(p)) if reverse else (p, q)
-            if key in target:
-                dl = target[key].shape[2 if reverse else 0]
-                offset = keys.index(p)*panel*a
-                z = grown[edges.index(key)].transpose(2, 1, 0) if reverse else grown[edges.index(key)]
-                candidate.append(np.asarray(z[:dl, :, :cap]).reshape(dl*a, cap))
-                expected.append(np.asarray(ref[qi, offset:offset+dl*a, :cap]))
-        u, v = np.concatenate(candidate), np.concatenate(expected)
-        np.testing.assert_allclose(u@u.conj().T, v@v.conj().T, atol=1e-11)
+        qi = charges.index(q)
+        rows = [(i, p) for i, (p, r) in enumerate(edges) if r == q]
+        cols = [(i, r) for i, (p, r) in enumerate(edges) if p == q]
+        expected_direct, expected_hop = [], []
+        for leg, (precursor, successor) in enumerate(channels):
+            for m in (3, 2, 1):
+                strips = []
+                for _, p in rows:
+                    occ = 2*(q[0]-p[0]) + q[1]-p[1]
+                    pos = charges.index(p)*b
+                    strip = precursor[m*width_h:(m+1)*width_h, occ, pos:pos+b]
+                    strips.append(strip.transpose(1, 2, 0, 3).reshape(b*a, -1))
+                l = np.concatenate(strips)
+                if m == 3:
+                    expected_direct.append(l[:, np.any(l != 0, axis=0)])
+                    continue
+                strips = []
+                for _, child in cols:
+                    occ = 2*(child[0]-q[0]) + child[1]-q[1]
+                    pos = charges.index(child)*b
+                    strip = successor[m*width_h:(m+1)*width_h, occ, :, :, pos:pos+b]
+                    strips.append(strip.reshape(l.shape[1], a*b))
+                r = np.concatenate(strips, axis=1)
+                live = np.any(l != 0) & np.any(r != 0, axis=0)
+                expected_hop.append(l @ r[:, live])
+        generator = np.concatenate((*expected_direct, *expected_hop), axis=1)
+        row_count = len(rows)*b*a
+        d = np.asarray(direct[qi])[:row_count]
+        produced = [d[:, np.any(d != 0, axis=0)]]
+        for l, r in zip(np.asarray(lhs[qi]), np.asarray(rhs[qi])):
+            l = l[:row_count]
+            live = np.any(l != 0) & np.any(r != 0, axis=0)
+            produced.append(l @ r[:, live])
+        np.testing.assert_allclose(np.concatenate(produced, axis=1), generator, rtol=3e-13, atol=1e-13)
+        # The compact physical columns consume consecutive rows of this charge's Gaussian stream.
+        omega = np.asarray(streams[qi, :generator.shape[1]*samples]).reshape(-1, samples)
+        basis = np.linalg.qr(generator @ omega, mode='reduced')[0]
+        u, singular, _ = np.linalg.svd(basis.conj().T @ generator, full_matrices=False)
+        count = min(cap, np.count_nonzero(singular > max(generator.shape)*np.finfo(float).eps*singular.max(initial=0)))
+        expected = basis @ u[:, :count]
+        actual = np.concatenate([np.asarray(grown[e, :, :, :cap]).reshape(b*a, cap) for e, _ in rows])
+        np.testing.assert_allclose(actual@actual.conj().T, expected@expected.conj().T, atol=1e-11)

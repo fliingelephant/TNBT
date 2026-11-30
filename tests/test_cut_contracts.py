@@ -6,7 +6,7 @@ import pytest
 
 from tests.jax_checks import finish_dispatch
 from tnbt import LocalMetric, bath, bt, solve, solve_manybody
-from tnbt.tn import comb_1ex, comb_multi, comb_pauli
+from tnbt.tn import comb_1ex, comb_multi, comb_pauli, sector_cut, sector_electronic, sector_sweep
 from tnbt.tn.arm import bundle_overlap
 
 
@@ -155,19 +155,21 @@ def test_optical_backbone_only_guide_updates_arm_overlaps(monkeypatch, batched):
     guide['bundles'] = None
     roots, arms = comb_multi.stack_states(states, arm_rank=2) if batched else states[0]
     observed = []
-    electronic = comb_multi.apply_tdvp
+    electronic = sector_sweep.apply
 
-    def record(roots, **options):
-        observed.append(tuple(options['arm_transfers']))
-        return electronic(roots, **options)
+    def record(*args, **options):
+        observed.append(tuple(options['overlaps']))
+        return electronic(*args, **options)
 
-    monkeypatch.setattr(comb_multi, 'apply_tdvp', record)
+    monkeypatch.setattr(sector_sweep, 'apply', record)
     roots, arms = comb_multi.evolve_state(roots, arms, h, b, 1, 4., arm_rank=2, back_rank=2,
                                          k_exp=0, fut=guide, prebuilt=prep, batched=batched)
     overlap = jax.vmap(bundle_overlap, in_axes=(None, 0)) if batched else bundle_overlap
     for basis, arm, width, actual in zip(guide['back_arm_bases'], arms, comb_multi.arm_widths(roots), observed[-1]):
         expected = overlap(basis, arm)[..., :width]
-        # A singleton CPU trajectory can occupy both lanes of a compute panel.
+        # Compare the physical lanes of a possibly padded compute panel.
+        if batched:
+            actual = actual[:expected.shape[0]]
         np.testing.assert_allclose(actual, np.broadcast_to(expected, actual.shape), rtol=0., atol=1e-13)
 
 
@@ -306,13 +308,20 @@ def test_complex_bond_generator_matches_dense_ket_and_bra_action():
     slices = [slice(stops[i], stops[i+1]) for i in range(len(charges))]
     state = {q: rng.normal(size=s) + 1j*rng.normal(size=s) for q, s in zip(charges, shapes)}
     dense = np.zeros((n, n), dtype=complex)
+    plan = sector_electronic.electronic_plan((1, 1))
+    all_charges = sector_electronic.charge_edges((1, 1))[0]
+    bond = max(max(s) for s in shapes)
+    roots = np.zeros((len(all_charges), bond, bond), complex)
     envs = []
     for leg, sign in ((0, 1), (1, -1)):
-        left, right = {}, {}
+        left = np.zeros((4, len(all_charges), bond, 2, bond), complex)
+        right = np.zeros_like(left)
         for i, (q, (l, r)) in enumerate(zip(charges, shapes)):
             a, b = rng.normal(size=(l, l)), rng.normal(size=(r, r))
             a, b = a+a.T, b+b.T
-            left[3, q, q], right[0, q, q] = a[:, None, :], b[:, None, :]
+            iq = all_charges.index(q)
+            roots[iq, :l, :r] = state[q]
+            left[3, iq, :l, 0, :l], right[0, iq, :r, 0, :r] = a, b
             dense[slices[i], slices[i]] += sign * (np.kron(a, np.eye(r)) + np.kron(np.eye(l), b))
             for j in range(i):
                 p = charges[j]
@@ -321,36 +330,41 @@ def test_complex_bond_generator_matches_dense_ket_and_bra_action():
                 m, k = shapes[j]
                 a = rng.normal(size=(l, 2, m)) + 1j*rng.normal(size=(l, 2, m))
                 b = rng.normal(size=(r, 2, k)) + 1j*rng.normal(size=(r, 2, k))
-                left[1, q, p], right[1, q, p] = a, b
-                left[2, p, q], right[2, p, q] = a.conj().transpose(2,1,0), b.conj().transpose(2,1,0)
+                ip = all_charges.index(p)
+                left[2, iq, :l, :, :m], right[2, iq, :r, :, :k] = a, b
+                left[1, ip, :m, :, :l], right[1, ip, :k, :, :r] = a.conj().transpose(2,1,0), b.conj().transpose(2,1,0)
                 term = sign * sum(np.kron(a[:, u], b[:, u]) for u in range(2))
                 dense[slices[i], slices[j]] += term
                 dense[slices[j], slices[i]] += term.conj().T
-        envs.append((left, right))
+        envs.append((jnp.asarray(left), jnp.asarray(right)))
     (lk, rk), (lb, rb) = envs
-    out = comb_multi._evolve_bond(state, lk, lb, rk, rb, .08, krylov_dim=n, use_ket=True, use_bra=True)
+    out = sector_electronic.evolve_bond(jnp.asarray(roots), (lk, lb), (rk, rb), .08, plan,
+            jnp.array([q in state for q in all_charges]), krylov_dim=n, conserve=False)
     flat = np.concatenate([state[k].ravel() for k in charges])
-    np.testing.assert_allclose(np.concatenate([out[k].ravel() for k in charges]),
+    np.testing.assert_allclose(np.concatenate([out[all_charges.index(q), :l, :r].ravel()
+                                               for q, (l, r) in zip(charges, shapes)]),
                                expm(-.08j*dense) @ flat, atol=2e-13, rtol=0)
 
 
 def test_diagonal_bond_krylov_increment_uses_the_ordinary_generator():
     from scipy.linalg import expm
 
-    q = (1, 1)
     h = np.array([[1., 1j], [-1j, 1.]])
     rho = np.array([[1., .3], [-.2j, -.1]])
     null = np.array([1., 1j]) / np.sqrt(2)
+    plan = sector_electronic.electronic_plan((1, 1))
+    state = jnp.zeros((4, 2, 2), dtype=complex).at[-1].set(rho)
+    env = jnp.zeros((4, 4, 2, 1, 2), dtype=complex)
+    left = env.at[3, -1, :, 0, :].set(h)
     for dim in (1, 4):
-        result = comb_multi._evolve_bond({q: rho}, {(3, q, q): h[:, None, :]}, {}, {}, {}, .4,
-                                         krylov_dim=dim, use_ket=True, use_bra=True, conserve=True)[q]
+        result = sector_electronic.evolve_bond(state, (left, env), (env, env), .4, plan,
+                jnp.array([False, False, False, True]), krylov_dim=dim, conserve=True)[-1]
         np.testing.assert_allclose(result, expm(-.4j * h) @ rho, rtol=0, atol=2e-14)
         np.testing.assert_allclose(null.conj() @ result, null.conj() @ rho, rtol=0, atol=2e-14)
 
 
 def test_sector_cut_pins_the_complex_trace_even_for_zero_state_action():
     rng = np.random.default_rng(96)
-    q0, q1 = (0, 0), (1, 1)
     rows = jnp.array([1., 1j]) / np.sqrt(2)
     _, identity = comb_multi._identity_cuts([rows, rows], jnp.asarray(comb_multi._identity_weights(2, 1)))[0]
     t0, t1 = np.asarray(identity[0])
@@ -358,11 +372,12 @@ def test_sector_cut_pins_the_complex_trace_even_for_zero_state_action():
     matrix = rng.normal(size=(4, 10)) + 1j*rng.normal(size=(4, 10))
     weight = rng.normal(size=(3, 10)) + 1j*rng.normal(size=(3, 10))
     for source in (matrix, matrix - np.outer(matrix @ trace, trace.conj())):
-        blocks = {(q0, q0): source[:, :4].reshape(4, 2, 2), (q0, q1): source[:, 4:].reshape(4, 2, 3)}
-        left, right = comb_multi.split_left(blocks, {q0: weight}, identity=identity, cap=2)
-        frame = np.concatenate([v.reshape(2, -1) for v in right.values()], axis=1)
+        center, frame = sector_cut._cut_frame(
+            jnp.asarray(source), None, jnp.asarray(trace), jnp.asarray(True), jnp.asarray(weight),
+            weight_rows=jnp.int32(3), height=jnp.int32(4), width=jnp.int32(10), allocated=jnp.int32(2),
+            columns=jnp.int32(10), count=None, budget=0, cap=2)
         np.testing.assert_allclose(frame[0], trace.conj(), atol=1e-14)
-        np.testing.assert_allclose(np.asarray(left[q0]) @ frame @ trace, source @ trace, atol=1e-13)
+        np.testing.assert_allclose(center @ frame @ trace, source @ trace, atol=1e-13)
 
 
 def test_charge_batched_cbe_matches_dense_residual_and_zero_padding():
@@ -378,7 +393,7 @@ def test_charge_batched_cbe_matches_dense_residual_and_zero_padding():
     stream = tdvp.gaussian_probes(jnp.array([19], dtype=jnp.uint32), 24, 7, jnp.complex128)
 
     def projector(state, direct, left, right):
-        f = comb_multi._grow_cbe(state[None], direct[None], left[None], right[None],
+        f = tdvp._grow_cbe(state[None], direct[None], left[None], right[None],
                                  jnp.array([True]), True, stream, capacity=5, count=5, samples=9)[0]
         return np.asarray(f @ f.conj().T)
 
@@ -406,7 +421,7 @@ def test_charge_batched_cbe_matches_dense_residual_and_zero_padding():
     # its input and output physical spaces each have only two coordinates.
     l = jnp.ones((1, 1, 2, 64), dtype=q.dtype).at[:, :, 1].set(0)
     r = jnp.tile(jnp.array([1., -1.]), 32).at[-1].add(6e-14).reshape(1, 1, 64, 1)
-    f = comb_multi._grow_cbe(jnp.zeros((1, 2, 1), dtype=q.dtype), jnp.zeros((1, 2, 0), dtype=q.dtype),
+    f = tdvp._grow_cbe(jnp.zeros((1, 2, 1), dtype=q.dtype), jnp.zeros((1, 2, 0), dtype=q.dtype),
                              l, r, jnp.array([True]), True, stream, capacity=1, count=1, samples=1)
     np.testing.assert_array_equal(f, 0.)
 

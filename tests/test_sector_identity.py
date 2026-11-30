@@ -6,7 +6,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tnbt.tn import comb_multi as multi
+from tnbt.evolve import tdvp
+from tnbt.tn import comb_multi as multi, sector_electronic as electronic, sector_sweep
+from tnbt.tn.sector_layout import root_shapes
 
 
 def sector_trace(roots, rows):
@@ -42,48 +44,60 @@ def test_sector_identity_in_each_site_and_bond(monkeypatch, n_ex, extra):
     h = rng.normal(size=(n,n)) + 1j*rng.normal(size=(n,n))
     mpo = multi.build_mpo(100 * (h + h.conj().T))
     arms = tuple(jnp.eye(dim, dtype=complex)[None, :, :, None] for _ in range(n))
-    spaces = multi._physical_plan((dim,)*n, (n_ex, n_ex), cap, False)(arms)
-    probes = multi._bond_probes(roots, arms, mpo, cap, extra) if extra else None
-    indices = {id(w): i for i, w in enumerate(mpo)}
+    sector = (n_ex, n_ex)
+    charges, edges = electronic.charge_edges(sector)
+    plan = electronic.electronic_plan(sector)
+    panel = jax.tree.map(lambda x: x[None], arms)
+    spaces = jax.tree.map(lambda x: x[0], multi._physical_plan((dim,)*n, sector, cap)(panel))
+    probes = sector_sweep.bond_probes(root_shapes(roots), arms, cap, extra, jnp.complex128) if extra else None
+    site_positions = iter((*range(n), *reversed(range(n))))
     bond_positions = iter((*range(1, n), *reversed(range(1, n))))
-    site_step, bond_step = multi._evolve_site, multi._evolve_bond
 
-    def check(state, site, boundary, lk, lb, w, rk, rb):
-        # Analytic coordinates of I_(n,n) in the ACTUAL center frames.
-        d = {}
-        for key, v in state.items():
-            l,r = key if w is not None else (key,key)
-            direction = np.zeros(v.shape, complex)
-            if l[0] == l[1] and r[0] == r[1]:
-                coeff = math.sqrt(math.comb(site, l[0]) * math.comb(n-boundary, n_ex-r[0]) / math.comb(n,n_ex))
-                if w is None:
-                    direction[0,0] = coeff
-                else:
-                    direction[0,:,0] = coeff * u[site]
-            d[key] = jnp.asarray(direction)
-        y, action = multi._local_action(d, lk, lb, w, rk, rb, use_ket=True, use_bra=True)
-        # The derivative at time zero is -i K_c d, also at finite Krylov dimension.
-        f = lambda dt: multi._electronic_expm(action, y, dt, 2, True)
-        _, velocity = jax.jvp(f, (0.,), (1.,))
-        np.testing.assert_allclose(np.linalg.norm(y), 1., atol=2e-15)
-        assert np.linalg.norm(velocity) < 2e-14
+    @jax.jit
+    def site_velocity(state, el, er, op):
+        def propagate(dt):
+            return electronic.evolve_site(state, el, op.value, er, dt, plan, op.edges, krylov_dim=2, conserve=True)
+        return jax.jvp(propagate, (0.,), (1.,))[1]
 
-    def site(state, lk, lb, w, rk, rb, dt, **options):
-        i = indices[id(w)]
-        check(state, i, i+1, lk, lb, w, rk, rb)
-        return site_step(state, lk, lb, w, rk, rb, dt, **options)
+    @jax.jit
+    def bond_velocity(state, el, er, op):
+        def propagate(dt):
+            return electronic.evolve_bond(state, el, er, dt, plan, op.left, krylov_dim=2, conserve=True)
+        return jax.jvp(propagate, (0.,), (1.,))[1]
 
-    def bond(state, lk, lb, rk, rb, dt, **options):
-        i = next(bond_positions)
-        check(state, i, i, lk, lb, None, rk, rb)
-        return bond_step(state, lk, lb, rk, rb, dt, **options)
+    bind = tdvp.make_1site_sweep
+    def checking_sweep(**ops):
+        def inspect(step, bond):
+            def checked(local, state, left, right, dt):
+                i = next(bond_positions if bond else site_positions)
+                boundary = i if bond else i+1
+                analytic = np.zeros(state.shape[1:], complex)
+                for index, (p, q) in enumerate(((q, q) for q in charges) if bond else edges):
+                    if p[0] == p[1] and q[0] == q[1]:
+                        value = math.sqrt(math.comb(i, p[0])*math.comb(n-boundary, n_ex-q[0])/math.comb(n, n_ex))
+                        if bond:
+                            analytic[index, 0, 0] = value
+                        else:
+                            analytic[index, 0, :dim, 0] = value*u[i]
+                np.testing.assert_allclose(np.linalg.norm(analytic), 1., atol=2e-15)
+                el, er = jax.tree.map(lambda e: e[0], (left, right))
+                velocity = (bond_velocity if bond else site_velocity)(analytic, el, er, local.op)
+                assert np.linalg.norm(velocity) < 2e-14
+                return step(local, state, left, right, dt)
+            return checked
+        ops['evolve_site_fn'] = inspect(ops['evolve_site_fn'], False)
+        ops['evolve_bond_fn'] = inspect(ops['evolve_bond_fn'], True)
+        return bind(**ops)
 
-    monkeypatch.setattr(multi, '_evolve_site', site)
-    monkeypatch.setattr(multi, '_evolve_bond', bond)
+    # Observe every actual center frame, including sites inside stationary runs.
+    original = tdvp.sweep_sites
+    monkeypatch.setattr(tdvp, 'sweep_sites', lambda f, c, xs, *, scan: original(f, c, xs, scan=False))
+    monkeypatch.setattr(tdvp, 'make_1site_sweep', checking_sweep)
+    monkeypatch.setattr(sector_sweep, '_sweep', sector_sweep._sweep.__wrapped__)
     result = multi.apply_tdvp(roots, mpo, 2., 0, cap, probes=probes, k_exp=extra, krylov_dim=4,
                               spaces=spaces, identities=cuts)
     np.testing.assert_allclose(sector_trace(result, rows), trace, rtol=3e-14, atol=1e-13)
-    assert next(bond_positions, None) is None
+    assert next(site_positions, None) is next(bond_positions, None) is None
 
 
 @pytest.mark.parametrize('basis', ['bargmann', 'wh', 'fock'])

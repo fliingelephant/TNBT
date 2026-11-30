@@ -20,6 +20,28 @@ _LOCAL_MPO_TRANS = {
 _MPO_CHANNELS = tuple(sorted(set().union(*_LOCAL_MPO_TRANS.values())))
 
 
+def reduction_indices(destinations, size):
+    """List the contributing terms for each output in their original order."""
+    groups = [[] for _ in range(size)]
+    for i, target in enumerate(destinations):
+        groups[target].append(i)
+    rows = np.full((size, max(map(len, groups))), len(destinations), np.int32)
+    for target, group in enumerate(groups):
+        rows[target, :len(group)] = group
+    return rows
+
+
+def gather_sum(values, rows):
+    """Sum terms without atomic updates. Unused table entries read zero."""
+    return jnp.take(values, rows, axis=0, mode='fill', fill_value=0).sum(axis=rows.ndim - 1)
+
+
+def add_terms(array, targets, values, rows):
+    if jax.default_backend() == 'gpu':
+        return array + gather_sum(values, rows)
+    return array.at[targets].add(values)
+
+
 @lru_cache(maxsize=None)
 def charge_edges(sector):
     """Enumerate the allowed cumulative charges and local hard-core transitions."""
@@ -34,6 +56,8 @@ class _Leg(NamedTuple):
     site: tuple
     bond: tuple
     starts: object
+    env_rows: tuple
+    closing_edges: object
 
 
 class ElectronicPlan(NamedTuple):
@@ -42,6 +66,8 @@ class ElectronicPlan(NamedTuple):
     occupations: object
     mirror: object
     legs: tuple
+    by_charge: tuple
+    action_rows: dict
 
 
 @lru_cache(maxsize=None)
@@ -59,6 +85,7 @@ def electronic_plan(sector):
     mirror = [edge_id[reverse_charge[r], reverse_charge[l]] for l, r in edges]
     endpoints = np.array([(charge_id[l], charge_id[r]) for l, r in edges], dtype=np.int32)
     charges = np.array(charges, dtype=np.int32)
+    nq = len(charges)
     occupancy = charges[endpoints[:, 1]] - charges[endpoints[:, 0]]
     # The two identity MPO channels preserve charge. Channels 1 and 2
     # transport minus and plus one excitation respectively.
@@ -91,8 +118,21 @@ def electronic_plan(sector):
                     group = 0 if ch == 0 else 1 if ch == 3 else 2
                     tables[group].append((dst, src, dst, dst, ch))
         bond = tuple(np.asarray(sorted(rows), np.int32).reshape(-1, 5).T for rows in tables)
-        legs.append(_Leg(site, bond, starts))
-    return ElectronicPlan(charges, endpoints, occupancy, np.asarray(mirror, np.int32), tuple(legs))
+        env_rows = tuple(reduction_indices(table[3], nq) if group == 1 else
+                         reduction_indices(nq * table[4] + table[3], 4*nq).reshape(4, nq, -1)
+                         for group, table in enumerate((starts, *site[1:])))
+        legs.append(_Leg(site, bond, starts, env_rows, reduction_indices(site[1][0], len(edges))))
+
+    by_charge = tuple(reduction_indices(ends, nq) for ends in endpoints.T)
+    action_rows = {}
+    for site, size in ((True, len(edges)), (False, nq)):
+        for active in ((0,), (1,), (0, 1)):
+            paths = [legs[i].site if site else legs[i].bond for i in active]
+            action_rows[site, active] = tuple(
+                reduction_indices(np.concatenate([leg[group][0] for leg in paths]), size)
+                for group in range(3))
+    return ElectronicPlan(charges, endpoints, occupancy, np.asarray(mirror, np.int32), tuple(legs),
+                          by_charge, action_rows)
 
 
 def pack_mpo(site, width=None):
@@ -124,7 +164,8 @@ def transfer(env, root, op, plan, leg, *, reverse=False):
     out = jnp.zeros_like(env)
     dst, src, _, qr, mr = paths.starts
     cross = jnp.einsum('txia,txib->tab', root[dst].conj(), root[src])
-    out = out.at[mr, qr].add(jnp.einsum('tab,th->tahb', cross, op[0, mr, 0, :]))
+    terms = jnp.einsum('tab,th->tahb', cross, op[0, mr, 0, :])
+    out = add_terms(out, (mr, qr), terms, paths.env_rows[0])
     for group in (1, 2):
         dst, src, ql, qr, ml = paths.site[group]
         if not src.size:
@@ -134,10 +175,11 @@ def transfer(env, root, op, plan, leg, *, reverse=False):
         cross = jnp.einsum('txia,txhib->tahb', root[dst].conj(), work)
         if group == 1:
             closed = jnp.einsum('tahb,th->tab', cross, op[ml, 3, :, 0])
-            out = out.at[3, qr, :, 0, :].add(closed)
+            channel = add_terms(out[3, :, :, 0, :], qr, closed, paths.env_rows[1])
+            out = out.at[3, :, :, 0, :].set(channel)
         else:
             passed = jnp.einsum('tahb,thv->tavb', cross, op[ml, ml])
-            out = out.at[ml, qr].add(passed)
+            out = add_terms(out, (ml, qr), passed, paths.env_rows[2])
     return out[::-1, ::-1] if reverse else out
 
 
@@ -157,7 +199,7 @@ def _electronic_expm(action, state, dt, krylov_dim, conserve):
             else:
                 out = jnp.einsum('txy,tyib->txib', a, v)
             if dst.ndim == 2:
-                result += jnp.take(out, dst, axis=0, mode='fill', fill_value=0).sum(axis=1)
+                result += gather_sum(out, dst)
             else:
                 result = result.at[dst].add(out)
         return result
@@ -175,6 +217,7 @@ def _evolve(state, left, op, right, dt, plan, mask, krylov_dim, conserve):
         energy = op[0, 3, 0, 0]
         onsite = (energy * plan.occupations[:, 0] - energy.conj() * plan.occupations[:, 1]) * mask
     groups = {}
+    active_legs = tuple(i for i, e in enumerate(left) if e is not None)
     for group, kind in enumerate(('right', 'left', 'both')):
         sources, targets, first, second = [], [], [], []
         for leg, (el, er) in enumerate(zip(left, right)):
@@ -200,7 +243,9 @@ def _evolve(state, left, op, right, dt, plan, mask, krylov_dim, conserve):
             first.append(jnp.where(active, -a if leg else a, 0))
         if sources:
             count = first[0].shape[2] if second else 0
-            groups[kind, count] = (jnp.concatenate(sources), jnp.concatenate(targets),
+            dst = (plan.action_rows[site, active_legs][group] if jax.default_backend() == 'gpu'
+                   else jnp.concatenate(targets))
+            groups[kind, count] = (jnp.concatenate(sources), dst,
                                    jnp.concatenate(first), jnp.concatenate(second) if second else None)
     return _electronic_expm((onsite, groups), state, dt, krylov_dim, conserve)
 

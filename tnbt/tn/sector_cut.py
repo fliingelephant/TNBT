@@ -10,7 +10,7 @@ import numpy as np
 
 from tnbt import bt
 from tnbt.evolve import tdvp
-from tnbt.tn.sector_electronic import charge_edges, electronic_plan
+from tnbt.tn.sector_electronic import add_terms, charge_edges, electronic_plan
 
 
 class CutSide(NamedTuple):
@@ -27,20 +27,25 @@ class CutSide(NamedTuple):
 
 @lru_cache(maxsize=None)
 def _cut_indices(sector, right):
-    charges, edges = charge_edges(sector)
+    plan = electronic_plan(sector)
     axis = int(right)
-    groups = [[i for i, edge in enumerate(edges) if edge[axis] == q] for q in charges]
-    slots = max(map(len, groups))
-    take = np.full((len(charges), slots), len(edges), np.int32)
-    slot = np.zeros(len(edges), np.int32)
-    for i, ids in enumerate(groups):
-        take[i, :len(ids)] = ids
-        slot[ids] = np.arange(len(ids))
-    group = np.array([charges.index(e[axis]) for e in edges], np.int32)
-    parent = np.array([charges.index(e[1-axis]) for e in edges], np.int32)
-    occupation = np.array([r[0]-l[0] if p[0] == p[1] else -1
-                           for (l, r), p in zip(edges, (e[1-axis] for e in edges))], np.int32)
+    take = plan.by_charge[axis]
+    slot = np.empty(len(plan.edges), np.int32)
+    for i, edges in enumerate(take.T):
+        slot[edges[edges < len(slot)]] = i
+    group, parent = plan.edges[:, axis], plan.edges[:, 1-axis]
+    charges = plan.charges[parent]
+    occupation = np.where(charges[:, 0] == charges[:, 1], plan.occupations[:, 0], -1)
     return take, group, parent, slot, occupation
+
+
+def _choose_frame(condition, yes, no, empty, active):
+    """Dispatch each factorization once when its class occurs in the panel."""
+    if jax.default_backend() != 'gpu':
+        return lax.cond(condition, yes, no)
+    selected = lax.cond(bt._all_lanes(~(active & condition)), lambda: empty, yes)
+    other = lax.cond(bt._all_lanes(~(active & ~condition)), lambda: empty, no)
+    return jax.tree.map(lambda x, y: jnp.where(condition, x, y), selected, other)
 
 
 def _cut_frame(matrix, mask, trace, pinned, weight, weight_rows, height, width, allocated, columns, count,
@@ -49,8 +54,11 @@ def _cut_frame(matrix, mask, trace, pinned, weight, weight_rows, height, width, 
     bond, n = matrix.shape
     limit = min(bond, n) if cap == math.inf else min(cap, bond, n)
     tolerance = jnp.maximum(height, columns) * jnp.finfo(matrix.dtype).eps * bt.unit_norm(matrix.ravel())[1]
+    empty = jnp.zeros((bond, bond), matrix.dtype), jnp.zeros_like(matrix)
+    present = (height != 0) & (columns != 0)
+    needs_cut = present if count is None else present & (count > budget)
 
-    def full_side(_):
+    def full_side():
         size = min(bond, n)
         priority = jnp.where(mask, n - jnp.arange(n, dtype=jnp.int32), 0)
         values, indices = lax.top_k(priority, size)
@@ -66,14 +74,17 @@ def _cut_frame(matrix, mask, trace, pinned, weight, weight_rows, height, width, 
             c, q = lax.cond(pinned, rotate, lambda: (c, q))
         return bt._pad_cut_factors(c, q, bond)
 
-    def cut(_):
-        def solve(m, w, pin):
+    def cut():
+        protected = jnp.any(trace != 0) if trace is not None else jnp.asarray(False)
+
+        def solve(m, w, pin, active):
             k = limit - pin
             if k == 0 or m.shape[1] == 0:
                 return m[:, :0], m[:0]
             extent = jnp.maximum(height, columns - pin)
+            zeros = empty[0][:, :k], empty[1][:k, :m.shape[1]]
 
-            def factor(sensor):
+            def factor(sensor, eligible):
                 # At full row capacity the reference uses pivoted QR (plain) or
                 # column equilibration (guided). Its decision uses logical shape.
                 def split(rank):
@@ -94,37 +105,42 @@ def _cut_frame(matrix, mask, trace, pinned, weight, weight_rows, height, width, 
 
                 if k >= min(m.shape):
                     return split(k)
-                return lax.cond(allocated - pin >= jnp.minimum(height, width - pin),
-                                lambda: split(min(m.shape)), lambda: split(k))
+                full = allocated - pin >= jnp.minimum(height, width - pin)
+                return _choose_frame(full, lambda: split(min(m.shape)), lambda: split(k), zeros, eligible)
 
             if w is None:
-                return factor(None)
-            return lax.cond(weight_rows > 0, lambda: factor(w), lambda: factor(None))
+                return factor(None, active)
+            measured = weight_rows > 0
+            return _choose_frame(measured, lambda: factor(w, active & measured),
+                                 lambda: factor(None, active & ~measured), zeros, active)
 
-        def free(_):
-            return bt._pad_cut_factors(*solve(matrix, weight, 0), bond)
+        def free():
+            return bt._pad_cut_factors(*solve(matrix, weight, 0, needs_cut & ~protected), bond)
 
         if trace is None:
-            return free(None)
+            return free()
 
-        def protect(_):
-            v, _ = bt.unit_norm(trace)
+        def protect():
+            v, norm = bt.unit_norm(trace)
+            # Other members of a mapped panel can have no trace direction.
+            v = v.at[0].add(norm == 0)
             rotation = bt.TraceFrame.from_unit(v)
             m = rotation.apply(matrix).at[:, 0].set(matrix @ v)
             w = None if weight is None else rotation.apply(weight)[:, 1:]
-            c, q = solve(m[:, 1:], w, 1)
+            c, q = solve(m[:, 1:], w, 1, needs_cut & protected)
             c = jnp.concatenate((m[:, :1], c), axis=1)
             q = jnp.pad(q, ((1, 0), (1, 0))).at[0, 0].set(1)
             q = rotation.apply(q, inverse=True).at[0].set(v.conj())
             return bt._pad_cut_factors(c, q, bond)
 
-        return lax.cond(jnp.any(trace != 0), protect, free, operand=None)
+        return _choose_frame(protected, protect, free, empty, needs_cut)
 
-    def absent(_):
-        return jnp.zeros((bond, bond), matrix.dtype), jnp.zeros((bond, n), matrix.dtype)
-
-    factor = cut if count is None else lambda _: lax.cond(count <= budget, full_side, cut, operand=None)
-    return lax.cond((height == 0) | (columns == 0), absent, factor, operand=None)
+    factor = cut if count is None else lambda: _choose_frame(count <= budget, full_side, cut, empty, present)
+    if jax.default_backend() == 'gpu':
+        # A physical side already guards its two solver classes with 'present'.
+        result = factor() if count is not None else lax.cond(bt._all_lanes(~present), lambda: empty, cut)
+        return jax.tree.map(lambda value: jnp.where(present, value, 0), result)
+    return lax.cond(present, factor, lambda: empty)
 
 
 def split(root, side, weight=None, *, indices, sector, right, cap):
@@ -161,9 +177,10 @@ def split(root, side, weight=None, *, indices, sector, right, cap):
 
     dtype = jnp.result_type(matrix, *jax.tree.leaves((trace, w)))
     matrix, trace, w = jax.tree.map(lambda x: x.astype(dtype), (matrix, trace, w))
-    factors, basis = lax.map(lambda x: _cut_frame(*x, side.budget, cap),
-                             (matrix, mask, trace, pinned, w, weight_rows, *indices.frame_shape,
-                              indices.columns, side.count))
+    data = (matrix, mask, trace, pinned, w, weight_rows, *indices.frame_shape, indices.columns, side.count)
+    def factor(x):
+        return _cut_frame(*x, side.budget, cap)
+    factors, basis = jax.vmap(factor)(data) if jax.default_backend() == 'gpu' else lax.map(factor, data)
     basis = basis.swapaxes(0, 1).reshape(bond, -1)
     restored = jnp.take(basis, indices.scatter, axis=1, mode='fill', fill_value=0)
     if right:
@@ -239,17 +256,18 @@ def _factors(left, right, wl, wr, el, er, plan, parents, children):
         suffix = jnp.zeros((4, e, h, b, a, b), right.dtype)
         dst, src, _, _, m = paths.starts
         terms = jnp.einsum('txib,th->txihb', left[src], w[0, m, 0])
-        prefix = prefix.at[m, dst].add(terms)
+        prefix = prefix.at[m, dst].set(terms, unique_indices=True)
         dst, src, ql, _, m = paths.site[1]
         tensors = jnp.einsum('txhy,th,tyib->txib', le[m, ql], w[m, 3, :, 0], left[src])
-        prefix = prefix.at[3, dst, :, :, 0].add(tensors)
+        direct_terms = add_terms(prefix[3, :, :, :, 0], dst, tensors, paths.closing_edges)
+        prefix = prefix.at[3, :, :, :, 0].set(direct_terms)
         closed = jnp.einsum('th,tbiz->thbiz', v[m, 3, :, 0], right[src])
-        suffix = suffix.at[m, dst].add(closed)
+        suffix = suffix.at[m, dst].set(closed, unique_indices=True)
         dst, src, ql, qr, m = paths.site[2]
         passed = jnp.einsum('txhy,thv,tyib->txivb', le[m, ql], w[m, m], left[src])
-        prefix = prefix.at[m, dst].add(passed)
+        prefix = prefix.at[m, dst].add(passed, unique_indices=True)
         passed = jnp.einsum('thv,tzvu,tbiu->thbiz', v[m, m], re[m, qr], right[src])
-        suffix = suffix.at[m, dst].add(passed)
+        suffix = suffix.at[m, dst].add(passed, unique_indices=True)
         # Parents/children are lexicographic. For fixed q the source charge
         # of channel 2 precedes q, and the source of channel 1 follows q.
         per_leg = jnp.take(prefix[3, :, :, :, 0], parents, axis=0, mode='fill', fill_value=0)

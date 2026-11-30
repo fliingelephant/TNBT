@@ -407,8 +407,9 @@ def _cut(matrix, cap=16, *, exact=None, weight=None, pad=False, trim_tol=0.0, ac
 
             def protected(_):
                 w = None if weight is None else rotation.apply(weight)
-                left, q = aligned(rotation.apply(matrix), w, True)
-                return left, rotation.apply(q, inverse=True)
+                rotated = rotation.apply(matrix).at[:, 0].set(matrix @ t)
+                left, q = aligned(rotated, w, True)
+                return left, rotation.apply(q, inverse=True).at[0].set(t.conj())
 
             def free(_):
                 left, q = aligned(matrix, weight, False)
@@ -771,10 +772,10 @@ def sketch_basis(tails, left_gram, cap, *, key=None, test=None, exact=None,
 def pad_chain(chain, bond):
     """Stack or zero-pad a chain to (..., L, bond, d, bond)."""
     if isinstance(chain, jnp.ndarray):
-        b = chain.shape[-3]
-        if b == bond:
+        left, _, right = chain.shape[-3:]
+        if left == right == bond:
             return chain
-        return jnp.pad(chain, ((0, 0),) * (chain.ndim - 3) + ((0, bond - b), (0, 0), (0, bond - b)))
+        return jnp.pad(chain, ((0, 0),) * (chain.ndim - 3) + ((0, bond - left), (0, 0), (0, bond - right)))
     return jnp.stack([
         jnp.pad(core, ((0, bond - core.shape[0]), (0, 0), (0, bond - core.shape[2])))
         for core in chain

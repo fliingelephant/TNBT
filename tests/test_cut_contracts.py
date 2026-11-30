@@ -331,35 +331,35 @@ def test_complex_bond_generator_matches_dense_ket_and_bra_action():
                                expm(-.08j*dense) @ flat, atol=2e-13, rtol=0)
 
 
-def test_constrained_bond_evolves_the_full_projected_velocity():
+def test_diagonal_bond_krylov_increment_uses_the_ordinary_generator():
     from scipy.linalg import expm
 
     q = (1, 1)
-    h = np.array([[0., 1j], [-1j, 2.]])
+    h = np.array([[1., 1j], [-1j, 1.]])
     rho = np.array([[1., .3], [-.2j, -.1]])
-    left = np.array([1., 0.])
-    right = np.array([1., 1j]) / np.sqrt(2)
-    trace = np.outer(left, right).ravel()
-    project = np.eye(4) - np.outer(trace.conj(), trace)
-    result = comb_multi._evolve_bond({q: rho}, {(3, q, q): h[:, None, :]}, {}, {}, {}, .4,
-                                     ({q: left}, None, {q: right}), krylov_dim=4,
-                                     use_ket=True, use_bra=True)[q]
-    reference = expm(-.4j * project @ np.kron(h, np.eye(2))) @ rho.ravel()
-    np.testing.assert_allclose(result.ravel(), reference, rtol=0, atol=2e-14)
-    np.testing.assert_allclose(trace @ result.ravel(), trace @ rho.ravel(), rtol=0, atol=2e-14)
+    null = np.array([1., 1j]) / np.sqrt(2)
+    for dim in (1, 4):
+        result = comb_multi._evolve_bond({q: rho}, {(3, q, q): h[:, None, :]}, {}, {}, {}, .4,
+                                         krylov_dim=dim, use_ket=True, use_bra=True, conserve=True)[q]
+        np.testing.assert_allclose(result, expm(-.4j * h) @ rho, rtol=0, atol=2e-14)
+        np.testing.assert_allclose(null.conj() @ result, null.conj() @ rho, rtol=0, atol=2e-14)
 
 
-def test_sector_cut_preserves_given_complex_functional():
+def test_sector_cut_pins_the_complex_trace_even_for_zero_state_action():
     rng = np.random.default_rng(96)
-    q0, q1 = (0, 0), (1, 0)
-    blocks = {(q0, q0): rng.normal(size=(4, 2, 2)) + 1j*rng.normal(size=(4, 2, 2)),
-              (q0, q1): rng.normal(size=(4, 2, 3)) + 1j*rng.normal(size=(4, 2, 3))}
-    trace = rng.normal(size=10) + 1j*rng.normal(size=10)
+    q0, q1 = (0, 0), (1, 1)
+    rows = jnp.array([1., 1j]) / np.sqrt(2)
+    _, identity = comb_multi._identity_cuts([rows, rows], jnp.asarray(comb_multi._identity_weights(2, 1)))[0]
+    t0, t1 = np.asarray(identity[0])
+    trace = np.concatenate((np.outer(t0, [1, 0]).ravel(), np.outer(t1, [1, 0, 0]).ravel()))
+    matrix = rng.normal(size=(4, 10)) + 1j*rng.normal(size=(4, 10))
     weight = rng.normal(size=(3, 10)) + 1j*rng.normal(size=(3, 10))
-    left, right = comb_multi.split_left(blocks, {q0: weight}, None, {q0: trace}, cap=2)
-    matrix = np.concatenate([v.reshape(4, -1) for v in blocks.values()], axis=1)
-    rows = np.concatenate([v.reshape(2, -1) for v in right.values()], axis=1)
-    np.testing.assert_allclose(np.asarray(left[q0]) @ rows @ trace, matrix @ trace, atol=1e-12, rtol=0)
+    for source in (matrix, matrix - np.outer(matrix @ trace, trace.conj())):
+        blocks = {(q0, q0): source[:, :4].reshape(4, 2, 2), (q0, q1): source[:, 4:].reshape(4, 2, 3)}
+        left, right = comb_multi.split_left(blocks, {q0: weight}, identity=identity, cap=2)
+        frame = np.concatenate([v.reshape(2, -1) for v in right.values()], axis=1)
+        np.testing.assert_allclose(frame[0], trace.conj(), atol=1e-14)
+        np.testing.assert_allclose(np.asarray(left[q0]) @ frame @ trace, source @ trace, atol=1e-13)
 
 
 def test_charge_batched_cbe_matches_dense_residual_and_zero_padding():

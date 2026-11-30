@@ -84,7 +84,7 @@ def linear_absorption(
             init_r, init_a_bwd if adjoint else init_a, h_rot, bath, max(measure), step_fs,
             degree=degree, arm_rank=d_arm, back_rank=d_back,
             k_exp=k_exp, krylov_dim=krylov_dim, adjoint=adjoint, save_steps=measure,
-            prebuilt=prep, basis=basis, exact='auto', fut=guide,
+            prebuilt=prep, basis=basis, exact='auto', fut=guide, canonical_arms=True,
         )
         fitted = comb_multi.build_observability_from_states(
             [snapshots[k] for k in measure], prep['mode_counts'], weights=list(measure.values()),
@@ -107,7 +107,7 @@ def linear_absorption(
         init_r, init_a, h_rot, bath, n_steps, step_fs,
         degree=degree, arm_rank=arm_rank, back_rank=back_rank,
         k_exp=k_exp, krylov_dim=krylov_dim, adjoint=False, fut=fut,
-        save_steps=range(n_steps + 1), on_save=_record, prebuilt=prep, basis=basis, exact=exact_flag,
+        save_steps=range(n_steps + 1), on_save=_record, prebuilt=prep, basis=basis, exact=exact_flag, canonical_arms=True,
     )
     times = np.arange(n_steps + 1, dtype=init_a[0].real.dtype) * step_fs
     corr = np.asarray(jnp.stack(corr))
@@ -301,7 +301,7 @@ def solve_2des(
             return comb_multi.evolve_state(*x, h, bath, max(steps), step_fs,
                 arm_rank=budgets[0], back_rank=budgets[1], k_exp=k_exp, krylov_dim=krylov_dim,
                 save_steps=steps, adjoint=backward, exact=exact, fut=future, prebuilt=prep | {'mpo': mpo},
-                batched=batched, outer_axes=('draw',) if ensemble else ())
+                batched=batched, outer_axes=('draw',) if ensemble else (), canonical_arms=True)
         return per_draw(propagate, state, guide, prep['mpo'], axes=(0, 0, prep['mpo_axes']))
 
     def sample_evolution(seeds, steps, *, backward, guide):
@@ -309,7 +309,7 @@ def solve_2des(
         if size == 1:
             frames = evolve(seeds[0], steps, pilots, backward=backward, guide=guide)
             return {t: [state] for t, state in frames.items()}
-        packed = per_draw(lambda xs: comb_multi.stack_states(xs, pilots[0], back_rank=pilots[1] if max(steps) else 0), seeds)
+        packed = per_draw(comb_multi.stack_states, seeds)
         frames = evolve(packed, steps, pilots, backward=backward, guide=guide, batched=True)
         return {t: unpack(state, size) for t, state in frames.items()}
 
@@ -344,9 +344,7 @@ def solve_2des(
             batched = len(seeds) > 1
             def enter_wait():
                 states = [ref.wait.apply(flip(x, True) if ref.pump == BRA_UP else x, mu2) for x in seeds]
-                source = (per_draw(lambda xs: comb_multi.stack_states(
-                    xs, budgets[0], back_rank=budgets[1] if not ref.ground_wait and max(t2) else 0,
-                    canonicalize_seeds=not ref.ground_wait), states) if batched else states[0])
+                source = per_draw(comb_multi.stack_states, states) if batched else states[0]
                 if ref.ground_wait:
                     return {t: ground_interval(source, t, backward=False, training_sample=False) for t in t2}
                 return evolve(source, t2, budgets, guide=guide, batched=batched)

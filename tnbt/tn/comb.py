@@ -98,7 +98,7 @@ def physical_sides(widths, masks, total, cap, local_dim=1):
     return tuple(zip(*orders))
 
 
-def physical_frame(matrix, mask, space, cap, factor):
+def physical_frame(matrix, mask, space, cap, factor, *, exact=None):
     """Factor M into an isometry on the full physical side and its center.
 
     Columns of M are the outgoing coordinate frame. The alternate factorization
@@ -110,12 +110,21 @@ def physical_frame(matrix, mask, space, cap, factor):
 
     def complete():
         if space.static_size == matrix.shape[1]:
-            return matrix, jnp.eye(matrix.shape[1], dtype=matrix.dtype)
-        # Positive priorities enumerate supported coordinates in their original order.
-        priority = jnp.where(mask, mask.size - jnp.arange(mask.size, dtype=jnp.int32), 0)
-        values, indices = jax.lax.top_k(priority, size)
-        live = values > 0
-        return matrix[:, indices] * live, jax.nn.one_hot(indices, matrix.shape[1], dtype=matrix.dtype) * live[:, None]
+            c, q = matrix, jnp.eye(matrix.shape[1], dtype=matrix.dtype)
+        else:
+            # Positive priorities enumerate supported coordinates in their original order.
+            priority = jnp.where(mask, mask.size - jnp.arange(mask.size, dtype=jnp.int32), 0)
+            values, indices = jax.lax.top_k(priority, size)
+            live = values > 0
+            c = matrix[:, indices] * live
+            q = jax.nn.one_hot(indices, matrix.shape[1], dtype=matrix.dtype) * live[:, None]
+        if exact is not None:
+            v, norm = bt.unit_norm(q @ exact)
+            v = v.at[0].add(norm == 0)
+            frame = bt.TraceFrame.from_unit(v)
+            c = frame.apply(c).at[:, 0].set(c @ v)
+            q = frame.apply(q.conj().T).conj().T.at[0].set(v.conj() @ q)
+        return c, q
 
     if space.certain:
         return complete()

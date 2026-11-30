@@ -198,3 +198,43 @@ def test_dimer_scored_in_disjoint_three_dimensional_tiles(tmp_path):
         index_tiles(tiles[:-1], grid)
     with pytest.raises(ValueError, match='Overlapping'):
         index_tiles([*tiles, tiles[0]], grid)
+
+
+def test_stratified_score_resamples_independent_orientation_blocks(tmp_path, monkeypatch):
+    from benchmarks.lh2_2des import compare_exp as scoring
+
+    n = 14
+    amplitude = 1 + np.arange(n, dtype=float)**2 / n**2
+    w = np.array([11100., 11495., 11695., 12369., 12569., 12800.])
+    field = np.linspace(.6, 1., len(w)**2).reshape(len(w), 1, len(w))
+    monkeypatch.setattr(scoring.models, 'load_lh2_exp_2des', lambda *a, **k: dict(
+        w1=w, w3=w, t2=np.array([20., 100.]), s_real=np.repeat(field, 2, axis=1)))
+    monkeypatch.setattr(scoring.instrument, 'material_spectrum',
+                        lambda t1, t2, t3, rs, *a, **k: next(rs)[0, 0, 0].real * field)
+    monkeypatch.setattr(scoring.instrument, 'linear_origin', lambda *a, **k: dict(measured_B800_cm=12469.))
+    linear, responses = [], []
+    for i, value in enumerate(amplitude):
+        meta = dict(draw=str(i), temp_k=293, preset='cupellini', dt=2., sample_stride=1, bath_diag={})
+        path = tmp_path/f'linear-{i}.npz'
+        np.savez(path, times=[0., 2.], corr=[1., .9], w_ref=12000., meta=json.dumps(
+            dict(meta, mode='linear', polarization='isotropic_linear', solver_settings={})))
+        linear.append(path)
+        path = tmp_path/f'map-{i}.npz'
+        zero = np.zeros((2, 2, 2), complex)
+        np.savez(path, t1=[0., 2.], t2=[0., 20.], t3=[0., 2.], w_ref=12000., R1=zero+value,
+                 **{f'R{k}': zero for k in range(2, 7)}, meta=json.dumps(
+                     dict(meta, mode='2des', polarization='MA', solver_settings=dict(orientation_seed=24))))
+        responses.append(path)
+    result = tmp_path/'scores.npz'
+    report = scoring.compare(responses=responses, linear=linear, raw=None, out=result, delays=[20.],
+                             tails=['impulsive'], origins=['absolute'], resolution=[0., 0.],
+                             linear_fwhm=0., band=None)
+    blocks = list(map(lambda row: list(map(int, row)), report['independent_draw_groups']))
+    assert sorted(map(len, blocks)) == [2, 6, 6]
+    residuals = [sum(amplitude[g] - amplitude.mean()) / n for g in blocks]
+    expected = np.sqrt(3/2)*np.linalg.norm(residuals)
+    with np.load(result) as source:
+        np.testing.assert_allclose(source['absolute_impulsive_MA_prediction'], field)
+        np.testing.assert_allclose(source['absolute_impulsive_MA_ensemble_sem_over_MA20'], field*expected/amplitude.mean())
+        # Multiplicative disorder cancels in each replicate's 20 fs normalization.
+        np.testing.assert_allclose(source['absolute_impulsive_MA_crosspeak_jackknife_sem'], 0., atol=3e-15)

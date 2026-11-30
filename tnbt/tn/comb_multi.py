@@ -1348,8 +1348,13 @@ def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann', *
         tuple('e0' if t is None else t for t in traces)
         for traces in ([m.trace_vec for m in leg_metrics], [m.dual_trace_vec for m in leg_metrics])
     )
+    def free_gates(duration_fs, adjoint=False):
+        free = {i: bath_mod.free_mode_gates(p, duration_fs, degree, basis) for i, p in distinct.items() if len(p)}
+        return {s: dual_map(free[i], leg_metrics[s]) if adjoint else free[i]
+                for s, i in enumerate(classes) if i in free}
+
     return dict(
-        boundaries=boundaries, constraints=constraints, mpo=mpo,
+        free_gates=free_gates, boundaries=boundaries, constraints=constraints, mpo=mpo,
         mpo_axes=jax.tree.map(lambda block: 0 if block.ndim == 3 else None, mpo), gates_fwd=gf, gates_bwd=gb, mode_counts=mode_counts,
         site_dims=site_dims, site_params=site_params, shared=shared, bath_classes=classes,
         basis=basis, degree=degree, leg_metrics=leg_metrics,
@@ -1357,106 +1362,133 @@ def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann', *
     )
 
 
-def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
-                 degree=6, arm_rank=16, back_rank=16, k_exp=2, krylov_dim=6,
-                 adjoint=False, fut=None, save_steps=None, on_save=None, prebuilt=None,
-                 basis='bargmann', exact='auto', custom_metric=None, batched=False, outer_axes=(),
-                 canonical_arms=False):
-    """Propagate exact pulse seeds on a staggered Strang grid.
+def stream_state(roots, arms, prep, n_steps, step_fs, *, save_steps, arm_rank=16, back_rank=16,
+                 k_exp=2, krylov_dim=6, adjoint=False, fut=None, exact='auto', batched=False,
+                 outer_axes=(), canonical_arms=False, ensemble=False, resume=None):
+    """Yield (step, physical state, open Strang cursor) at the requested observations.
 
-    The center starts at the first root. Each bath sweep ends at the last root.
-    A saved copy takes the final electronic half-step and returns to the first
-    root. Intermediate observations do not change the trajectory. External
-    arms are orthogonalized in their physical metric. Optical histories
-    with known isometric arms enter directly with canonical_arms=True.
+    A cursor contains the state immediately after the bath sweep, including the
+    physical trace and guide coordinates. Closing an observation never changes it.
+    Resumption skips the already committed observation and uses the same pulse seed.
     """
-    prep = prebuilt if prebuilt is not None else prepare_propagator(
-        hamiltonian, bath, step_fs, degree=degree, basis=basis, custom_metric=custom_metric,
-    )
-    gates = prep['gates_bwd' if adjoint else 'gates_fwd']
-    arms, roots = list(arms0), list(roots0)
+    def mapped(fn, axes):
+        return jax.vmap(fn, in_axes=axes, axis_name='draw') if ensemble else fn
+
     if n_steps and not canonical_arms:
         normalize = partial(reorthogonalize_arms, leg_metrics=prep['leg_metrics'], primal=not adjoint)
-        roots, arms = jax.vmap(normalize)(roots, arms) if batched else normalize(roots, arms)
-        arms = list(arms)
+        roots, arms = mapped(jax.vmap(normalize) if batched else normalize, (0, 0))(roots, arms)
     sector = next(iter(roots[-1]))[1]
     widths = tuple(max(arm_rank if a.shape[-4] else 1, a.shape[-3], a.shape[-1]) for a in arms)
     physical = tuple(max(d, min(w, a.shape[-2] ** a.shape[-4])) for d, w, a in zip(arm_widths(roots), widths, arms))
     storage = _bond_storage(physical, sector, back_rank) if n_steps else ()
-    arms = [bt.pad_chain(a, w) for a, w in zip(arms, widths)]
+    arms = tuple(bt.pad_chain(a, w) for a, w in zip(arms, widths))
     automatic = isinstance(exact, str) and exact == 'auto'
     specs = prep['constraints'][adjoint] if automatic else [exact] * len(arms)
+    gates = prep['gates_bwd' if adjoint else 'gates_fwd']
+    dt = -step_fs if adjoint else step_fs
+    comb.validate_guide(fut)
+    bundles = (fut or {}).get('bundles') or [None] * len(arms)
+    backbone = (fut or {}).get('back_bundle')
+    if backbone:
+        bases = fut['back_arm_bases']
+        bundles = [pair or (basis, None) for pair, basis in zip(bundles, bases)]
+
     pullbacks = None
+    weights = None
     if n_steps and exact is not None and sector[0] == sector[1]:
-        # The adjoint fixes the physical identity S⁻ᴴt. Its arm cut can still
-        # preserve the post-gate action on the preparation Sv₀.
+        # The adjoint transports the physical identity S⁻ᴴt. Its independent
+        # arm-cut action can still involve the reference preparation Sv₀.
         covectors = ([a[:, 0, :, 0] for a in prep['boundaries'][1]] if adjoint else
                      [None if isinstance(t, str) else t for t in specs])
-        evaluate = _kernel(_arm_trace_row, batched, (0, None))
-        pullbacks = [evaluate(a, t) for a, t in zip(arms, covectors)]
+        evaluate = mapped(_kernel(_arm_trace_row, batched, (0, None)), (0, None))
+        pullbacks = tuple(evaluate(a, t) for a, t in zip(arms, covectors))
         weights = jnp.asarray(_identity_weights(len(roots), sector[0]), dtype=pullbacks[0][0].real.dtype)
     cuts = _identity_cuts([v for v, _ in pullbacks], weights) if pullbacks is not None else None
 
     def admit(r, identity):
         return canonicalize(ensure_sectors(r), storage=storage, arm_dims=physical if storage else None,
                             identities=identity)
-    roots = jax.vmap(admit, in_axes=(0, 0))(roots, cuts) if batched else admit(roots, cuts)
-    comb.validate_guide(fut)
-    bundles = (fut or {}).get('bundles') or [None] * len(arms)
-    back_bundle = (fut or {}).get('back_bundle')
-    transfers = None
-    if back_bundle:
-        bases = fut['back_arm_bases']
-        bundles = [pair or (basis, None) for pair, basis in zip(bundles, bases)]
-        overlap = _kernel(arm_ops.bundle_overlap, batched, (None, 0))
-        transfers = [overlap(b, a)[..., :width] for b, a, width in zip(bases, arms, arm_widths(roots))]
+    admit = jax.vmap(admit, in_axes=(0, 0)) if batched else admit
+    roots = mapped(admit, (0, 0))(roots, cuts)
     probes = (_bond_probes(roots, arms, prep['mpo'], back_rank, k_exp)
               if n_steps and k_exp and len(roots) > 1 else None)
-    electronic = partial(apply_tdvp, mpo=prep['mpo'], cap=back_rank, probes=probes, k_exp=k_exp, krylov_dim=krylov_dim,
-                         back_bundle=back_bundle, arm_transfers=transfers, batched=batched, outer_axes=outer_axes)
-    dt = -step_fs if adjoint else step_fs
-    saves = {n_steps} if save_steps is None else set(save_steps)
-    saved = {}
+    transfers = None
+    if backbone and resume is None:
+        overlap = mapped(_kernel(arm_ops.bundle_overlap, batched, (None, 0)), (0, 0))
+        transfers = tuple(overlap(b, a)[..., :width] for b, a, width in zip(bases, arms, arm_widths(roots)))
 
-    def record(step, closed):
-        if on_save is None:
-            saved[step] = (closed, tuple(arms))
-        else:
-            on_save(step, closed, tuple(arms))
+    start = 0
+    if resume is not None:
+        start, carry = resume
+        roots, arms, pullbacks, transfers = jax.tree.map(jnp.asarray, carry)
+        cuts = _identity_cuts([v for v, _ in pullbacks], weights) if pullbacks is not None else None
 
-    if 0 in saves:
-        record(0, roots)
-    def geometry():
-        return _physical_plan(arm_widths(roots), sector, back_rank, batched)(tuple(arms)) if k_exp else None
+    def electronic(r, mpo, spaces, identities, guide, overlaps, duration, center):
+        return apply_tdvp(r, mpo=mpo, duration_fs=duration, center=center, cap=back_rank, probes=probes, k_exp=k_exp,
+                          krylov_dim=krylov_dim, back_bundle=guide, arm_transfers=overlaps, batched=batched,
+                          spaces=spaces, outer_axes=outer_axes, identities=identities)
 
-    center = 0
-    spaces = geometry() if n_steps else None
-    for step in range(1, n_steps + 1):
-        roots = electronic(roots, duration_fs=dt / 2 if step == 1 else dt, center=center, spaces=spaces, identities=cuts)
-        prefix_live = True
-        prefix = None
+    advance_electronic = mapped(electronic, (0, prep['mpo_axes'], 0, 0, 0, 0, None, None))
+    geometry = mapped(_physical_plan(physical, sector, back_rank, batched), (0,)) if k_exp and n_steps else None
+
+    def advance_arms(r, a, rows, overlaps, guides):
+        r, a = list(r), list(a)
+        rows = list(rows) if rows is not None else None
+        overlaps = list(overlaps) if overlaps is not None else None
+        live, prefix = True, None
         for s, count in enumerate(prep['mode_counts']):
             if s:
                 shift = _kernel(shift_right, batched, (0, 0, None, 0), storage=storage[s])
-                roots[s - 1], roots[s] = shift(roots[s - 1], roots[s], None, prefix)
+                r[s-1], r[s] = shift(r[s-1], r[s], None, prefix)
             if count:
-                bundle, heads = bundles[s] or (None, None)
-                identity = None if pullbacks is None else (
-                    pullbacks[s] if automatic and not adjoint else None, covectors[s])
-                roots[s], arms[s], transfer, target = update_arm(
-                    roots[s], arms[s], gates[s], arm_rank, bundle=bundle, heads=heads,
-                    exact=specs[s], metric=None if adjoint else prep['leg_metrics'][s], batched=batched, identity=identity,
+                bundle, heads = guides[s] or (None, None)
+                identity = None if rows is None else (rows[s] if automatic and not adjoint else None, covectors[s])
+                r[s], a[s], transfer, target = update_arm(
+                    r[s], a[s], gates[s], arm_rank, bundle=bundle, heads=heads, exact=specs[s],
+                    metric=None if adjoint else prep['leg_metrics'][s], batched=batched, identity=identity,
                 )
-                if pullbacks is not None:
-                    pullbacks[s] = target
-                if transfers is not None:
-                    transfers[s] = transfer
-            if pullbacks is not None:
-                prefix_live, prefix = _identity_leg(pullbacks[s][0].conj(), weights[s], prefix_live)
+                if rows is not None:
+                    rows[s] = target
+                if overlaps is not None:
+                    overlaps[s] = transfer
+            if rows is not None:
+                live, prefix = _identity_leg(rows[s][0].conj(), weights[s], live)
+        return r, tuple(a), tuple(rows) if rows is not None else None, tuple(overlaps) if overlaps is not None else None
+
+    advance_bath = mapped(advance_arms, (0, 0, 0, 0, 0))
+    saves = set(save_steps)
+    center = len(roots)-1 if start else 0
+    spaces = geometry(arms) if geometry is not None else None
+    if not start and resume is None and 0 in saves:
+        yield 0, (roots, arms), (0, (roots, arms, pullbacks, transfers))
+    for step in range(start + 1, n_steps + 1):
+        roots = advance_electronic(roots, prep['mpo'], spaces, cuts, backbone, transfers,
+                                   dt / 2 if step == 1 else dt, center)
+        roots, arms, pullbacks, transfers = advance_bath(roots, arms, pullbacks, transfers, bundles)
         cuts = _identity_cuts([v for v, _ in pullbacks], weights) if pullbacks is not None else None
-        center = len(roots) - 1
-        spaces = geometry()
+        spaces = geometry(arms) if geometry is not None else None
+        center = len(roots)-1
         if step in saves:
-            record(step, electronic(roots, duration_fs=dt / 2, center=center, spaces=spaces, identities=cuts))
+            closed = advance_electronic(roots, prep['mpo'], spaces, cuts, backbone, transfers, dt / 2, center)
+            yield step, (closed, arms), (step, (roots, arms, pullbacks, transfers))
+
+
+def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
+                 degree=6, arm_rank=16, back_rank=16, k_exp=2, krylov_dim=6,
+                 adjoint=False, fut=None, save_steps=None, on_save=None, prebuilt=None,
+                 basis='bargmann', exact='auto', custom_metric=None, batched=False, outer_axes=(),
+                 canonical_arms=False):
+    """Propagate a sector state, collecting selected snapshots or emitting them immediately."""
+    prep = prebuilt if prebuilt is not None else prepare_propagator(
+        hamiltonian, bath, step_fs, degree=degree, basis=basis, custom_metric=custom_metric,
+    )
+    history = stream_state(roots0, arms0, prep, n_steps, step_fs,
+                           save_steps={n_steps} if save_steps is None else save_steps, arm_rank=arm_rank,
+                           back_rank=back_rank, k_exp=k_exp, krylov_dim=krylov_dim, adjoint=adjoint,
+                           fut=fut, exact=exact, batched=batched, outer_axes=outer_axes,
+                           canonical_arms=canonical_arms)
     if on_save is None:
-        return saved[n_steps] if save_steps is None else saved
+        states = {step: state for step, state, _ in history}
+        return states[n_steps] if save_steps is None else states
+    for step, state, _ in history:
+        on_save(step, *state)

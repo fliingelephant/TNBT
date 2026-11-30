@@ -32,6 +32,14 @@ def feature_values(w1, w3, maps, pairs):
     return RegularGridInterpolator((w1, w3), maps.transpose(0, 2, 1))(pairs).T
 
 
+def delete_group_sem(estimate, leave_one_out, counts):
+    """Paired cluster jackknife. For a mean each influence is the group residual divided by N."""
+    reps = np.asarray(leave_one_out)
+    mass = np.asarray(counts) / sum(counts)
+    influence = (reps - estimate) * (1 - mass).reshape((-1,) + (1,) * (reps.ndim - 1))
+    return len(mass) / np.sqrt(len(mass) - 1) * np.std(influence, axis=0)
+
+
 def kinetics(times, values):
     mask = (times >= 100) & (times <= 6000)
     t, y = times[mask] / 1000, values[mask]
@@ -142,6 +150,7 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                     meta.get('guide_wait_fs'),
                     meta['dt'],
                     meta['sample_stride'],
+                    sorted(meta.get('pooled_polarizations', [])),
                 )
                 if expected in settings and key != settings[expected]:
                     raise ValueError(f'Numerical settings differ across {expected} inputs.')
@@ -168,6 +177,13 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
         raise ValueError('Use the same complete set of draws for 1D, MA and each supplied polarization.')
     if ('AP' in sets) != ('CP' in sets):
         raise ValueError('Supply both AP and CP for anisotropy.')
+    orientation_seed = settings['2des'][0].get('orientation_seed')
+    groups = defaultdict(list)
+    for draw in sorted(zero):
+        group = draw if orientation_seed is None else (0 if draw == 'clean' else int(draw)) // 6
+        groups[group].append(draw)
+    counts = np.array([len(members) for members in groups.values()])
+    N, G = len(zero), len(counts)
     temperature, physical, frame = next(iter(model.values()))
     if any(
         row[0] != temperature or row[2] != frame or row[1].get('bins') != physical.get('bins')
@@ -202,6 +218,8 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
         temperature_K=temperature,
         calibration=calibration,
         draws=sorted(zero),
+        orientation_seed=orientation_seed,
+        independent_draw_groups=list(groups.values()),
         resolution_FWHM_cm=resolution,
         ordered_pulse_model=True,
         material_last_wait_fs=float(t2[-1]),
@@ -225,7 +243,7 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
             label = f'{origin}_{tail}'
             results, sem = {}, {}
             observations = {}
-            per_draw = defaultdict(list)
+            group_sums = defaultdict(list)
             normalizations = []
             for pol in pols:
                 rec = exp[pol]
@@ -248,50 +266,55 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                 )
                 idx = np.ix_(np.isin(rec['w1'], w1), np.isin(rec['t2'], target), np.isin(rec['w3'], w3))
                 measured = rec['s_real'][idx]
-                mean, m2 = 0.0, 0.0
-                for n, (draw, shards) in enumerate(sorted(sets[pol].items()), 1):
-                    maps = instrument.material_spectrum(
-                        t1,
-                        t2,
-                        t3,
-                        ordered_responses(shards, tuple(map(len, grid))),
-                        frame + delta,
-                        w1,
-                        target,
-                        w3,
-                        tail=tail,
-                        resolution=resolution,
-                    )
-                    if not np.all(np.isfinite(maps)):
-                        raise FloatingPointError(f'Nonfinite calculated map for {draw}, {pol}.')
-                    if len(zero) > 1:
+                total, weighted_mean, m2, mass = 0., 0., 0., 0
+                for group in groups.values():
+                    n = len(group)
+                    sums = 0.
+                    for draw in group:
+                        maps = instrument.material_spectrum(
+                            t1, t2, t3, ordered_responses(sets[pol][draw], tuple(map(len, grid))),
+                            frame + delta, w1, target, w3, tail=tail, resolution=resolution,
+                        )
+                        if not np.all(np.isfinite(maps)):
+                            raise FloatingPointError(f'Nonfinite calculated map for {draw}, {pol}.')
+                        sums += maps
+                    total += sums
+                    if G > 1:
                         if pol == 'MA':
-                            normalizations.append(maps[:, np.searchsorted(target, 20), :].copy())
-                            per_draw[pol].append(fixed_window(w1, w3, maps, temperature))
+                            normalizations.append(sums[:, np.searchsorted(target, 20), :].copy())
+                            group_sums[pol].append(fixed_window(w1, w3, sums, temperature))
                         else:
-                            per_draw[pol].append(feature_values(w1, w3, maps, pairs))
-                    diff = maps - mean
-                    mean += diff / n
-                    m2 += diff * (maps - mean)
-                results[pol] = mean
-                if n > 1:
-                    sem[pol] = np.sqrt(m2 / ((n - 1) * n))
+                            group_sums[pol].append(feature_values(w1, w3, sums, pairs))
+                        # Stable sum of squared independent-group residuals. Only
+                        # one block of dense maps is live, including for uneven blocks.
+                        combined = mass + n**2
+                        diff = sums/n - weighted_mean
+                        m2 += (n**2 * mass / combined) * diff**2
+                        weighted_mean += (n**2 / combined) * diff
+                        mass = combined
+                results[pol] = total / N
+                if G > 1:
+                    residual = m2 + mass * (weighted_mean - results[pol])**2
+                    sem[pol] = (np.sqrt(G/(G-1)) / N) * np.sqrt(residual)
                 observations[pol] = measured
             scale = results['MA'][:, np.flatnonzero(selected['MA'] == 20)[0], :].max()
             if not np.isfinite(scale) or scale <= 0:
                 raise ValueError('Expected a positive calculated MA maximum at 20 fs.')
             score = dict(MA20_experiment=exp_scale, MA20_theory=float(scale), maps={})
             readings = {}
-            if len(zero) > 1:
-                # One omitted draw applies to all polarizations. Recompute the MA peak for each replicate.
-                n = len(zero)
+            if G > 1:
+                # Omit the same independent group in every channel. Keep the
+                # original per-draw weighting when a group is incomplete.
                 normalizations = np.asarray(normalizations)
-                loo_scale = ((normalizations.sum(axis=0) - normalizations) / (n - 1)).max(axis=(1, 2))
+                others = N - counts
+                loo_scale = ((normalizations.sum(axis=0) - normalizations) / others[:, None, None]).max(axis=(1, 2))
                 leave_one_out = {
-                    pol: (np.sum(v, axis=0) - np.asarray(v)) / (n - 1) for pol, v in per_draw.items()
+                    pol: (np.sum(v, axis=0) - v) / others.reshape((-1,) + (1,)*np.ndim(v[0]))
+                    for pol, v in group_sums.items()
                 }
                 normalized_area = leave_one_out['MA'] / loo_scale[:, None]
-                arrays[label + '_MA_crosspeak_jackknife_sem'] = np.sqrt(n - 1) * normalized_area.std(axis=0)
+                area = np.sum(group_sums['MA'],axis=0) / (N*scale)
+                arrays[label + '_MA_crosspeak_jackknife_sem'] = delete_group_sem(area, normalized_area, counts)
             for pol in pols:
                 key = f'{label}_{pol}'
                 w1, w3, t = (arrays[key + s] for s in ('_pump_cm', '_probe_cm', '_waiting_fs'))
@@ -316,10 +339,10 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                         fit_t = exp[pol]['t2'][(exp[pol]['t2'] >= 100) & (exp[pol]['t2'] <= 6000)]
                         if np.all(np.isin(fit_t, t)):
                             score[name + '_crosspeak_tau_ps'] = kinetics(t, trace)
-                            if name == 'prediction' and len(zero) > 1:
+                            if name == 'prediction' and G > 1:
                                 taus = [kinetics(t, curve) for curve in normalized_area]
                                 score['prediction_crosspeak_tau_jackknife_sem_ps'] = float(
-                                    np.sqrt(n - 1) * np.std(taus)
+                                    delete_group_sem(score[name + '_crosspeak_tau_ps'], taus, counts)
                                 )
                 else:
                     readings[pol] = (
@@ -352,14 +375,13 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                             a - c, denom, out=np.full_like(a, np.nan), where=valid
                         )
                         arrays[tag + '_' + kind + '_valid'] = valid
-                    if len(zero) > 1:
+                    if G > 1:
                         a = leave_one_out['AP'][:, ap, :] / loo_scale[:, None, None]
                         c = leave_one_out['CP'][:, cp, :] / loo_scale[:, None, None]
                         valid = np.all(abs(a + 2 * c) > threshold, axis=0)
                         ratios = np.divide(a - c, a + 2 * c, where=valid, out=np.full_like(a, np.nan))
-                        arrays[tag + '_prediction_anisotropy_jackknife_sem'] = np.sqrt(n - 1) * ratios.std(
-                            axis=0
-                        )
+                        arrays[tag + '_prediction_anisotropy_jackknife_sem'] = delete_group_sem(
+                            arrays[tag + '_prediction_anisotropy'], ratios, counts)
             report['metrics'][label] = score
             if tail != 'impulsive':
                 # The missing late material is physical. Its unknown contribution is bounded

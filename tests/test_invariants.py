@@ -1321,20 +1321,24 @@ def test_2des_gsb_arm_reortho_optical_horizon_and_magic_angle_reuse():
         weight = _wt(primal, (y_eg, arms_sw))
         assert (weight > 0.5) if budget else (weight < 1e-14)
 
-    # 3. Lossless magic_angle reuse: exact match to 9 independent solves (trace_only & full) with 9->3 stage counts
+    # 3. Six pump directions share their aligned and two transverse readouts.
     h_ma = np.array([[0.0, 75.0], [75.0, 120.0]])
     b_ma = dict(freq=[180.0], rate=[40.0], hr=[0.08], temp=[300.0])
     vecs = np.array([[1.0, 0.3, 0.2], [-0.4, 0.9, 0.5]])
-    kw_ma = dict(degree=4, arm_rank=6, back_rank=6, k_exp=1, pathways=('R1', 'R2', 'R4', 'R5'),
+    # The fourth-moment identity compares different pump expansions. Use full
+    # local Fock support so their equality tests rotational averaging alone.
+    kw_ma = dict(basis='fock', degree=2, arm_rank=8, back_rank=12, k_exp=2, pathways=('R1', 'R2', 'R4', 'R5'),
                  t1_batch_size=1, q_samples=4, t2_pilot_samples=2, dual_iters=0)
     for obs_mode in ('trace_only', 'full'):
         with patch.object(comb_multi, 'prepare_propagator', wraps=comb_multi.prepare_propagator) as p_spy, \
-             patch.object(comb_multi, 'evolve_state', wraps=comb_multi.evolve_state) as e_spy:
+             patch.object(comb_multi, 'stream_state', wraps=comb_multi.stream_state) as e_spy:
             _, _, _, r_iso, _ = isotropic_2des(h_ma, b_ma, vecs, 2, 1, 2, 4.0, polarization='magic_angle',
                                                observability=obs_mode, **kw_ma)
             assert p_spy.call_count == 1
             if obs_mode == 'trace_only':
-                assert e_spy.call_count == 15
+                population = [call for call in e_spy.call_args_list
+                              if next(iter(call.args[0][-1]))[1] == (1, 1)]
+                assert len(population) == 6 * 3
         ref_ma = None
         for a in range(3):
             for b_i in range(3):

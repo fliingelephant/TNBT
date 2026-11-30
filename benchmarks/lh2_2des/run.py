@@ -52,7 +52,8 @@ def main():
     p.add_argument('--dt', type=float, default=4.0)
     p.add_argument('--sample-stride', type=int, default=1)
     group = p.add_mutually_exclusive_group()
-    group.add_argument('--polarization', choices=['MA', 'AP', 'CP'])
+    group.add_argument('--polarization', nargs='+', choices=['MA', 'AP', 'CP'],
+                       help='Evaluate these channels with shared pump trajectories and pooled detector guides.')
     group.add_argument(
         '--pol-idx',
         type=int,
@@ -80,7 +81,12 @@ def main():
         '--observability', '--metric', choices=['none', 'trace_only', 'full', 'plain'], default='full'
     )
     p.add_argument('--basis', choices=['bargmann', 'wh', 'fock'], default='wh')
-    p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--orientation-seed', type=int,
+                   help='Use one independently randomized six-frame stratum per global disorder draw.')
+    p.add_argument('--checkpoint', type=Path, help='Directory for resumable material trajectories and response blocks.')
+    p.add_argument('--checkpoint-stride', type=int, default=32, help='Commit a checkpoint every N observed waiting times.')
+    p.add_argument('--out', type=Path, required=True,
+                   help='Joint channels are written separately as <stem>-MA.npz, <stem>-AP.npz, and <stem>-CP.npz.')
     args = p.parse_args()
     jax.config.update('jax_enable_x64', True)
 
@@ -99,13 +105,21 @@ def main():
         p.error('--draw must be clean or a nonnegative integer.')
     if draw != 'clean':
         draw = str(int(draw))
-    polarization = args.polarization or ('AP' if args.pol_idx == -1 else 'MA')
+    polarizations = args.polarization or ['AP' if args.pol_idx == -1 else 'MA']
+    if len(set(polarizations)) != len(polarizations):
+        p.error('Repeated polarization channel.')
+    polarization = polarizations[0]
     if args.pol_idx is not None and args.pol_idx >= 0:
         polarization = f'p{args.pol_idx}'
     if args.preset == 'legacy_50' and args.polarization is None and args.pol_idx is None:
         polarization = 'p0'
     if args.mode == 'linear' and (args.pol_idx is not None or args.polarization is not None):
         p.error('Linear calibration uses the three-axis isotropic average.')
+
+    if args.mode != '2des' and (args.checkpoint is not None or args.orientation_seed is not None):
+        p.error('Optical checkpoints and orientation strata apply to 2DES.')
+    if args.orientation_seed is not None and polarization.startswith('p'):
+        p.error('Use an isotropic polarization for stratified orientation sampling.')
 
     tile_args = (args.t1_save, args.t2_save, args.t3_save)
     if args.mode != '2des' and (any(tile_args) or args.guide_wait):
@@ -208,23 +222,30 @@ def main():
             backbone_bt=args.backbone_bt,
         )
         meta['solver_settings'] = settings.copy()
+        runtime = dict(checkpoint=args.checkpoint, checkpoint_stride=args.checkpoint_stride)
+        meta['solver_settings']['orientation_seed'] = args.orientation_seed
         with measure() as cost:
             if polarization.startswith('p'):
                 direction = spectroscopy.DODECAHEDRON_POLARIZATIONS[int(polarization[1:])]
-                out = spectroscopy.solve_2des(h, baths, mu @ direction, n1, ids[-1], n3, args.dt, **settings)
+                out = spectroscopy.solve_2des(h, baths, mu @ direction, n1, ids[-1], n3, args.dt, **settings, **runtime)
             else:
+                names = {'MA': 'magic_angle', 'CP': 'cross', 'AP': 'parallel'}
+                selections = tuple(names[pol] for pol in polarizations)
                 out = spectroscopy.isotropic_2des(
-                    h,
-                    baths,
-                    mu,
-                    n1,
-                    ids[-1],
-                    n3,
-                    args.dt,
-                    polarization={'MA': 'magic_angle', 'CP': 'cross', 'AP': 'parallel'}[polarization],
-                    **settings,
+                    h, baths, mu, n1, ids[-1], n3, args.dt,
+                    polarization=selections if len(selections) > 1 else selections[0],
+                    orientation_seed=args.orientation_seed,
+                    draw_ids=[0 if draw == 'clean' else int(draw)] if args.orientation_seed is not None else None,
+                    **settings, **runtime,
                 )
             t1, t2, t3, paths, frame, info = out
+        if len(polarizations) > 1:
+            for pol, name in zip(polarizations, selections, strict=True):
+                path = args.out.with_name(f'{args.out.stem}-{pol}{args.out.suffix}')
+                record = dict(meta, **cost, guide=info, polarization=pol, pooled_polarizations=polarizations)
+                save_npz(path, t1=t1, t2=t2, t3=t3, w_ref=frame, **paths[name], meta=json.dumps(record))
+                print(json.dumps(dict(output=str(path), draw=draw, polarization=pol, joint_wall_s=cost['wall_s'])),flush=True)
+            return
         data = dict(t1=t1, t2=t2, t3=t3, w_ref=frame, **paths)
         if args.preset == 'legacy_50' and not any(tile_args):
             w1, w3, absorptive, _, _ = spectroscopy.spectrum_2des(t1, t3, paths, w_ref=frame)

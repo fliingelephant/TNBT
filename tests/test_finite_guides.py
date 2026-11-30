@@ -76,14 +76,14 @@ def test_optical_guides_reach_each_corresponding_segment():
     *_, lin = linear_absorption(h, b, mu, 2, 3., **options)
     assert [p['direction'] for p in lin['passes']] == ['primal', 'adjoint'] * 2
 
-    original = comb_multi.evolve_state
+    original = comb_multi.stream_state
     guided = set()
-    def record(roots, arms, hamiltonian, bath, steps, step_fs, **opts):
+    def record(roots, arms, prep, steps, step_fs, **opts):
         if opts.get('fut') is not None:
             sector = next(iter(roots[-1]))[1]
             guided.add((opts.get('adjoint', False), sector, steps))
-        return original(roots, arms, hamiltonian, bath, steps, step_fs, **opts)
-    with patch.object(comb_multi, 'evolve_state', side_effect=record):
+        return original(roots, arms, prep, steps, step_fs, **opts)
+    with patch.object(comb_multi, 'stream_state', side_effect=record):
         *_, info = solve_2des(h, b, mu, 1, 2, 3, 3., pathways=('R1', 'R3'),
                               t2_pilot_samples=2, t3_pilot_samples=1, **options)
     for adjoint in (True, False):

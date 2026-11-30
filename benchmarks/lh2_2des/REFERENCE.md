@@ -86,7 +86,7 @@ Use one positive **20 fs MA map maximum per temperature** across the waiting-tim
 
 ## Running and scoring
 
-Run these modules from the checkout root with FP64 JAX. Each optical invocation writes one atomic NPZ for one disorder draw and polarization. The record carries the source-order shifts, site permutation, rotating frame, solver provenance, pilot schedule and cost. A fixed projection such as `--pol-idx 0` is a solver control. Use `--polarization MA`, `AP` and `CP` for comparison with the experiment.
+Run these modules from the checkout root with FP64 JAX. A fixed projection such as `--pol-idx 0` is a solver control. For the experiment, request `--polarization MA AP CP` together. Six pump directions integrate the fourth-rank isotropic tensor exactly. Each direction shares a waiting trajectory across its parallel and two transverse readouts. Full BT trains the guide on the pooled detector histories before computing their signed optical sum. Converge the weak CP and ESA features with this common guide. The runner writes one atomic NPZ per draw and polarization, with source-order shifts, site permutation, rotating frame, solver settings and pilot schedule. Joint files share the same measured cost. Count it once.
 
 ```bash
 python -m benchmarks.lh2_2des.run --preset cupellini --draw 0 --pol-idx 0 \
@@ -113,7 +113,7 @@ for basis in wh bargmann; do
 done
 ```
 
-For the experimental target, use a global material schedule and split all three delay axes. Each invocation saves one draw, polarization and tile. Every tile carries the same pump and detection horizons, waiting guide, global material grid, model and solver settings. Pulse-suffix propagation may still have to span long intervals to reach a late tile. The scorer checks exact coverage before reading the six pathways. It stages one signed material tensor at a time on local scratch for a tiled run. Set `TMPDIR` to a volume large enough for one complex128 tensor of shape (pump, waiting, detection). The example below requires 0.56 GiB for that tensor.
+For the experimental target, keep the dense waiting timeline in each trajectory. Tile the pump and detection grids to fit memory. Every tile uses the same global horizons, waiting guide, model and solver settings. A smaller detection tile repeats the pump and waiting propagation. The ground-state bleach evolves its correlated bath over the actual gap between consecutive saved delays. A checkpoint stores the trained guides and detectors, blocks of signed readouts, the open excited-state integrator cursor and the current ground-state bath. Restart the same command and checkpoint directory after an interrupted allocation. The scorer checks complete coverage before reading the six pathways. It stages one signed material tensor at a time on local scratch for a tiled run. Set `TMPDIR` to a volume large enough for one complex128 tensor of shape (pump, waiting, detection). The example below requires 0.56 GiB for that tensor.
 
 Qualify the material solver and pilot ranks, time-step accuracy and peak memory on the target hardware before the full schedule. At 2048 modes/site, Hermite degree 6 and arm rank 8, one padded complex128 bath-arm state alone occupies about 1.6 GB across the 27 pigments. Pilot ensembles, detector states and compiler workspaces add to this. The long-window example gives a runnable schedule. Its complete 2048-mode trajectory has not been qualified on one H100. Start with a single small tile and its independent neighboring tile. Increase tile widths only after measuring peak memory and wall time. Keep the global training settings fixed across every tile.
 
@@ -133,28 +133,23 @@ global=(--t1 600 --t3 600 --sample-stride 2 --t2-list 0:6600:4
 python -m benchmarks.lh2_2des.run "${base[@]}" "${global[@]}" --polarization MA \
   --t1-save 0 --t2-save 0:12:4 --t3-save 0 --out "$dir/preflight-$draw.npz"
 
-# Supply the three widths (in saved nodes) that met the memory and time budget.
+# Supply the two widths (in saved nodes) that met the memory and time budget.
 pump_nodes=${LH2_PUMP_NODES:?Set measured pump tile width}
-wait_nodes=${LH2_WAIT_NODES:?Set measured waiting tile width}
 detect_nodes=${LH2_DETECT_NODES:?Set measured detection tile width}
-for pol in MA AP CP; do
-  for ((a=0; a<=600; a+=4*pump_nodes)); do
-    for ((b=0; b<=6600; b+=4*wait_nodes)); do
-      for ((c=0; c<=600; c+=4*detect_nodes)); do
-        ea=$((a+4*(pump_nodes-1))); ((ea>600)) && ea=600
-        eb=$((b+4*(wait_nodes-1))); ((eb>6600)) && eb=6600
-        ec=$((c+4*(detect_nodes-1))); ((ec>600)) && ec=600
-        tile="$dir/map-$pol-$draw-$a-$b-$c.npz"
-        [[ -s "$tile" ]] && continue
-        python -m benchmarks.lh2_2des.run "${base[@]}" "${global[@]}" --polarization "$pol" \
-          --t1-save "$a:$ea:4" --t2-save "$b:$eb:4" --t3-save "$c:$ec:4" --out "$tile"
-      done
-    done
+for ((a=0; a<=600; a+=4*pump_nodes)); do
+  for ((c=0; c<=600; c+=4*detect_nodes)); do
+    ea=$((a+4*(pump_nodes-1))); ((ea>600)) && ea=600
+    ec=$((c+4*(detect_nodes-1))); ((ec>600)) && ec=600
+    stem="$dir/map-$draw-$a-$c"
+    [[ -s "$stem-MA.npz" && -s "$stem-AP.npz" && -s "$stem-CP.npz" ]] && continue
+    python -m benchmarks.lh2_2des.run "${base[@]}" "${global[@]}" --polarization MA AP CP \
+      --t1-save "$a:$ea:4" --t3-save "$c:$ec:4" \
+      --checkpoint "$dir/checkpoints/$draw-$a-$c" --checkpoint-stride 32 --out "$stem.npz"
   done
 done
 ```
 
-Each loop body can be a separate scheduled task. Scale the widths before materializing a large array of small jobs. Repeat with independent draw IDs, then run the scorer once per temperature. The portable HPC2 pilot accepts runner arguments directly and uses the checkout from which it is submitted.
+Each loop body can be a separate scheduled task. Repeat with independent draw IDs, then run the scorer once per temperature. To sample orientations jointly with disorder, add the same independent `--orientation-seed` to every response tile. Each consecutive block of six global draw IDs receives a random permutation of the six frames. Each draw has a uniform orientation marginal, including draws in a partial block. Average the signed signals before computing maps, anisotropy or kinetics. Use complete six-direction single-draw controls to measure the extra sampling variance. The portable HPC2 pilot accepts runner arguments directly and uses the checkout from which it is submitted.
 
 ```bash
 python -m benchmarks.lh2_2des.compare_exp --linear "$dir/linear-*.npz" --response "$dir/map-*.npz" \
@@ -165,7 +160,7 @@ The scorer locates the linear B800 peak within the interval defined by the bare 
 
 A separate causal calculation drives the clean $\alpha,\beta$ electronic dimer with the same fields and evaluates all six chronological permutations at external delays (0, 20, 0) and (40, 20, 20) fs. Its score separates exchanging the first two pumps from orderings where the probe arrives before either pump has completed the nominal sequence. It reports all complex contributions and the fractional difference from the full dimer field. This quantifies overlap for this dimer and polarization. Full-ring overlap corrections require additional field orderings. The prediction uses the six ordered material pathways.
 
-The score NPZ includes signed native maps, per-delay errors, diagonal and ESA samples, fixed-window kinetics and the AP/CP denominator masks. The map SEM uses independent disorder draws and the common 20 fs MA normalization. Paired delete-one-draw estimates for cross-peak areas, fitted lifetimes and anisotropy recompute the normalization or ratio after ensemble averaging. All uncertainties condition on the registered 1D origin. The anisotropy mask requires a denominator exceeding three times the pre-overlap RMS at delays at or below −100 fs. Both cold gain hypotheses act on the measured CP intensities. Ensemble predictions use a common field scale. A full kinetics fit requires all measured delays from 100 through 6000 fs. Each requested time in a subset must exist in at least one of the chosen experimental series. The finite-field Fourier readout evaluates fractional material-grid delays directly.
+The score NPZ includes signed native maps, per-delay errors, diagonal and ESA samples, fixed-window kinetics and the AP/CP denominator masks. The map SEM uses independent disorder draws and the common 20 fs MA normalization. With stratified orientations, the independent sampling units are blocks of six global draw IDs. The scorer retains each observed draw with equal weight, including partial blocks. Paired delete-group estimates for cross-peak areas, fitted lifetimes and anisotropy recompute the normalization or ratio after ensemble averaging. Uncertainty estimates require two or more independent groups. All uncertainties condition on the registered 1D origin. The anisotropy mask requires a denominator exceeding three times the pre-overlap RMS at delays at or below −100 fs. Both cold gain hypotheses act on the measured CP intensities. Ensemble predictions use a common field scale. A full kinetics fit requires all measured delays from 100 through 6000 fs. Each requested time in a subset must exist in at least one of the chosen experimental series. The finite-field Fourier readout evaluates fractional material-grid delays directly.
 
 ## Local inputs and primary literature
 

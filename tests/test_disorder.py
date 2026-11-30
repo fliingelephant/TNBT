@@ -66,16 +66,16 @@ def test_six_complex_pulse_products_at_time_zero():
         np.testing.assert_allclose(result[name][0, 0, 0], product, atol=tol, rtol=tol)
 
 
-def test_crossed_polarization_fourth_moment(monkeypatch):
-    def response(_h, _bath, pulses, *_args, **_kwargs):
-        return None, None, None, {'R2': np.einsum('i,j,k,l->ijkl', *pulses)}, 0.
-
-    monkeypatch.setattr(spectroscopy, 'solve_2des', response)
-    *_, response, _ = isotropic_2des(np.eye(3), None, np.eye(3), 0, 0, 0, 1., polarization='cross')
+def test_crossed_polarization_fourth_moment():
+    from tnbt import polarization_plan
+    names, sources = polarization_plan('cross')
+    tensor = sum(r.weights[0, 0] * np.einsum('i,j,k,l->ijkl', source.first, source.second, r.third, r.fourth)
+                 for source in sources for r in source.readouts)
     eye = np.eye(3)
-    tensor = (4 * np.einsum('ij,kl->ijkl', eye, eye) - np.einsum('ik,jl->ijkl', eye, eye)
-              - np.einsum('il,jk->ijkl', eye, eye)) / 30
-    np.testing.assert_allclose(response['R2'], tensor, atol=np.finfo(tensor.dtype).eps, rtol=0)
+    expected = (4 * np.einsum('ij,kl->ijkl', eye, eye) - np.einsum('ik,jl->ijkl', eye, eye)
+                - np.einsum('il,jk->ijkl', eye, eye)) / 30
+    assert names == ('cross',) and len(sources) == 6
+    np.testing.assert_allclose(tensor, expected, atol=np.finfo(tensor.dtype).eps, rtol=0)
 
 
 def test_single_precision_optical_state_and_readout():

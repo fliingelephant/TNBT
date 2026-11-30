@@ -13,6 +13,7 @@ import numpy as np
 import scipy
 
 from benchmarks.rubrene.huang import MEV_PER_WAVENUMBER, huang_inputs, position_observables
+from benchmarks.rubrene.score_spa import score_completed
 from benchmarks.runtime import measure, provenance, save_npz
 from tnbt.transport import KB_MEV_K, VibronicChain, localized_populations
 
@@ -126,6 +127,7 @@ def main(argv=None):
                 step_wall_scope='propagation only, excluding readout and checkpoint I/O')
     write(t, p, True, norm_squared=np.asarray(result['norm_squared']), step_wall_s=step_wall,
           integration_elapsed_s=np.cumsum(step_wall)[measured_steps])
+    score_completed(a.save, matched_only=True)
     print(json.dumps(dict(complete=True, last_time_fs=float(t[-1]), result=str(a.save),
                           final_norm_squared=float(result['norm_squared'][-1]),
                           median_step_wall_s=float(np.median(step_wall[1:])))), flush=True)

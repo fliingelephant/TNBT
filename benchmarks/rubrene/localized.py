@@ -14,6 +14,7 @@ import jaxlib
 import numpy as np
 
 from benchmarks.rubrene.huang import MEV_PER_WAVENUMBER, huang_inputs, position_observables
+from benchmarks.rubrene.score_spa import score_completed
 from benchmarks.runtime import guide_times, measure, provenance, save_npz
 from tnbt import solve
 from tnbt.checkpoint import Checkpoint
@@ -185,6 +186,7 @@ def main(argv=None):
                          checkpoint_stride=a.checkpoint_every, **electronic, **pilot)
         meta.update(info=info, cost=cost, cost_scope='final solver invocation')
         save(True)
+    score_completed(a.save, matched_only=True)
 
 
 if __name__ == '__main__':

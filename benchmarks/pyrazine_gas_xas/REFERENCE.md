@@ -2,13 +2,15 @@
 
 **Score the nitrogen K-edge differential absorbance at 395.3 and 396.4 eV versus pump–probe delay.** These two measured bands probe different valence characters through two core states present in the microscopic Hamiltonian. The local file contains 38 measured means and between-scan standard deviations for this test. It also contains three bands for future calculations with an expanded core manifold. An electronic population alone cannot predict these optical densities. [Chang et al., experiment](https://doi.org/10.1038/s41567-024-02703-w) · [Experimental SI, Fig. S2a](https://pmc-oa-opendata.s3.amazonaws.com/PMC11746140.1/41567_2024_2703_MOESM1_ESM.pdf) · [Measured traces](data/chang_gas_nitrogen_lineouts.tsv) · [Freibert et al., model](https://doi.org/10.1039/D4CP00914B)
 
-Use the first file below for the physical prediction. Report both controls. Electronic-structure calculations and molecular symmetry fix their coefficients independently of the delay traces. Chang et al. identified the two marker energies in their measured spectra and assigned the bands with their own calculations. This benchmark fixes those published markers before any TNBT prediction. Its test is the joint delay dependence and relative strength of the two bands. The numerical control reproduces the published operator definition. Full transient predictions for the two restored definitions have yet to be calculated.
+Use the first file below for the physical prediction. Report both controls and the independently specified Sala quadratic-convention sensitivity. Electronic-structure calculations and molecular symmetry fix their coefficients independently of the delay traces. Chang et al. identified the two marker energies in their measured spectra and assigned the bands with their own calculations. This benchmark fixes those published markers before any TNBT prediction. Its test is the joint delay dependence and relative strength of the two bands. The numerical control reproduces the published operator definition. Full transient predictions for the two restored definitions have yet to be calculated.
 
 | Input | Use |
 |---|---|
 | [Primary physical model](data/pyrazine_primary.op) | Restores the low-valence entries to Sala Tables 4–5 and implements the state-specific core Morse **replacement** specified by the Freibert paper. |
 | [Sala assignments with literal core surfaces](data/freibert_sala_restored.op) | Isolates the effect of the core-surface convention at fixed low-valence dynamics. |
 | [Literal Freibert operator](data/freibert_24state_24mode.op) | Preserves the author's printed executable expression and reproduces the model definition behind the published impulsive numerical figure. |
+
+The `sala_gamma` sensitivity uses the primary file, the same frequencies and all four restored core surfaces. It applies the tabulated low-valence quadratic coefficients with Sala's prefactor. Sala Eqs. 5 and 7–8 use $\gamma_j Q_j^2$. Each archived file uses $\gamma_j Q_j^2/2$. For Wilson mode 10a on the $A_u$ state, the tabulated $-0.048$ eV gives a state-specific shift of $-0.048$ eV at $Q=1$ under Sala's convention and $-0.024$ eV in the primary file. This sensitivity changes only the quadratic coefficients imported from Sala. [Sala, Eqs. 5–8 and Table 5](https://www.researchgate.net/publication/263394575_The_role_of_the_low-lying_dark_np_states_in_the_photophysics_of_pyrazine_a_quantum_dynamics_study) · [Executable coefficient and product](data/pyrazine_primary.op)
 
 ## Hamiltonian and computational scale
 
@@ -90,3 +92,20 @@ Three complete publisher supplements are archived beside the numerical data. Cha
 | Instrument and earlier line shapes | [Yin et al., soft-X-ray spectrometer](../../../FMO/.knowledge/10-1063-1-4930968.md) · [Freibert et al., XAS line shapes](../../../FMO/.knowledge/10-1088-1361-6455-ac3846.md) |
 | Valence sensitivity | [Wójcik et al., linear UV and intensity borrowing](../../../FMO/.knowledge/10-1063-5-0280659.md) |
 | Further comparisons | [Angelico et al., gas-phase multiple spawning](../../../FMO/.knowledge/2607.03395_spectroscopic-photorelaxation-signatures-in-pyrazine-from-no.md) · [Freibert et al., 2026 aqueous RIXS](../../../FMO/.knowledge/10-1039-d6fd00063k.md) |
+
+## Reproducing a calculation
+
+Run the modules from the root of this worktree with Python 3.12 or later and the project dependencies. The computation uses eV, fs, atomic-unit dipoles and complex128 wavepackets. The default physical basis uses the published harmonic-oscillator grids in the ML-MCTDH leaf order. The four input names are `literal`, `sala`, `primary` and `sala_gamma`.
+
+```sh
+python -m benchmarks.pyrazine_gas_xas.controls --output .runs/controls.json
+python -m benchmarks.pyrazine_gas_xas.populations --variant literal --rank 64 --dt .25 --tmax 200 --output .runs/pop64.json
+python -m benchmarks.pyrazine_gas_xas.spectra static --variant primary --band nedge --rank 32 --dt .25 --output .runs/static
+python -m benchmarks.pyrazine_gas_xas.spectra probe --variant primary --pump-axis x --rank 32 --dt .25 --static-dir .runs/static --output .runs/bands
+python -m benchmarks.pyrazine_gas_xas.spectra probe --variant primary --pump-axis y --rank 32 --dt .25 --static-dir .runs/static --output .runs/bands
+python -m benchmarks.pyrazine_gas_xas.assemble .runs/bands --static .runs/static/static-nedge.npz --archive .runs/correlations.npz --output .runs/lineouts
+```
+
+For detector-guided propagation, run `spectra train` for each molecular pump axis. Supply its training delays, pilot rank, guide rank, lag window and static calibration. Run `spectra probe` with `--observability full --guide-dir DIRECTORY` and the same physical coordinates. Guide training uses the specified optical outputs. The measured delay traces enter only during scoring. The `--bond-ranks` option supplies the cap before each nuclear site in chain order. A scalar `--rank` supplies one cap for all bonds. The `--method two-site` option selects the two-site TDVP control.
+
+On HPC2, run from a dedicated project directory. Create `.runs/logs` before submitting. The included Slurm launcher executes the Python arguments supplied after its filename. Set `PYRAZINE_PYTHON` to an x86-64 environment containing the project dependencies. Each completed probe product contains the undecayed complex correlation. Assembly can therefore reapply a lifetime, instrumental width or energy-bin average without a new trajectory. Give `--static` the matched pump-off correlation to register a changed detector. The timing sensitivity requires wavepackets at the shifted physical delays.

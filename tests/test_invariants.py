@@ -389,7 +389,7 @@ def test_2des_save_steps_invariance_and_wh_odd_degree_guard():
             observability='full', dual_iters=0, t2_save=[0, 1, 2, 3], t1_batch_size=bs,
         )
         for k in r_end:
-            assert float(np.max(np.abs(rt_end[k][:, 0, :] - rt_all[k][:, 3, :]))) == 0.0
+            assert rt_end[k][:, 0, :].tobytes() == rt_all[k][:, 3, :].tobytes()
             assert float(np.max(np.abs(r_end[k][:, 0, :] - r_all[k][:, 3, :]))) < 1e-13
 
     with pytest.raises(ValueError, match='even degree'):

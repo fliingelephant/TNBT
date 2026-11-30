@@ -195,34 +195,33 @@ def test_free_ground_wait_dense_sparse_and_ground_only_restart(tmp_path, monkeyp
     dense = solve_2des(*args, **opts)[3]
     ids = [1, 3, 4, 7]
     ground = FrenkelMaterial.ground
-    gaps = []
+    waits = []
 
     def record(*a, **kw):
-        gaps.append(a[2])
+        waits.append(a[2])
         return ground(*a, **kw)
 
     monkeypatch.setattr(FrenkelMaterial, 'ground', record)
     sparse = solve_2des(*args, t2_save=ids, **opts)[3]
-    assert gaps == [1, 2, 1, 3]
+    assert waits == ids
     for name in sparse:
-        np.testing.assert_allclose(sparse[name], dense[name][:, ids, :], atol=2e-14, rtol=2e-13)
+        assert sparse[name].tobytes() == dense[name][:, ids, :].tobytes()
         assert abs(sparse[name][0, -1, 0] - sparse[name][0, 0, 0]) > 1e-6
 
     save = OpticalCheckpoint.save
     def interrupt(journal, payload):
         save(journal, payload)
         if journal.path.name == 'cursor.npz' and payload['blocks'] == 1:
-            step, electronic, running_ground = payload['resume']
-            assert step == 3 and electronic is None and running_ground is not None
+            assert payload['resume'] == (3, None)
             raise InterruptedError
-    gaps.clear()
+    waits.clear()
     with monkeypatch.context() as m:
         m.setattr(OpticalCheckpoint, 'save', interrupt)
         with pytest.raises(InterruptedError):
             solve_2des(*args, t2_save=ids, checkpoint=tmp_path, checkpoint_stride=2, dual_iters=0, **opts)
-    assert gaps == [1, 2]
-    gaps.clear()
+    assert waits == ids[:2]
+    waits.clear()
     resumed = solve_2des(*args, t2_save=ids, checkpoint=tmp_path, checkpoint_stride=2, **opts)[3]
-    assert gaps == [1, 3]
+    assert waits == ids[2:]
     for name in sparse:
-        np.testing.assert_allclose(resumed[name], sparse[name], atol=2e-14, rtol=2e-13)
+        assert resumed[name].tobytes() == sparse[name].tobytes()

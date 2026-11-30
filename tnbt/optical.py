@@ -128,8 +128,8 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
     Each distinct contributing readout has equal positive mass in the guide
     objective for its pump. All output channels use the same waiting trajectory.
 
-    checkpoint is a directory. A numerical response block and then the open
-    integrator and ground states are committed after each checkpoint_stride observed waits.
+    checkpoint is a directory. After each group of checkpoint_stride observations,
+    save a response block and the open electronic cursor. The saved pump supplies the ground seed.
     Restart with the same experiment and options. Uncommitted blocks are replayed.
     Returned arrays keep the complete requested grid; material states are streamed.
     """
@@ -351,24 +351,22 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 for paths in families:
                     if paths:
                         p = paths[0]
-                        if p.ground_wait and resume is not None:
-                            continue
                         states = [material.apply(material.dagger(x) if p.pump == BRA_UP else x, p.wait, second)
                                   for x in seeds]
                         incoming[p.ground_wait] = material.pack(states) if batched else states[0]
 
                 def waiting_states():
-                    previous, electronic, ground = (0, None, incoming.get(True)) if resume is None else resume
+                    ground_seed = incoming.get(True)
                     if False in incoming:
                         steps = material.stream(incoming[False], t2, ranks, guide=guides.get('wait'),
-                                                batched=batched, resume=electronic)
+                                                batched=batched, resume=None if resume is None else resume[1])
                     else:
                         steps = ((t, None, None) for t in t2 if resume is None or t > resume[0])
                     for t, population, cursor in steps:
-                        if families[1] and t != previous:
-                            ground = material.ground(ground, t - previous)
-                        yield t, (population, ground), (t, cursor, ground)
-                        previous = t
+                        # Evaluate the free propagator at the physical delay. Chaining observed
+                        # gaps would make rounding depend on the save grid.
+                        ground = material.ground(ground_seed, t) if t and ground_seed is not None else ground_seed
+                        yield t, (population, ground), (t, cursor)
 
                 def observe(t, states):
                     values = {}

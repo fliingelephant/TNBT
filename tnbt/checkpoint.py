@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+from shutil import rmtree
 from tempfile import NamedTemporaryFile
 
 import numpy as np
@@ -43,8 +44,8 @@ class OpticalCheckpoint:
             if x is None or isinstance(x, (str, int, float, bool)):
                 return x
             if id(x) not in indices:
-                a = np.asarray(x)
-                if a.dtype.hasobject:
+                a = x if hasattr(x, 'dtype') else np.asarray(x)
+                if np.dtype(a.dtype).hasobject:
                     raise TypeError(f'Unsupported optical checkpoint value: {type(x).__name__}')
                 indices[id(x)] = len(arrays)
                 arrays.append(a)
@@ -97,3 +98,67 @@ class OpticalCheckpoint:
                     return [decode(v) for v in item]
                 raise ValueError(f'Unknown optical checkpoint field: {kind}')
             return decode(tree)
+
+
+class OpticalPreparation:
+    """Recover fitted guides, readers and sampled material trajectories under the experiment lock."""
+
+    def __init__(self, directory, key, material, stride):
+        self.directory = None if directory is None else Path(directory)
+        self.key = key
+        self.material = material
+        self.stride = stride
+
+    def result(self, name, compute=None):
+        file = None
+        if self.directory is not None:
+            file = OpticalCheckpoint(self.directory / f'{name}.npz', self.key)
+            stored = file.load(array=self.material.restore_array)
+            if stored is not None:
+                return stored['result']
+        if compute is None:
+            raise FileNotFoundError(f'Missing prepared optical result {name}.')
+        value = compute()
+        if file is not None:
+            file.save(dict(result=value))
+        return value
+
+    def evolve(self, name, seed, steps, ranks, **options):
+        """Persist requested closed frames once and the latest open integrator cursor."""
+        if self.directory is None:
+            return self.material.evolve(seed, steps, ranks, **options)
+        requested = frozenset(steps)
+        end = max(requested)
+        directory = self.directory / name
+        head = OpticalCheckpoint(directory / 'cursor.npz', self.key)
+        restore = self.material.restore_array
+        progress = head.load(array=restore)
+        blocks = progress['blocks'] if progress else 0
+        frames = {}
+        for i in range(blocks):
+            frames.update(OpticalCheckpoint(directory / f'frames-{i}.npz', self.key).load(array=restore))
+        if progress and progress['done']:
+            return frames
+
+        # A sparse pilot can span many hours between requested samples. Closing
+        # the state at a cursor boundary leaves the open Strang evolution intact.
+        boundaries = set(range(self.stride, end, self.stride)) | {end}
+        cursor = progress['resume'] if progress else None
+        pending = {}
+        for t, state, cursor in self.material.stream(seed, sorted(requested | boundaries), ranks,
+                                                     resume=cursor, **options):
+            if t in requested:
+                frames[t] = pending[t] = state
+            if t in boundaries:
+                if pending:
+                    OpticalCheckpoint(directory / f'frames-{blocks}.npz', self.key).save(pending)
+                    blocks += 1
+                    pending.clear()
+                head.save(dict(blocks=blocks, done=t == end, resume=None if t == end else cursor))
+        return frames
+
+    def clear(self, name=None):
+        if self.directory is not None:
+            path = self.directory if name is None else self.directory / name
+            if path.is_dir():
+                rmtree(path)

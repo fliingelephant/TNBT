@@ -1,5 +1,6 @@
 """Linear and third-order spectroscopy of isotropic and oriented Frenkel systems."""
 from collections.abc import Mapping
+from pathlib import Path
 
 import numpy as np
 
@@ -15,19 +16,19 @@ def linear_absorption(hamiltonian, bath, dipole, n_steps, step_fs, *,
                       degree=6, arm_rank=16, back_rank=16, k_exp=2, krylov_dim=6,
                       frame_freq=None, observability='full', bundle_rank=16, dual_arm_rank=None,
                       dual_back_rank=None, q_samples=24, basis='bargmann', custom_metric=None,
-                      dual_iters=0, backbone_bt=True, return_info=False):
+                      dual_iters=0, backbone_bt=True, return_info=False, checkpoint=None, checkpoint_stride=32):
     """Linear correlation for one projected optical dipole."""
     material = FrenkelMaterial(hamiltonian, bath, step_fs, degree=degree, basis=basis, frame_freq=frame_freq,
         custom_metric=custom_metric, k_exp=k_exp, krylov_dim=krylov_dim, dtype=np.asarray(dipole).dtype)
     return linear_response(material, dipole, n_steps, arm_rank=arm_rank, back_rank=back_rank,
         observability=observability, bundle_rank=bundle_rank, dual_arm_rank=dual_arm_rank,
         dual_back_rank=dual_back_rank, q_samples=q_samples, dual_iters=dual_iters,
-        backbone_bt=backbone_bt, return_info=return_info)
+        backbone_bt=backbone_bt, return_info=return_info, checkpoint=checkpoint, checkpoint_stride=checkpoint_stride)
 
 
 def isotropic_linear(hamiltonian, bath, dipole_vectors, n_steps, step_fs, *, degree=6,
                      basis='bargmann', frame_freq=None, custom_metric=None, k_exp=2, krylov_dim=6,
-                     observability='full', return_info=False, **settings):
+                     observability='full', return_info=False, checkpoint=None, **settings):
     """Average the three Cartesian dipole correlations of one shared material."""
     vecs = np.asarray(dipole_vectors)
     if vecs.shape != (len(hamiltonian), 3):
@@ -35,9 +36,10 @@ def isotropic_linear(hamiltonian, bath, dipole_vectors, n_steps, step_fs, *, deg
     material = FrenkelMaterial(hamiltonian, bath, step_fs, degree=degree, basis=basis, frame_freq=frame_freq,
         custom_metric=custom_metric, k_exp=k_exp, krylov_dim=krylov_dim, dtype=vecs.dtype)
     rows, info = [], []
-    for mu in vecs.T:
+    for axis, mu in enumerate(vecs.T):
+        directory = None if checkpoint is None else Path(checkpoint) / f'axis-{axis}'
         t, c, frame, *metadata = linear_response(material, mu, n_steps, observability=observability,
-                                                 return_info=return_info, **settings)
+                                                 return_info=return_info, checkpoint=directory, **settings)
         rows.append(c)
         info.extend(metadata)
     result = (t, np.mean(rows, axis=0), frame)

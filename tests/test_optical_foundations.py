@@ -211,7 +211,7 @@ def test_free_ground_wait_dense_sparse_and_ground_only_restart(tmp_path, monkeyp
     save = OpticalCheckpoint.save
     def interrupt(journal, payload):
         save(journal, payload)
-        if journal.path.name == 'cursor.npz' and payload['blocks'] == 1:
+        if journal.path == tmp_path/'source-0/cursor.npz' and payload['blocks'] == 1:
             assert payload['resume'] == (3, None)
             raise InterruptedError
     waits.clear()

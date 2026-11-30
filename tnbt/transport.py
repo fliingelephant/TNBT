@@ -8,7 +8,7 @@ oscillator exponential acts on each index separately. Energies are meV.
 """
 from contextlib import nullcontext
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from time import perf_counter
 
 import numpy as np
@@ -61,7 +61,7 @@ class VibronicChain:
         object.__setattr__(self, 'n_sites', int(self.n_sites))
         object.__setattr__(self, 'hopping_mev', float(self.hopping_mev))
 
-    @property
+    @cached_property
     def bonds(self):
         return tuple((i, (i+1) % self.n_sites) for i in range(self.n_sites - int(not self.periodic)))
 
@@ -688,6 +688,175 @@ def _energy_expectation(state, model):
 
 def _packed(state):
     return state.roots, state.arms, state.center, state.audit
+
+
+def _localized_thermal_amplitude(model, temperature, initial_site):
+    roots, arms = [], []
+    stride = 2 if model.bond_modes else 1
+    origin = stride*initial_site
+    for s in range(model.n_sites + (len(model.bonds) if model.bond_modes else 0)):
+        left, right = (ZERO if s <= origin else ONE), (ZERO if s < origin else ONE)
+        roots.append({(left, right): np.ones((1, 1, 1), complex)})
+        modes = model.local_modes if s % stride == 0 else model.bond_modes
+        tooth = []
+        for energy, _, dim in modes:
+            weights = np.exp(-energy*np.arange(dim)/(2*KB_MEV_K*temperature))
+            tooth.append(np.diag(weights/np.linalg.norm(weights)).astype(complex).reshape(1, -1, 1))
+        arms.append(tooth)
+    # Every branch is initially a normalized product. Its center can be
+    # placed at the occupied root without sweeping the entire lattice.
+    return _State(roots, arms, origin)
+
+
+def _rotate_tooth(arm, modes, z, occupation):
+    """Apply the free ancillary phase and an optional definite physical occupation."""
+    moved = []
+    for a, mode in zip(arm, modes, strict=True):
+        dim = mode[2]
+        phase = np.diag(_interval(mode, 0, z))
+        t = a.reshape(a.shape[0], dim, dim, a.shape[-1])
+        if occupation == 0 or (occupation == 1 and mode[1] == 0):
+            # Compute only the energy difference. Every diagonal of a thermal
+            # amplitude is exactly fixed by conjugation with the free mode.
+            difference = phase[:, None]*phase.conj()[None, :]
+            np.fill_diagonal(difference, 1.)
+            t = t * difference[None, :, :, None]
+        else:
+            if occupation == 1:
+                t = np.einsum('ip,lpqr->liqr', _interval(mode, 1, z), t, optimize=True)
+            t = t * phase.conj()[None, None, :, None]
+        moved.append(t.reshape(a.shape))
+    return moved
+
+
+def _localized_step(state, model, schedule, z, ranks, touched):
+    stride = 2 if model.bond_modes else 1
+    for group, scale in schedule:
+        interval = z*scale
+        for section, i in group:
+            site = i*stride
+            if section == 'local':
+                modes = model.local_modes
+                possible = {r[0]-l[0] for l, r in state.roots[site]}
+                charge = next(iter(possible)) if len(possible) == 1 else None
+                driven = 1 in possible
+                bath_site = site
+            else:
+                a, b = model.bonds[i]
+                driven = any(r[0]>l[0] for e in (a*stride, b*stride) for l, r in state.roots[e])
+                modes = model.bond_modes
+                bath_site = site+1 if modes else None
+                charge = None if driven else 0
+            if modes:
+                # A genuinely untouched tooth in a structurally empty region
+                # stays in sqrt(rho_free). An arm visited earlier still needs
+                # its free two-sided evolution even after the charge departs.
+                coupled = any(m[1] for m in modes)
+                if coupled and driven:
+                    touched[bath_site] = True
+                if touched[bath_site] or (section == 'bond' and driven):
+                    state.arms[bath_site] = _rotate_tooth(state.arms[bath_site], modes, interval, charge)
+            if section == 'local' and (charge is not None or not coupled):
+                continue
+            if section == 'bond' and not driven:
+                continue
+            _apply(state, _terms(model, section, i, 0, interval), ranks)
+
+
+def _probabilities(state, model):
+    """Compute raw ||P_n X||² in one traversal of the canonical backbone."""
+    stride = 2 if model.bond_modes else 1
+    p = np.zeros(model.n_sites)
+    initial = state.center
+    occupied = [s for s in range(0, len(state.roots), stride)
+                if any(r[0]>l[0] for l, r in state.roots[s])]
+    for direction in (-1, 1):
+        scan = state.copy()
+        sites = (range(initial, min(initial, occupied[0])-1, -1) if direction < 0 else
+                 range(initial+1, occupied[-1]+1))
+        for site in sites:
+            if site != initial:
+                scan.split(site-direction, direction > 0)
+            if site % stride == 0:
+                p[site//stride] = sum(np.vdot(v, v).real for (l, r), v in scan.roots[site].items() if r[0]>l[0])
+    norm_sq = sum(np.vdot(v, v).real for v in state.roots[initial].values())
+    return p, norm_sq
+
+
+def localized_populations(model, temperature_k, times_fs, *, initial_site, step_fs, arm_rank=12,
+                          back_rank=16, checkpoint=None, checkpoint_every=8, emit=None):
+    """Propagate a finite-Fock thermofield amplitude from a localized carrier.
+
+    X(0)=|i><i|⊗sqrt(rho_B) and X(t)=exp(-iHt/ℏ)X(0)exp(+iH_B t/ℏ).
+    The right free-bath rotation preserves the reduced density X X†. The
+    fixed auxiliary electron stays at i. Output populations and norm² retain
+    every truncation loss. Emit receives (time_fs, raw_populations).
+    """
+    times = np.asarray(times_fs, dtype=np.float64)
+    if not (np.isfinite(temperature_k) and temperature_k > 0 and np.isfinite(step_fs) and step_fs > 0):
+        raise ValueError('Temperature and time step must be finite and positive.')
+    if (np.ndim(initial_site) or int(initial_site) != initial_site or not 0 <= initial_site < model.n_sites or
+            any(int(n) != n or n < 1 for n in (arm_rank, back_rank, checkpoint_every))):
+        raise ValueError('Use a valid initial site, positive ranks and a positive checkpoint interval.')
+    if (times.ndim != 1 or not len(times) or times[0] != 0 or not np.isfinite(times).all()
+            or np.any(np.diff(times) <= 0)):
+        raise ValueError('Output times must start at zero and increase.')
+    steps = np.rint(times/step_fs).astype(int)
+    if not np.allclose(steps*step_fs, times, atol=1e-9, rtol=1e-12) or np.any(np.diff(steps) <= 0):
+        raise ValueError('Output times must lie on the integration grid.')
+    key = provenance('finite-fock-localized/v1', (model.n_sites, model.hopping_mev, model.local_modes,
+                     model.bond_modes, model.periodic), temperature_k, int(initial_site), times,
+                     step_fs, arm_rank, back_rank)
+    disk = Checkpoint(checkpoint, key) if checkpoint else None
+    ranks = arm_rank, back_rank
+    schedule = _schedule(model)
+    requested = frozenset(steps)
+    with disk.locked() if disk is not None else nullcontext():
+        saved = disk.load() if disk is not None else None
+        if saved and 'result' in saved:
+            return saved['result']
+        if saved:
+            state = _State(*saved['state'])
+            touched = saved['touched']
+            raw, norms = list(saved['raw']), list(saved['norms'])
+            timing, readout_s = list(saved['timing']), saved['readout_s']
+            resume_steps, writes = saved['resume_steps']+[saved['index']], saved['writes']
+            first = saved['index']+1
+        else:
+            state = _localized_thermal_amplitude(model, temperature_k, initial_site)
+            touched = [False]*len(state.roots)
+            raw, norms, timing, readout_s = [], [], [0.], 0.
+            resume_steps, writes, first = [], 0, 0
+        for k in range(first, int(steps[-1])+1):
+            if k:
+                started = perf_counter()
+                _localized_step(state, model, schedule, -1j*step_fs/HBAR_MEV_FS, ranks, touched)
+                timing.append(perf_counter()-started)
+            if k in requested:
+                started = perf_counter()
+                p, norm_sq = _probabilities(state, model)
+                raw.append(p)
+                norms.append(norm_sq)
+                readout_s += perf_counter()-started
+            if disk is not None and (k % checkpoint_every == 0 or k == steps[-1]):
+                writes += 1
+                disk.save(dict(index=k, state=_packed(state), touched=touched, raw=np.asarray(raw),
+                               norms=np.asarray(norms), timing=np.asarray(timing), readout_s=readout_s,
+                               resume_steps=resume_steps, writes=writes))
+            if emit is not None and k in requested:
+                emit(times[len(raw)-1], p.copy())
+        raw, norms = np.asarray(raw), np.asarray(norms)
+        diag = dict(arm_rank=arm_rank, back_rank=back_rank, step_fs=step_fs, steps=int(steps[-1]),
+                    initial_site=int(initial_site), readout_s=readout_s, active_teeth=sum(touched),
+                    max_norm_loss=float(np.max(1.-norms, initial=0.)),
+                    max_norm_gain=float(np.max(norms-1., initial=0.)),
+                    max_population_sum_vs_norm_squared=float(np.max(np.abs(raw.sum(axis=1)-norms))),
+                    cut_audit=state.audit, resume_steps=resume_steps, checkpoint_writes=writes+int(disk is not None))
+        result = dict(times_fs=times, raw_populations=raw, norm_squared=norms,
+                      step_wall_s=np.asarray(timing), diagnostics=diag)
+        if disk is not None:
+            disk.save(dict(result=result))
+        return result
 
 
 def equilibrium_current(model, temperature_k, times_fs, *, step_fs, thermal_steps,

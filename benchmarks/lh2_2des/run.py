@@ -71,7 +71,8 @@ def main():
     p.add_argument('--bundle-rank', type=int, default=12)
     p.add_argument('--krylov-dim', type=int, default=6)
     p.add_argument('--k-exp', type=int, default=2)
-    p.add_argument('--dual-iters', '--dual-bt', type=int, default=0)
+    p.add_argument('--dual-iters', '--dual-bt', type=int, default=argparse.SUPPRESS,
+                   help='Number of primal/adjoint training pairs. Defaults to 1 for 2DES and 0 for linear response.')
     p.add_argument('--q-samples', type=int, default=24)
     p.add_argument('--t2-pilot-samples', type=int, default=4)
     p.add_argument('--t3-pilot-samples', type=int, default=2)
@@ -80,7 +81,7 @@ def main():
     p.add_argument(
         '--observability', '--metric', choices=['none', 'trace_only', 'full', 'plain'], default='full'
     )
-    p.add_argument('--basis', choices=['bargmann', 'wh', 'fock'], default='wh')
+    p.add_argument('--basis', choices=['bargmann', 'wh', 'fock'], default='bargmann')
     p.add_argument('--orientation-seed', type=int,
                    help='Use one independently randomized six-frame stratum per global disorder draw.')
     p.add_argument('--checkpoint', type=Path, help='Directory for resumable material trajectories and response blocks.')
@@ -166,7 +167,7 @@ def main():
         k_exp=args.k_exp,
         krylov_dim=args.krylov_dim,
         q_samples=args.q_samples,
-        dual_iters=args.dual_iters,
+        dual_iters=getattr(args, 'dual_iters', int(args.mode == '2des')),
         frame_freq=frame,
         return_info=True,
     )

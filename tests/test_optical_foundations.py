@@ -122,7 +122,8 @@ def test_pooled_guides_and_weak_crossed_esa_match_dense_independent_cartesian_or
         t2_pilot_samples=2, t3_pilot_samples=1, observability='full', return_info=True)
     assert len(info['sources']) == 18
     for g in info['sources']:
-        p = g['passes'][0]
+        assert [p['direction'] for p in g['passes']] == ['primal', 'adjoint']
+        p = g['passes'][-1]
         samples = p['segments']['wait_1_1']
         assert set(samples['readouts']) == set(range(p['pooled_readouts']))
         assert min(samples['weights']) > 0.
@@ -218,7 +219,7 @@ def test_free_ground_wait_dense_sparse_and_ground_only_restart(tmp_path, monkeyp
     with monkeypatch.context() as m:
         m.setattr(OpticalCheckpoint, 'save', interrupt)
         with pytest.raises(InterruptedError):
-            solve_2des(*args, t2_save=ids, checkpoint=tmp_path, checkpoint_stride=2, **opts)
+            solve_2des(*args, t2_save=ids, checkpoint=tmp_path, checkpoint_stride=2, dual_iters=0, **opts)
     assert gaps == [1, 2]
     gaps.clear()
     resumed = solve_2des(*args, t2_save=ids, checkpoint=tmp_path, checkpoint_stride=2, **opts)[3]

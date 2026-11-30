@@ -110,7 +110,7 @@ def linear_response(material, dipole, n_steps, *, arm_rank=16, back_rank=16, obs
 
 
 def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_rank=16, bundle_rank=16,
-                  dual_arm_rank=None, dual_back_rank=None, observability='full', backbone_bt=True, dual_iters=0,
+                  dual_arm_rank=None, dual_back_rank=None, observability='full', backbone_bt=True, dual_iters=1,
                   t2_save=None, t1_save=None, t3_save=None, t2_guide=None, pathways=tuple(PATHWAYS),
                   q_samples=24, t2_pilot_samples=4, t3_pilot_samples=2, sample_stride=1, t1_batch_size=16,
                   checkpoint=None, checkpoint_stride=32, return_info=False):
@@ -301,7 +301,8 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
         journal = None
         if checkpoint is not None:
             key = provenance(material.fingerprint, source, channels, (n1, n2, n3), t1, t2, t3, wg, ranks, pilots,
-                             pathways, bundle_rank, observability, backbone_bt, dual_iters, q_samples,
+                             pathways, bundle_rank, observability, backbone_bt,
+                             dual_iters if observability == 'full' else 0, q_samples,
                              t2_pilot_samples, t3_pilot_samples, sample_stride, t1_batch_size)
             directory = Path(checkpoint) / f'source-{group}'
             journal = OpticalCheckpoint(directory / 'cursor.npz', key)

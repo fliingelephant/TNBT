@@ -46,12 +46,13 @@ def isotropic_linear(hamiltonian, bath, dipole_vectors, n_steps, step_fs, *, deg
 
 def solve_2des(hamiltonian, bath, dipoles, n1, n2, n3, step_fs, *,
                degree=6, arm_rank=16, back_rank=16, bundle_rank=16, dual_arm_rank=None, dual_back_rank=None,
-               k_exp=2, krylov_dim=6, observability='full', backbone_bt=True, dual_iters=0, frame_freq=None,
+               k_exp=2, krylov_dim=6, observability='full', backbone_bt=True, dual_iters=1, frame_freq=None,
                t2_save=None, t1_save=None, t3_save=None, t2_guide=None, pathways=tuple(PATHWAYS), q_samples=24,
                t2_pilot_samples=4, t3_pilot_samples=2, sample_stride=1, t1_batch_size=16, basis='bargmann',
                custom_metric=None, site_energy_shifts=None, return_info=False, checkpoint=None, checkpoint_stride=32):
     """Compute the six signed pathways for one ordered quartet of projected dipoles.
 
+    Full observability uses a forward pilot to guide the detection trajectory.
     Delays and save selections are in integer steps. A dense waiting grid
     streams one closed observation at a time. See response_2des for checkpoints.
     """

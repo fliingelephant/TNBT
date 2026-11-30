@@ -86,11 +86,11 @@ Use one positive **20 fs MA map maximum per temperature** across the waiting-tim
 
 ## Running and scoring
 
-Run these modules from the checkout root with FP64 JAX. A fixed projection such as `--pol-idx 0` is a solver control. For the experiment, request `--polarization MA AP CP` together. Six pump directions integrate the fourth-rank isotropic tensor exactly. Each direction shares a waiting trajectory across its parallel and two transverse readouts. Full BT trains the guide on the pooled detector histories before computing their signed optical sum. Converge the weak CP and ESA features with this common guide. The runner writes one atomic NPZ per draw and polarization, with source-order shifts, site permutation, rotating frame, solver settings and pilot schedule. Joint files share the same measured cost. Count it once.
+Run these modules from the checkout root with FP64 JAX. The runner uses Bargmann coordinates for the independent Gaussian bath. Full-observability 2DES uses one forward pilot followed by one adjoint pass. Select `--basis wh` or `--basis fock` for those finite basis models. A fixed projection such as `--pol-idx 0` is a solver control. For the experiment, request `--polarization MA AP CP` together. Six pump directions integrate the fourth-rank isotropic tensor exactly. Each direction shares a waiting trajectory across its parallel and two transverse readouts. Full BT trains the guide on the pooled detector histories before computing their signed optical sum. Converge the weak CP and ESA features with this common guide. The runner writes one atomic NPZ per draw and polarization, with source-order shifts, site permutation, rotating frame, solver settings and pilot schedule. Joint files share the same measured cost. Count it once.
 
 ```bash
 python -m benchmarks.lh2_2des.run --preset cupellini --draw 0 --pol-idx 0 \
-  --temp-k 293 --bath-bins 64 --basis wh --degree 4 --arm-rank 4 --back-rank 6 \
+  --temp-k 293 --bath-bins 64 --basis bargmann --degree 4 --arm-rank 4 --back-rank 6 \
   --dt 4 --t1 16 --t3 16 --t2-list 0,4,8,12,16 --out output/lh2/cup-control.npz
 python -m benchmarks.lh2_2des.run --mode bath --temp-k 293 --bath-bins 2048 \
   --t1 7800 --dt 4 --out output/lh2/bath-293-2048.npz
@@ -123,7 +123,7 @@ temp=293
 draw=0
 dir="output/lh2/keil-$temp"
 bins=2048
-base=(--preset cupellini --temp-k "$temp" --draw "$draw" --basis wh --bath-bins "$bins"
+base=(--preset cupellini --temp-k "$temp" --draw "$draw" --basis bargmann --bath-bins "$bins"
       --dt 2 --degree 6 --arm-rank 8 --back-rank 12 --observability full)
 python -m benchmarks.lh2_2des.run "${base[@]}" --mode linear --t1 1200 --out "$dir/linear-$draw.npz"
 

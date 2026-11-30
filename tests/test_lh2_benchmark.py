@@ -31,12 +31,13 @@ def test_lh2_runner_uses_requested_modes_and_public_solver(tmp_path, monkeypatch
 
     out = tmp_path / 'response.npz'
     monkeypatch.setattr(sys, 'argv', ['lh2', '--preset', 'legacy_50', '--out', str(out), '--t1', '0', '--t3', '0',
-                        '--t2-list', '0', '--degree', '2', '--basis', 'wh', '--metric', 'plain',
-                        '--dual-iters', '0'])
+                        '--t2-list', '0', '--degree', '2', '--metric', 'plain'])
     run.main()
     with np.load(out) as result:
         meta = json.loads(str(result['meta']))
-        assert (meta['observability'], meta['basis'], meta['bath_diag']['n_vib']) == ('trace_only', 'wh', 50)
+        assert (meta['observability'], meta['basis'], meta['bath_diag']['n_vib']) == ('trace_only', 'bargmann', 50)
+        assert meta['solver_settings']['dual_iters'] == 1
+        assert meta['guide']['passes'] == []
         _, dipoles, _ = models.load_1nkz_geometry()
         mu = dipoles @ run.spectroscopy.DODECAHEDRON_POLARIZATIONS[0]
         np.testing.assert_allclose(result['R1'].item(), (mu @ mu)**2)

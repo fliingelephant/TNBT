@@ -6,6 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.jax_checks import finish_dispatch
 from tnbt import bt
 from tnbt.tn import comb
 
@@ -199,7 +200,7 @@ def test_invalid_weights_raise_under_jit_and_vmap_including_lossless_cuts():
         mapped = jax.jit(jax.vmap(kernel))
         jax.block_until_ready(mapped(sensors))
         with pytest.raises((FloatingPointError, jax.errors.JaxRuntimeError), match='Nonfinite observability'):
-            jax.block_until_ready(mapped(sensors.at[1, 0, 0].set(jnp.nan)))
+            finish_dispatch(mapped, sensors.at[1, 0, 0].set(jnp.nan))
 
 
 def test_failing_fitted_guide_is_rejected_at_construction():
@@ -213,7 +214,7 @@ def test_failing_fitted_guide_is_rejected_at_construction():
     mapped = jax.jit(jax.vmap(fit))
     jax.block_until_ready(mapped(jnp.array([1., 0.])))
     with pytest.raises((FloatingPointError, jax.errors.JaxRuntimeError), match='Nonfinite observability'):
-        jax.block_until_ready(mapped(jnp.array([1., jnp.inf])))
+        finish_dispatch(mapped, jnp.array([1., jnp.inf]))
 
 
 def test_full_weighted_cut_preserves_independent_columns_at_their_own_scales():
@@ -234,7 +235,7 @@ def test_overflow_in_new_measured_action_cannot_become_a_valid_null_weight():
     assert not (np.isfinite(left[1]).all() and np.isfinite(rows[1]).all())
     public = jax.jit(jax.vmap(lambda w: bt.cut(matrix, 1, weight=w, active=True)))
     with pytest.raises((FloatingPointError, jax.errors.JaxRuntimeError), match='Nonfinite weighted cut factor'):
-        jax.block_until_ready(public(weights))
+        finish_dispatch(public, weights)
 
 
 def test_prebuilt_guide_is_checked_on_evolution_entry():

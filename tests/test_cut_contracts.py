@@ -4,6 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.jax_checks import finish_dispatch
 from tnbt import LocalMetric, bath, bt, solve, solve_manybody
 from tnbt.tn import comb_1ex, comb_multi, comb_pauli
 from tnbt.tn.arm import bundle_overlap
@@ -88,7 +89,7 @@ def test_compiled_infeasible_constraints_fail_at_public_cut():
     def truncate(m, exact):
         return bt.cut(m, cap=1, exact=exact)
     with pytest.raises((ValueError, jax.errors.JaxRuntimeError), match='independent exact constraints'):
-        jax.block_until_ready(jax.jit(truncate)(jnp.eye(3), jnp.eye(3)[:2]))
+        finish_dispatch(jax.jit(truncate), jnp.eye(3), jnp.eye(3)[:2])
 
 
 def test_weighted_cut_at_a_three_branch_center():

@@ -48,3 +48,13 @@ python -m benchmarks.qd_superradiance.run --n-sites 8 --gamma-inv-ps 500 --t-max
 ```
 
 These examples sample the full scoring horizon. A shorter pilot can reduce cost. Compare it against the full-horizon guide at matched rank and refine the sampling on held-out intensity and occupation values. The separate controls are `--no-phonons` for the Dicke ladder and `--gamma 1` for the Hilbert–Schmidt electronic norm. Use `--gamma-inv-ps 5` or `50` with `--dt-ps 0.01` for the inset. The NPZ stores `times_ps`, trace, site occupations, total excitation, the dimensionless collective strength and the jump intensity in ps⁻¹. Metadata includes quadrature checks, common reference coverage, signed interval scores and the peak in the actual observation window. A partial checkpoint sets `complete` to false.
+
+## Many-body JAX CCTEMPO
+
+Our JAX temporal comb uses the full many-emitter electronic ladder. Pass time in fs. The following configuration specifies a 50 ps lifetime, a 0.25 ps integration step, 4.5 ps of temporal memory and 0.5 ps readout intervals. Memory convergence is measured separately.
+
+```bash
+python -m benchmarks.cctempo qd --n-sites 12 --lifetime-ps 50 --duration-fs 44500 --step-fs 250 --output-step-fs 500 --memory-lags 18 --arm-rank 8 --back-rank 16 --observability full --save output/qd/temporal.npz
+```
+
+Use the same forward parameters for all three truncation policies. The trajectory contains every site occupation, their sum, and the direct jump intensity. Compute the signed interval emission from differences of the summed occupation. Use the exact Dicke peak for normalization. The sibling JSON records processor details, warm wall time and separate setup, guide and evolution FLOPs.

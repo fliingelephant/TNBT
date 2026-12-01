@@ -73,9 +73,9 @@ def exact_gaas_bcf(t_ps, temp_k=4.0, params=GAAS_PARAMS, w_max_rad_ps=25.0, n_qu
     return _bath_response(times, w, j_gaas_rad_ps(w, params) * dw, temp_k)
 
 
-def discretize_gaas_midpoint(t_max_ps, temp_k=4.0, w_max_rad_ps=10.5, margin_ps=8.0,
-                             params=GAAS_PARAMS, *, n_modes=None):
-    """Positive independent thermal modes plus checks over the entire requested window."""
+def gaas_midpoint_bath(t_max_ps, temp_k=4.0, w_max_rad_ps=10.5, margin_ps=8.0,
+                       params=GAAS_PARAMS, *, n_modes=None):
+    """Positive thermal oscillator grid for the specified observation window."""
     if n_modes is None:
         n_modes = max(16, math.ceil((t_max_ps + margin_ps) * w_max_rad_ps / (2 * np.pi)))
     if n_modes < 1 or w_max_rad_ps <= 0 or temp_k < 0 or t_max_ps <= 0:
@@ -84,7 +84,17 @@ def discretize_gaas_midpoint(t_max_ps, temp_k=4.0, w_max_rad_ps=10.5, margin_ps=
     w = (np.arange(n_modes) + .5) * dw
     weights = j_gaas_rad_ps(w, params) * dw
     freq = w / (_PS_TO_FS * CM_TO_RAD_FS)
-    bath = dict(freq=freq, rate=np.zeros(n_modes), hr=weights / w**2, temp=np.full_like(freq, temp_k))
+    return dict(freq=freq, rate=np.zeros(n_modes), hr=weights / w**2, temp=np.full_like(freq, temp_k))
+
+
+def discretize_gaas_midpoint(t_max_ps, temp_k=4.0, w_max_rad_ps=10.5, margin_ps=8.0,
+                             params=GAAS_PARAMS, *, n_modes=None):
+    """Build the positive oscillator grid and verify its response against the continuum."""
+    bath = gaas_midpoint_bath(t_max_ps, temp_k, w_max_rad_ps, margin_ps, params, n_modes=n_modes)
+    n_modes = len(bath['freq'])
+    dw = w_max_rad_ps / n_modes
+    w = bath['freq'] * (_PS_TO_FS * CM_TO_RAD_FS)
+    weights = bath['hr'] * w**2
     # Sample the finite-band correlation at least twice per shortest period.
     ts = np.linspace(0., t_max_ps, max(2, math.ceil(t_max_ps * w_max_rad_ps / np.pi) + 1))
     ts = np.union1d(ts, [25.]) if t_max_ps >= 25. else ts

@@ -6,12 +6,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-/* Exact Golub-Van Loan FLOP conventions matching FMO/bench/flops.py:
+/* Leading dense-kernel FLOP estimates, in real arithmetic operations:
  *   real GEMM:    2 * m * n * k      | complex GEMM:    8 * m * n * k
  *   real GEMV:    2 * m * n          | complex GEMV:    8 * m * n
  *   real TRSM:    m^2 * n (L)        | complex TRSM:    4 * m^2 * n (L)
  *   real SVD:     6*hi*lo^2 + 20*lo^3| complex SVD:     4 * real
- *   real QR:      4*hi*lo^2 - 4/3*lo^3| complex QR:     4 * real
+ *   real packed QR: 2*hi*lo^2 - 2/3*lo^3; forming explicit Q is billed separately
  *   real LU:      hi*lo^2 - lo^3/3   | complex LU:      4 * real
  *   real EIGH:    9 * n^3            | complex EIGH:    4 * real
  */
@@ -31,6 +31,16 @@ static inline void add_u64(_Atomic uint64_t *dst, double val) {
     if (val > 0.0) {
         atomic_fetch_add_explicit(dst, (uint64_t)(val + 0.5), memory_order_relaxed);
     }
+}
+
+static double qr_factor_work(lapack_int m, lapack_int n) {
+    double k = m < n ? m : n;
+    return 2.0 * m * n * k - (2.0 / 3.0) * k * k * k;
+}
+
+/* Form the leading n columns of Q from k reflectors in an m-by-n panel. */
+static double qr_frame_work(double m, double n, double k) {
+    return 4.0 * k * (m * n - 0.5 * (m + n) * k + k * k / 3.0);
 }
 
 void zgemm_direct(const char *transa, const char *transb,
@@ -164,8 +174,7 @@ lapack_int LAPACKE_zgeqp3(int layout, lapack_int m, lapack_int n,
                                lapack_int*, lapack_complex_double*);
     static fn_t real_fn = NULL;
     if (!real_fn) real_fn = (fn_t)dlsym(RTLD_NEXT, "LAPACKE_zgeqp3");
-    double hi = (double)(m > n ? m : n), lo = (double)(m < n ? m : n);
-    add_u64(&g_qr_flops, 4.0 * (4.0 * hi * lo * lo - (4.0 / 3.0) * lo * lo * lo));
+    add_u64(&g_qr_flops, 4.0 * qr_factor_work(m, n));
     atomic_fetch_add_explicit(&g_n_qr, 1, memory_order_relaxed);
     return real_fn(layout, m, n, a, lda, jpvt, tau);
 }
@@ -175,8 +184,7 @@ lapack_int LAPACKE_dgeqp3(int layout, lapack_int m, lapack_int n,
     typedef lapack_int (*fn_t)(int, lapack_int, lapack_int, double*, lapack_int, lapack_int*, double*);
     static fn_t real_fn = NULL;
     if (!real_fn) real_fn = (fn_t)dlsym(RTLD_NEXT, "LAPACKE_dgeqp3");
-    double hi = (double)(m > n ? m : n), lo = (double)(m < n ? m : n);
-    add_u64(&g_qr_flops, 4.0 * hi * lo * lo - (4.0 / 3.0) * lo * lo * lo);
+    add_u64(&g_qr_flops, qr_factor_work(m, n));
     atomic_fetch_add_explicit(&g_n_qr, 1, memory_order_relaxed);
     return real_fn(layout, m, n, a, lda, jpvt, tau);
 }
@@ -187,10 +195,35 @@ lapack_int LAPACKE_zgeqrf(int layout, lapack_int m, lapack_int n,
                                lapack_complex_double*);
     static fn_t real_fn = NULL;
     if (!real_fn) real_fn = (fn_t)dlsym(RTLD_NEXT, "LAPACKE_zgeqrf");
-    double hi = (double)(m > n ? m : n), lo = (double)(m < n ? m : n);
-    add_u64(&g_qr_flops, 4.0 * (4.0 * hi * lo * lo - (4.0 / 3.0) * lo * lo * lo));
+    add_u64(&g_qr_flops, 4.0 * qr_factor_work(m, n));
     atomic_fetch_add_explicit(&g_n_qr, 1, memory_order_relaxed);
     return real_fn(layout, m, n, a, lda, tau);
+}
+
+lapack_int LAPACKE_dgeqrf(int layout, lapack_int m, lapack_int n, double *a, lapack_int lda, double *tau) {
+    static __typeof__(&LAPACKE_dgeqrf) real_fn;
+    if (!real_fn) real_fn = dlsym(RTLD_NEXT, "LAPACKE_dgeqrf");
+    add_u64(&g_qr_flops, qr_factor_work(m, n));
+    atomic_fetch_add_explicit(&g_n_qr, 1, memory_order_relaxed);
+    return real_fn(layout, m, n, a, lda, tau);
+}
+
+lapack_int LAPACKE_zungqr(int layout, lapack_int m, lapack_int n, lapack_int k,
+                          lapack_complex_double *a, lapack_int lda, const lapack_complex_double *tau) {
+    static __typeof__(&LAPACKE_zungqr) real_fn;
+    if (!real_fn) real_fn = dlsym(RTLD_NEXT, "LAPACKE_zungqr");
+    add_u64(&g_qr_flops, 4.0 * qr_frame_work(m, n, k));
+    atomic_fetch_add_explicit(&g_n_qr, 1, memory_order_relaxed);
+    return real_fn(layout, m, n, k, a, lda, tau);
+}
+
+lapack_int LAPACKE_dorgqr(int layout, lapack_int m, lapack_int n, lapack_int k,
+                          double *a, lapack_int lda, const double *tau) {
+    static __typeof__(&LAPACKE_dorgqr) real_fn;
+    if (!real_fn) real_fn = dlsym(RTLD_NEXT, "LAPACKE_dorgqr");
+    add_u64(&g_qr_flops, qr_frame_work(m, n, k));
+    atomic_fetch_add_explicit(&g_n_qr, 1, memory_order_relaxed);
+    return real_fn(layout, m, n, k, a, lda, tau);
 }
 
 lapack_int LAPACKE_zgetrf(int layout, lapack_int m, lapack_int n,

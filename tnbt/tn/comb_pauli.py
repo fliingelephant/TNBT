@@ -939,7 +939,7 @@ def _backbone_left_factor_step(left_factor, site_core):
     terms, r_l, _ = left_factor.shape
     _, _, d_p, p_arm, b_r = site_core.shape
     moved = jnp.einsum('tab,tbpur->tapur', left_factor, site_core).reshape(terms, r_l * d_p * p_arm, b_r)
-    _, c_next = jax.vmap(bt.qr)(moved)
+    c_next = jax.vmap(bt.qr_r)(moved)
     return bt.unit_factors(c_next)
 
 

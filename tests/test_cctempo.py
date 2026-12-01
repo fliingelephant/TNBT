@@ -1,0 +1,89 @@
+"""CCTEMPO integration against a direct Feynman–Vernon sum on short histories."""
+from itertools import product
+
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from scipy.linalg import expm
+
+from tnbt import bath
+from tnbt.cctempo import CCTEMPO, SingleExcitation, Superradiance
+from tnbt.tn import temporal
+
+
+@pytest.mark.parametrize('manybody', [False, True])
+def test_temporal_backbones_against_history_sum(manybody):
+    dt, steps, memory = 8., 3, 1
+    spec = dict(freq=[43.], rate=[4.], hr=[.4], temp=[77.])
+    if manybody:
+        rate = .018
+        sm = np.array([[0., 0.], [1., 0.]])
+        jump = np.kron(sm, np.eye(2)) + np.kron(np.eye(2), sm)
+        square = jump.T @ jump
+        generator = rate * (np.kron(jump, jump) -
+                            .5 * (np.kron(square, np.eye(4)) + np.kron(np.eye(4), square.T)))
+        detuning = np.array([.011, -.004])
+        occupation = 1 - np.array(list(product((0, 1), repeat=2)))
+        h = np.diag(occupation @ detuning)
+        generator = generator - 1j * (np.kron(h, np.eye(4)) - np.kron(np.eye(4), h))
+        half = expm(generator * dt / 2)
+        rho = np.diag([1., 0., 0., 0.])
+        system = Superradiance(2, rate, detuning, channel_tolerance=1e-12)
+    else:
+        h = np.array([[0., -92.], [-92., 115.]])
+        psi = np.array([1., .45j])
+        rho = np.outer(psi, psi.conj()) / np.vdot(psi, psi)
+        u = expm(-1j * h * bath.CM_TO_RAD_FS * dt / 2)
+        half = np.kron(u, u.conj())
+        occupation = np.eye(2)
+        system = SingleExcitation(h, rho)
+
+    # A system path fixes the independent bath force on each site for each time bin.
+    n = len(rho)
+    indices = np.arange(n*n)
+    ket, bra = occupation[indices // n], occupation[indices % n]
+    eta = np.asarray(temporal.influence_coefficients(spec, dt, memory))
+    full, first = half @ half, half @ rho.ravel()
+    expected = [rho]
+    for count in range(1, steps + 1):
+        paths = np.asarray(list(product(indices, repeat=count)))
+        amplitude = first[paths[:, 0]].astype(complex)
+        for t in range(count):
+            qt = paths[:, t]
+            if t:
+                amplitude *= full[qt, paths[:, t-1]]
+            for past in range(max(0, t-memory), t+1):
+                k, coeff = paths[:, past], eta[t-past]
+                force = coeff * ket[k] - coeff.conj() * bra[k]
+                amplitude *= np.exp(-np.sum((ket[qt] - bra[qt]) * force, axis=1))
+        total = np.zeros(n*n, complex)
+        np.add.at(total, paths[:, -1], amplitude)
+        expected.append((half @ total).reshape(n, n))
+
+    experiment = CCTEMPO(system, spec, step_fs=dt, t_max_fs=dt*steps, memory_lags=memory)
+    for policy in ('none', 'trace_only', 'full'):
+        guide = (experiment.observability(shadows=2, dual_arm_rank=3, dual_back_rank=8,
+                                          bundle_rank=4, backbone_bundle_rank=8)
+                 if policy == 'full' else None)
+        ts, result = experiment.evolve(arm_rank=3, back_rank=12, observability=policy, guide=guide)
+        np.testing.assert_array_equal(ts, np.arange(steps+1)*dt)
+        if manybody:
+            trace, pops, nex, strength = result
+            diagonal = np.asarray(expected).diagonal(axis1=1, axis2=2).real
+            np.testing.assert_allclose(pops, diagonal @ occupation, atol=3e-11)
+            np.testing.assert_allclose(strength, np.einsum('tij,ji->t', expected, square), atol=3e-11)
+            np.testing.assert_allclose(nex, pops.sum(axis=1), atol=1e-12)
+        else:
+            np.testing.assert_allclose(result, expected, atol=3e-11)
+
+
+def test_full_memory_and_scoring_grid_are_independent():
+    system = SingleExcitation(jnp.zeros((1, 1)), jnp.ones((1, 1)))
+    experiment = CCTEMPO(system, dict(freq=[50.], rate=[0.], hr=[.1], temp=[4.]),
+                         step_fs=4., t_max_fs=24.)
+    assert experiment.memory == 5
+    with pytest.raises(ValueError, match='memory'):
+        experiment.observability(max_lags=4)
+    ts, rho = experiment.evolve(arm_rank=2, back_rank=2, dt_out_fs=8.)
+    np.testing.assert_array_equal(ts, [0., 8., 16., 24.])
+    np.testing.assert_allclose(rho, 1., atol=1e-12)

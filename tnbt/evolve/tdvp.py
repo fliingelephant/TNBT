@@ -141,8 +141,7 @@ def arnoldi_expm(matvec, x0, dt, krylov_dim=10, *, conserve=False):
 
 def right_hop_factor(rmat):
     """Exact square-root factor `F_R` with `F_R F_R^H == rmat @ rmat^H` via QR."""
-    _, r_tri = bt.qr(rmat.conj().T)
-    return r_tri.conj().T
+    return bt.qr_r(rmat.conj().T).conj().T
 
 
 @partial(jax.jit, static_argnames=('columns', 'rank', 'dtype'))
@@ -171,20 +170,30 @@ def orthogonal_expand(q_l, cand, k_add, sample, *, cand_r=None):
     if columns == 0 or k_add == 0:
         return jnp.zeros((q_l.shape[0], k_add), dtype=q_l.dtype)
     dtype = jnp.result_type(q_l, cand)
-    projected = cand - q_l @ (q_l.conj().T @ cand)
-    projected -= q_l @ (q_l.conj().T @ projected)
     extent = max(*q_l.shape, *cand.shape, columns)
     threshold = (extent * jnp.finfo(dtype).eps) * bt.unit_norm(cand.ravel())[1]
     if cand_r is not None:
         threshold *= bt.unit_norm(cand_r.ravel())[1]
     sketch_size = min(columns, k_add + _CBE_OVERSAMPLE)
+    # For P = I - Q Qᴴ, P² C Ω and Uᴴ P² C can apply P on either
+    # side. Project the two sketches when their combined width is cheaper.
+    narrow = columns > sketch_size and 2 * sketch_size < cand.shape[1]
+    frame, small = None, cand
+    if not narrow:
+        for _ in range(2):
+            small -= q_l @ (q_l.conj().T @ small)
     if columns > sketch_size:
         probe = sample((columns, sketch_size), dtype)
-        sketch = projected @ (probe if cand_r is None else cand_r @ probe)
+        sketch = small @ (probe if cand_r is None else cand_r @ probe)
+        if narrow:
+            for _ in range(2):
+                sketch -= q_l @ (q_l.conj().T @ sketch)
         frame, _ = bt.qr(sketch)
-        small = frame.conj().T @ projected
-    else:
-        frame, small = None, projected
+        dual = frame.conj().T
+        if narrow:
+            for _ in range(2):
+                dual -= (dual @ q_l) @ q_l.conj().T
+        small = dual @ small
     if cand_r is not None:
         small = small @ cand_r
     count = min(k_add, *small.shape)

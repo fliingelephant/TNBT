@@ -1,10 +1,13 @@
 """Run metadata, atomic checkpoints and finite pilot grids for benchmark entry points."""
 from collections import Counter
 from contextlib import contextmanager, nullcontext
-from functools import lru_cache
+from functools import lru_cache, partial
+import hashlib
+import json
 import math
 import os
 from pathlib import Path
+import platform
 import subprocess
 from tempfile import NamedTemporaryFile
 import time
@@ -25,19 +28,70 @@ def save_npz(path, **arrays):
             Path(tmp.name).unlink(missing_ok=True)
 
 
-def provenance():
+@lru_cache(maxsize=1)
+def cpu_resources():
+    """Record the hardware and CPU affinity of the process doing the numerical work."""
+    affinity = sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None
+    assigned = os.environ.get('SLURM_CPUS_PER_TASK')
+    if platform.system() == 'Darwin':
+        model = subprocess.check_output(['sysctl', '-n', 'machdep.cpu.brand_string'], text=True).strip()
+        physical = int(subprocess.check_output(['sysctl', '-n', 'hw.physicalcpu'], text=True))
+    elif Path('/proc/cpuinfo').is_file():
+        processors = [dict(line.split(':', 1) for line in block.splitlines() if ':' in line)
+                      for block in Path('/proc/cpuinfo').read_text().strip().split('\n\n')]
+        processors = [{k.strip(): v.strip() for k, v in cpu.items()} for cpu in processors]
+        allowed = set(affinity) if affinity is not None else None
+        visible = [cpu for cpu in processors if allowed is None or int(cpu['processor']) in allowed]
+        model = visible[0].get('model name', platform.machine())
+        physical = (len({(cpu['physical id'], cpu['core id']) for cpu in visible})
+                    if all('core id' in cpu and 'physical id' in cpu for cpu in visible) else None)
+    else:
+        model, physical = platform.processor() or platform.machine(), None
+    logical = len(affinity) if affinity is not None else os.cpu_count()
+    return dict(cpu_model=model, cpu_count=physical if physical is not None else logical,
+                cpu_count_unit='physical cores' if physical is not None else 'logical CPUs',
+                logical_cpus=logical, allocated_cpus=int(assigned) if assigned else None, physical_cores=physical,
+                affinity=affinity, hostname=platform.node())
+
+
+def provenance(*sources):
     import tnbt
 
     root = Path(tnbt.__file__).resolve().parent.parent
     revision = os.environ.get('TNBT_REVISION')
-    if not revision and (root / '.git').exists():
+    state = {}
+    if sources and (root / '.git').exists():
+        git = ['git', '-C', str(root)]
+        head = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip()
+        if revision and revision != head:
+            state['declared_revision'] = revision
+        revision = head
+        paths = ['tnbt', 'benchmarks/runtime.py', *(str(Path(p).resolve().relative_to(root)) for p in sources)]
+        changes = subprocess.check_output([*git, 'status', '--porcelain=v1', '-z', '--no-renames',
+                                           '--untracked-files=all', '--', *paths])
+        if changes:
+            names = subprocess.check_output([*git, 'ls-files', '-z', '--cached', '--others',
+                                             '--exclude-standard', '--', *paths]).split(b'\0')
+            files = {}
+            for name in sorted(set(os.fsdecode(n) for n in names if n)):
+                if (root / name).is_file():
+                    with (root / name).open('rb') as stream:
+                        files[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
+            state.update(base_revision=head, source_state='modified worktree', source_files_sha256=files,
+                         changed_paths=[os.fsdecode(line[3:]) for line in changes.split(b'\0') if line],
+                         worktree_sha256=hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest())
+            revision = None
+        else:
+            state['source_state'] = 'clean worktree'
+    elif not revision and (root / '.git').exists():
         try:
             git = subprocess.run(['git', '-C', str(root), 'rev-parse', 'HEAD'], capture_output=True, text=True)
         except OSError:
             revision = None
         else:
             revision = git.stdout.strip() if git.returncode == 0 else None
-    return dict(solver_path=str(root / 'tnbt'), revision=revision or None,
+    return dict(**cpu_resources(), solver_path=str(root / 'tnbt'), revision=revision or None, **state,
+                job_id=os.environ.get('SLURM_JOB_ID'), source_tree=os.environ.get('TNBT_SOURCE_TREE'),
                 jax_version=jax.__version__, device=jax.devices()[0].device_kind)
 
 
@@ -103,7 +157,11 @@ def _program_costs(programs):
                 unknown += solve_cost[2]
             elif nested:
                 parts = [cost(j) for j in nested]
-                subtotal = max(parts) if name == 'cond' else tuple(map(sum, zip(*parts)))
+                if name == 'cond':
+                    priced = max(parts, key=lambda branch: (branch[0], branch[1]))
+                    subtotal = priced[0], priced[1], max(branch[2] for branch in parts)
+                else:
+                    subtotal = tuple(map(sum, zip(*parts)))
                 n = p['length'] if name == 'scan' else 1
                 flops += n * subtotal[0]
                 dots += n * subtotal[1]
@@ -146,11 +204,11 @@ def _program_costs(programs):
 
 
 @contextmanager
-def measure():
+def measure(*, count_flops=None):
     """Synchronized elapsed time. TNBT_COUNT_FLOPS=1 enables arithmetic estimates."""
     from jax.extend import core
     result = {}
-    counting = os.environ.get('TNBT_COUNT_FLOPS') == '1'
+    counting = (os.environ.get('TNBT_COUNT_FLOPS') == '1') if count_flops is None else count_flops
     with core.take_current_trace() if counting else nullcontext() as parent:
         meter = _DispatchCost(parent) if counting else None
         with core.set_current_trace(meter) if counting else nullcontext():
@@ -165,3 +223,38 @@ def measure():
             result.update(cost_model='JAX contractions and dense decompositions', flops_estimate=work,
                           contraction_flops=dots, opaque_regions=int(unknown),
                           unattributed_calls=dict(meter.other), priced_dispatches=sum(meter.programs.values()))
+
+
+def warm_benchmark(run):
+    """Run a checkpoint-capable warm-up, time an uninstrumented replay, and count a separate replay.
+
+    run(checkpoints, phase) returns numerical outputs, solver metadata and named phase measurements.
+    Each phase must synchronize the arrays it produces before leaving its measurement context.
+    """
+    unmetered = partial(measure, count_flops=False)
+    jax.block_until_ready(run(True, unmetered)[0])
+    compiled = Counter()
+    def record(event, seconds, **_):
+        if event.startswith('/jax/core/compile/'):
+            compiled[event.rsplit('/', 1)[-1]] += 1
+    jax.monitoring.register_event_duration_secs_listener(record)
+    try:
+        start = time.perf_counter()
+        arrays, info, warm = run(False, unmetered)
+        jax.block_until_ready(arrays)
+        seconds = time.perf_counter() - start
+    finally:
+        jax.monitoring.unregister_event_duration_listener(record)
+    if compiled:
+        raise RuntimeError(f'Warm benchmark incurred JIT work: {dict(compiled)}.')
+    counted, _, costs = run(False, partial(measure, count_flops=True))
+    jax.tree.map(lambda a, b: np.testing.assert_allclose(a, b, rtol=1e-11, atol=2e-12), arrays, counted)
+    opaque = sum(c['opaque_regions'] for c in costs.values())
+    if opaque:
+        raise RuntimeError(f'The run contains {opaque} opaque cost regions.')
+    for name, cost in costs.items():
+        cost['wall_s'] = warm[name]['wall_s']
+    return arrays, info, dict(warm_wall_s=seconds, warm_by_phase_s={k: v['wall_s'] for k, v in warm.items()},
+                              jit_in_warm_s=0., flops=sum(c['flops_estimate'] for c in costs.values()),
+                              costs=costs, opaque_regions=opaque,
+                              cost_scope='Numerical solver from supplied physical inputs. Setup, guide, evolution and readout.')

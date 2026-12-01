@@ -120,6 +120,14 @@ def qr(matrix):
     return _householder_qr(matrix)
 
 
+def qr_r(matrix):
+    """Triangular QR factor without forming the orthogonal factor."""
+    if jax.default_backend() == 'cpu':
+        raw, _ = jnp.linalg.qr(matrix, mode='raw')
+        return jnp.triu(raw.T[:min(matrix.shape)])
+    return _householder_qr(matrix, 0)[1]
+
+
 def svd_right(matrix, cap=math.inf):
     """Right-orthonormal rank-capped factorization using rectangular SVD."""
     rows, columns = matrix.shape
@@ -184,8 +192,7 @@ def _weighted_frame(active, weight, kept, action_tol=None):
 
     def _with_null(_):
         if active.shape[1] > active.shape[0]:
-            _, r_t = qr(active.T.conj())
-            r_mat = r_t.T.conj()
+            r_mat = qr_r(active.T.conj()).T.conj()
         else:
             r_mat = active
         u_act = jnp.where(obs_mask[None, :], u_obs, 0.0)
@@ -723,16 +730,24 @@ def _thin_right_svd(x_mat, rank):
         rows = rank
     reduce = small_cuda or (backend == 'cpu' and max(rows, cols) > 2 * min(rows, cols))
     alg = lax.linalg.SvdAlgorithm.QR if backend == 'cpu' else None
-    lift = None
+    lift = packed = None
     if reduce and rows > cols:
-        _, x_mat = qr(x_mat)
+        x_mat = qr_r(x_mat)
     elif reduce:
         adjoint = x_mat.conj().T
-        lift, r = _householder_qr(adjoint, rank) if rows < rank else qr(adjoint)
+        if backend == 'cpu' and rank < rows:
+            raw, taus = jnp.linalg.qr(adjoint, mode='raw')
+            packed = raw.T
+            r = jnp.triu(packed[:rows])
+        else:
+            lift, r = _householder_qr(adjoint, rank) if rows < rank else qr(adjoint)
         x_mat = r.conj().T
     _, sv, vh = lax.linalg.svd(x_mat, full_matrices=False, algorithm=alg)
     right = vh[:rank]
-    if lift is not None:
+    if packed is not None:
+        subspace = jnp.pad(right.conj().T, ((0, cols - rows), (0, 0)))
+        right = lax.linalg.ormqr(packed, taus, subspace).conj().T
+    elif lift is not None:
         right = right @ lift[:, :rows].conj().T
         if rows < rank:
             right = jnp.concatenate((right, lift[:, rows:].conj().T))
@@ -764,7 +779,7 @@ def sketch_basis(tails, left_gram, cap, *, key=None, test=None, exact=None,
     if cols <= cap:
         basis, overlap = jnp.eye(cols, dtype=tails.dtype), tails
         if return_head:
-            _, head = qr(x_mat)
+            head = qr_r(x_mat)
     else:
         width = _sketch_width(rows, cols, rank, exact)
         if width:
@@ -814,13 +829,13 @@ def _fit_chain(chains, boundary, probes, cap, exact, from_gram):
     if packed and factors.shape[1] != bond:
         # Represent a rectangular boundary as a square factor for the static scan.
         if factors.shape[1] > bond:
-            _, factors = jax.vmap(qr)(factors)
+            factors = jax.vmap(qr_r)(factors)
         else:
             factors = jnp.pad(factors, ((0, 0), (0, bond - factors.shape[1]), (0, 0)))
 
     def left_step(factor, core):
         moved = jnp.einsum('tab,tbps->taps', factor, core).reshape(terms, -1, core.shape[-1])
-        _, following = jax.vmap(qr)(moved)
+        following = jax.vmap(qr_r)(moved)
         return unit_factors(following), factor
 
     def right_step(overlap, data):

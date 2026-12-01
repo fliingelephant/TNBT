@@ -11,7 +11,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tnbt import bt
 from tnbt.observability import exact_constraint, quadrature
 from tnbt.solve import spectral_maps
 from tnbt.tn import comb, comb_1ex, comb_pauli, temporal, temporal_backbone
@@ -184,8 +183,7 @@ class CCTEMPO:
         vacuum = temporal.initial_tooth(self.memory, arm_cap, adjoint=True)
         depths = [min(self.memory, 1 << k.bit_length()) for k in range(horizon + 1)]
         prefix_maps = {d: tuple(m._replace(gates=m.gates[:d]) for m in self.maps) for d in set(depths)}
-        pre_roots = [[] for _ in range(self.n)]
-        pre_arms = [[] for _ in range(self.n)]
+        electronic_samples = []
         backend = comb_1ex if self.single else comb_pauli
 
         def sampled_state(roots, teeth):
@@ -218,22 +216,22 @@ class CCTEMPO:
                             # Immediately after the forward electronic operator the future
                             # covector is B†O. Reuse this actual stage of the dual trajectory.
                             measured, complete = sampled_state(roots, teeth)
-                            measured[0] = jax.tree.map(lambda x: x * np.sqrt(measure[lag]), measured[0])
-                            for s in range(self.n):
-                                pre_roots[s].append(measured[s])
-                                pre_arms[s].append(complete[s])
+                            grams = backend.root_grams(measured, arm_cap)
+                            electronic_samples.append(((measured, complete),
+                                                       grams if self.single else grams[0], measure[lag]))
                     if lag < horizon:
                         roots = self._electronic(roots, False, True, dual_back_rank, None)
 
         guide = comb.fit_samples(snapshots(), self.n, bundle_rank, fit_back, arm_bt=bool(self.memory),
                                  backbone_bt=self.n > 1, seed=seed)
-        if pre_roots[0]:
-            overlaps = [temporal.project_samples(jnp.stack(site), b) if b is not None else None
-                        for site, b in zip(pre_arms, guide['back_arm_bases'])]
-            guide['electronic_bundle'] = fit_back(pre_roots, overlaps)
-            bt.require_finite_weights(guide['electronic_bundle'])
-        else:
-            guide['electronic_bundle'] = guide['back_bundle']
+        # The temporal marginals of B†O and O differ: the bath acts jointly on
+        # the temporal and electronic legs. Each electronic measurement must
+        # be projected through the temporal basis learned at its own stage.
+        electronic = (comb.fit_samples(iter(electronic_samples), self.n, bundle_rank, fit_back,
+                                       arm_bt=False, backbone_bt=True, seed=seed)
+                      if electronic_samples else guide)
+        guide['electronic_bundle'] = electronic['back_bundle']
+        guide['electronic_arm_bases'] = electronic['back_arm_bases']
         guide['frame'] = self._guide_frame
         guide['lags'] = list(measure)
         guide['observables'] = len(targets)
@@ -255,8 +253,9 @@ class CCTEMPO:
         arm_rank = arm_rank if self.memory else 1
         roots = self._roots(self.initial, arm_rank, back_rank, exact)
         teeth = [temporal.initial_tooth(self.memory, arm_rank)] * self.n
-        transfers = comb.initial_overlaps(guide, teeth)
         electronic_bundle = guide['electronic_bundle'] if guide is not None else None
+        electronic_guide = (dict(back_bundle=electronic_bundle, back_arm_bases=guide['electronic_arm_bases'])
+                            if electronic_bundle is not None else None)
         maps, active_guide = self.maps, guide
         times, values = [], []
         for step in range(self.steps + 1):
@@ -269,13 +268,14 @@ class CCTEMPO:
                     if guide is not None:
                         bundles = [(temporal.restrict_future(b, depth, guide=True), h[:depth])
                                    for b, h in guide['bundles']]
-                        active_guide = dict(guide, bundles=bundles, back_arm_bases=[b for b, _ in bundles])
-                        transfers = comb.initial_overlaps(active_guide, teeth)
+                        active_guide = dict(guide, bundles=bundles)
+                        if electronic_bundle is not None:
+                            electronic_guide = dict(back_bundle=electronic_bundle, back_arm_bases=[
+                                temporal.restrict_future(b, depth, guide=True) for b in guide['electronic_arm_bases']])
+                transfers = comb.initial_overlaps(electronic_guide, teeth)
                 roots = self._electronic(roots, step == 1, False, back_rank, exact, electronic_bundle, transfers)
-                roots, teeth, overlap = self._bath(roots, teeth, maps, arm_rank, back_rank, exact, False,
-                                                   active_guide, remaining if remaining < depth else None)
-                if self.memory:
-                    transfers = overlap
+                roots, teeth, _ = self._bath(roots, teeth, maps, arm_rank, back_rank, exact, False,
+                                             active_guide, remaining if remaining < depth else None)
             if step % stride:
                 continue
             frame = [_trace_tooth(root, tooth) for root, tooth in zip(roots, teeth)]

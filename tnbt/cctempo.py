@@ -181,14 +181,9 @@ class CCTEMPO:
             raise ValueError('At least one nonzero observable is required.')
         measure = quadrature(range(horizon + 1), samples)
         arm_cap = dual_arm_rank if self.memory else 1
-        vacuum = temporal.initial_tooth(self.memory, arm_cap)
+        vacuum = temporal.initial_tooth(self.memory, arm_cap, adjoint=True)
         depths = [min(self.memory, 1 << k.bit_length()) for k in range(horizon + 1)]
-        unique = {}
-        for m in self.maps:
-            if id(m) not in unique:
-                unique[id(m)] = temporal.physical_maps(m)
-        physical = tuple(unique[id(m)] for m in self.maps)
-        prefix_maps = {d: tuple(m._replace(gates=m.gates[:d]) for m in physical) for d in set(depths)}
+        prefix_maps = {d: tuple(m._replace(gates=m.gates[:d]) for m in self.maps) for d in set(depths)}
         pre_roots = [[] for _ in range(self.n)]
         pre_arms = [[] for _ in range(self.n)]
         backend = comb_1ex if self.single else comb_pauli
@@ -239,12 +234,6 @@ class CCTEMPO:
             bt.require_finite_weights(guide['electronic_bundle'])
         else:
             guide['electronic_bundle'] = guide['back_bundle']
-        if guide['bundles'] is not None:
-            # All pilot contractions above pair physical samples with physical
-            # bases. Only the online forward degrees of freedom are anchored.
-            guide['bundles'] = [(temporal.anchored_covectors(b), h) for b, h in guide['bundles']]
-            if guide['back_arm_bases'] is not None:
-                guide['back_arm_bases'] = [b for b, _ in guide['bundles']]
         guide['frame'] = self._guide_frame
         guide['lags'] = list(measure)
         guide['observables'] = len(targets)
@@ -278,8 +267,10 @@ class CCTEMPO:
                     teeth = [temporal.restrict_future(a, depth) for a in teeth]
                     maps = tuple(m._replace(gates=m.gates[:depth]) for m in self.maps)
                     if guide is not None:
-                        active_guide = dict(guide, bundles=[
-                            (temporal.restrict_future(b, depth), h[:depth]) for b, h in guide['bundles']])
+                        bundles = [(temporal.restrict_future(b, depth, guide=True), h[:depth])
+                                   for b, h in guide['bundles']]
+                        active_guide = dict(guide, bundles=bundles, back_arm_bases=[b for b, _ in bundles])
+                        transfers = comb.initial_overlaps(active_guide, teeth)
                 roots = self._electronic(roots, step == 1, False, back_rank, exact, electronic_bundle, transfers)
                 roots, teeth, overlap = self._bath(roots, teeth, maps, arm_rank, back_rank, exact, False,
                                                    active_guide, remaining if remaining < depth else None)
@@ -287,8 +278,7 @@ class CCTEMPO:
                     transfers = overlap
             if step % stride:
                 continue
-            frame = [jax.tree.map(lambda v: v[..., 0, :], root) if exact is not None else
-                     _trace_tooth(root, tooth) for root, tooth in zip(roots, teeth)]
+            frame = [_trace_tooth(root, tooth) for root, tooth in zip(roots, teeth)]
             if self.single:
                 value = comb_1ex.observe(frame, self.half) if step else comb_1ex.contract_matrix(frame)
             else:

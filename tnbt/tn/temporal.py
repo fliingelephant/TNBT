@@ -1,10 +1,10 @@
 """CCTEMPO influence teeth for a diagonal two-level occupation coupling.
 
-Each tooth stores the bath response as a function of the next L possible
-ket-minus-bra occupations. Its three anchored coordinates evaluate that
-function at differences 0, −1 and +1. Both the empty history and the
-physical trace use e₀. The electronic backbone supplies one root matrix
-per local ket/bra branch and is independent of this representation.
+Each tooth stores the response on the three possible ket-minus-bra
+occupations in a real Hermitian basis. The forward Hilbert-space norm is
+the root-mean-square over histories. A constant response is the unit
+vector (1, √2, 0)/√3. Zero occupation difference evaluates it with √3 e₀.
+The discrete adjoint and the measured guide use the same physical axes.
 """
 from functools import partial
 from typing import NamedTuple
@@ -21,7 +21,6 @@ class TemporalMaps(NamedTuple):
     self_factor: jax.Array
     rows: jax.Array
     gates: jax.Array
-    seed: jax.Array | None = None
 
 
 @partial(jax.jit, static_argnames=('memory',))
@@ -50,82 +49,72 @@ def influence_coefficients(bath_spec, step_fs, memory):
 
 @jax.jit
 def influence_maps(eta):
-    """Return the exact local factors for q = 2 ket + bra, each occupation 0 or 1."""
+    """Physical readout rows and conditional operators for q = 2 ket + bra.
+
+    The three readout rows have unit norm. The constant response appended
+    at the tip has norm √3. Their common forward normalization cancels
+    in the one-bin operator and in its discrete adjoint.
+    """
     eta = jnp.asarray(eta)
     ket, bra = jnp.arange(4) // 2, jnp.arange(4) % 2
     difference = ket - bra
     root2 = jnp.sqrt(jnp.asarray(2., dtype=eta.real.dtype))
-    rows = jnp.stack((jnp.ones(4, eta.real.dtype), root2 * jnp.abs(difference),
-                      -1j * root2 * difference), axis=-1)
+    rows = jnp.stack(((difference == 0).astype(eta.real.dtype), jnp.abs(difference) / root2,
+                      -1j * difference / root2), axis=-1)
     self_factor = jnp.exp(-difference * (eta[0] * ket - eta[0].conj() * bra))
 
-    # In the three evaluation coordinates, a history branch multiplies the
-    # future samples by 1, exp(h), exp(-h). Transform once to anchored form.
+    # The even/odd block is the unitary transform of diag(exp(h), exp(-h)).
     h = eta[1:, None] * ket - eta[1:, None].conj() * bra
     even = 2 * jnp.sinh(h / 2) ** 2
     odd = 1j * jnp.sinh(h)
     zero = jnp.zeros_like(h)
     gates = jnp.stack((jnp.stack((jnp.ones_like(h), zero, zero), axis=-1),
-                       jnp.stack((even / root2, 1 + even, odd), axis=-1),
-                       jnp.stack((-odd / root2, -odd, 1 + even), axis=-1)), axis=-2)
+                       jnp.stack((zero, 1 + even, odd), axis=-1),
+                       jnp.stack((zero, -odd, 1 + even), axis=-1)), axis=-2)
     return TemporalMaps(self_factor, rows, gates)
 
 
-@jax.jit
-def physical_maps(maps):
-    """Write the same conditional forward operator in orthonormal history coordinates g.
-
-    g = T c = (c₀, √2 c₀ + 2 c₁, 2 c₂). In these coordinates the three
-    history evaluations are orthonormal, the trace covector is e₀, and the
-    constant response is T e₀. The formulas are r T⁻¹ and T G T⁻¹.
-    """
-    rows = (maps.rows / 2).at[:, 0].set(jnp.array([1, 0, 0, 1]))
-    gates = maps.gates.at[:, :, 1:, 0].set(0)
-    seed = jnp.array([1, 2**.5, 0], dtype=maps.rows.real.dtype)
-    return TemporalMaps(maps.self_factor, rows, gates, seed)
-
-
-@jax.jit
-def anchored_covectors(cores):
-    """Pull each fitted physical covector back by T for pairing with an anchored forward tooth."""
-    constant, even, odd = jnp.moveaxis(cores, -2, 0)
-    return jnp.stack((constant + 2**.5 * even, 2 * even, 2 * odd), axis=-2)
-
-
-@partial(jax.jit, static_argnames=('memory', 'rank', 'dtype'))
-def initial_tooth(memory, rank, dtype=jnp.float64):
-    """A product of constant temporal responses, padded to fixed storage rank."""
-    return jnp.zeros((memory, rank, 3, rank), dtype=dtype).at[:, 0, 0, 0].set(1)
+@partial(jax.jit, static_argnames=('memory', 'rank', 'dtype', 'adjoint'))
+def initial_tooth(memory, rank, dtype=jnp.float64, *, adjoint=False):
+    """Unit product of constant forward responses or zero-difference dual readouts."""
+    seed = (1., 0., 0.) if adjoint else (1 / 3**.5, (2 / 3)**.5, 0.)
+    return jnp.zeros((memory, rank, 3, rank), dtype=dtype).at[:, 0, :, 0].set(jnp.array(seed, dtype))
 
 
 @jax.jit
 def closure(tooth):
     """Contract the actual physical trace through an arbitrary truncated tooth."""
     tip = jnp.eye(1, tooth.shape[-1], dtype=tooth.dtype)[0]
-    return lax.scan(lambda v, m: (m @ v, None), tip, tooth[:, :, 0, :], reverse=True)[0]
+    return lax.scan(lambda v, m: (3**.5 * (m @ v), None), tip, tooth[:, :, 0, :], reverse=True)[0]
 
 
 @jax.jit
 def project_samples(samples, basis):
-    """Exact sample-to-bundle overlaps, with sample amplitudes retained for fitting."""
+    """Project all samples onto a common basis up to one shared scale."""
     count, _, rank, _, _ = samples.shape
     tip = jnp.zeros((count, rank, basis.shape[-1]), dtype=samples.dtype).at[:, 0, 0].set(1)
     def contract(carry, pair):
         sample, core = pair
-        return jnp.einsum('tapb,tbk,cpk->tac', sample, carry, core.conj()), None
+        overlap = jnp.einsum('tapb,tbk,cpk->tac', sample, carry, core.conj())
+        # A common scalar preserves every sample's relative training amplitude.
+        return bt.unit_norm(overlap.ravel())[0].reshape(overlap.shape), None
     return lax.scan(contract, tip, (samples.swapaxes(0, 1), basis), reverse=True)[0]
 
 
-@partial(jax.jit, static_argnames=('depth',))
-def restrict_future(cores, depth):
-    """Keep at least one lag and evaluate its suffix at occupation difference zero.
-
-    The new last core carries the entire suffix contraction on tip column
-    zero. This holds for an unpinned tooth and for a fitted guide covector.
-    """
+@partial(jax.jit, static_argnames=('depth', 'guide'))
+def restrict_future(cores, depth, *, guide=False):
+    """Read a forward suffix at zero or pair a dual suffix with the unit constant response."""
     if depth == len(cores):
         return cores
-    tip = cores[depth - 1] @ closure(cores[depth:])
+    if guide:
+        edge = jnp.eye(1, cores.shape[-1], dtype=cores.dtype)[0]
+        def contract(v, core):
+            projected = (core[:, 0, :] + 2**.5 * core[:, 1, :]) @ v
+            return bt.unit_norm(projected)[0], None
+        suffix = lax.scan(contract, edge, cores[depth:], reverse=True)[0]
+    else:
+        suffix = closure(cores[depth:])
+    tip = cores[depth - 1] @ suffix
     return cores[:depth].at[-1].set(jnp.zeros_like(cores[depth - 1]).at[:, :, 0].set(tip))
 
 
@@ -159,11 +148,11 @@ def advance(centers, tooth, maps, *, charges, rank, pin_trace=False, adjoint=Fal
     if not length:
         return centers, tooth, None
     gates = maps.gates
+    constant = jnp.array([1., 2**.5, 0.], dtype=tooth.real.dtype)
     if remaining is not None:
-        # e₀ᵀ G[q] = e₀ᵀ for all branches. Keep the scalar physical response
-        # on each unused bin and remove its two unused coordinates.
-        keep = (jnp.arange(length) < remaining)[:, None] | (jnp.arange(3) == 0)
-        gates = jnp.where(keep[:, None, :, None], gates, 0)
+        # An unused bin has the constant response equal to the physical value at zero.
+        inactive = jnp.zeros((3, 3), dtype=gates.dtype).at[:, 0].set(constant)
+        gates = jnp.where((jnp.arange(length) < remaining)[:, None, None, None], gates, inactive)
 
     def apply_gates(carry, core, gs):
         blocks = []
@@ -174,7 +163,9 @@ def advance(centers, tooth, maps, *, charges, rank, pin_trace=False, adjoint=Fal
                 g = gs[q].real if hermitian and q != 1 else gs[q]
                 block = bt.contract('pd,adr->apr', g, block)
             elif remaining is not None:
-                block = jnp.where(gs[0].diagonal().real[None, :, None] != 0, block, 0)
+                projected = (jnp.zeros_like(block).at[:, 0, :].set(block[:, 0, :] + 2**.5 * block[:, 1, :])
+                             if adjoint else block[:, :1, :] * constant[None, :, None])
+                block = jnp.where(gs[0, 1, 1].real != 0, block, projected)
             blocks.append(block)
         return tuple(blocks)
 
@@ -190,7 +181,7 @@ def advance(centers, tooth, maps, *, charges, rank, pin_trace=False, adjoint=Fal
     def rightward(carry, data):
         return orthogonalize(apply_gates(carry, *data))
 
-    tip = gates[-1, :, :, 0] if maps.seed is None else gates[-1] @ maps.seed
+    tip = gates[-1] @ constant
     tail_response = tuple(tip[q] for q in charges)
     if hermitian:
         tail_response = tuple(v if q == 1 else v.real for v, q in zip(tail_response, charges))
@@ -216,27 +207,34 @@ def advance(centers, tooth, maps, *, charges, rank, pin_trace=False, adjoint=Fal
     tip_overlap = (None if bundle is None else
                    jnp.eye(bundle.shape[-1], 1, dtype=jnp.result_type(bundle, tooth)))
 
-    def split(branches, overlap, basis, weight_head):
+    def split(branches, overlap, trace_alive, basis, weight_head):
         right = branches[0].shape[-1]
         reading = None if basis is None else bt.contract('lpk,kr->lpr', basis, overlap)
         weight = None if reading is None else weight_head @ reading.reshape(reading.shape[0], -1)
         matrix, unpack = arm._branch_matrix(branches, charges, hermitian)
-        # The e₀ index is invariant under every constrained reverse cut.
-        # bt._cut is the checked public bt.cut kernel after guide validation.
-        left, frame = bt._cut(matrix, rank, exact='e0' if pin_trace else None,
-                              weight=weight, active=True)
+        if pin_trace:
+            # Every retained suffix trace is collinear with e₀. Preserve its
+            # action on the state while keeping all active rows isometric.
+            trace = jnp.reshape(trace_alive.astype(matrix.real.dtype), (1,))
+            left, frame, tau = bt._cut_anchored(matrix, trace, rank, weight=weight,
+                                                 active=True, trace_stride=matrix.shape[1])
+            trace_alive = tau != 0
+        else:
+            left, frame = bt._cut(matrix, rank, weight=weight, active=True)
         core = frame.reshape(frame.shape[0], 3, right)
-        overlap = None if reading is None else bt.contract('lpr,spr->ls', reading, core.conj())
+        if reading is not None:
+            overlap = bt.contract('lpr,spr->ls', reading, core.conj())
+            overlap = bt.unit_norm(overlap.ravel())[0].reshape(overlap.shape)
         padded = jnp.pad(core, ((0, rank-core.shape[0]), (0, 0), (0, rank-right)))
-        return (unpack(left), overlap), padded
+        return (unpack(left), overlap, trace_alive), padded
 
     def leftward(carry, data):
-        current, overlap = carry
+        current, overlap, trace_alive = carry
         blocks, basis, weight_head = data
         branches = tuple(v @ c for v, c in zip(blocks, current))
-        return split(branches, overlap, basis, weight_head)
+        return split(branches, overlap, trace_alive, basis, weight_head)
 
-    state, tip = split(last, tip_overlap, None if bundle is None else bundle[-1],
+    state, tip = split(last, tip_overlap, jnp.asarray(True) if pin_trace else None, None if bundle is None else bundle[-1],
                        None if heads is None else heads[-1])
     if length == 1:
         output = tip[None]
@@ -261,7 +259,7 @@ def advance(centers, tooth, maps, *, charges, rank, pin_trace=False, adjoint=Fal
         state, start = leftward(state, (head, None if bundle is None else bundle[0],
                                          None if heads is None else heads[0]))
         output = jnp.concatenate((start[None], *interior, jnp.stack(tail_cores[::-1])))
-    result, overlap = state
+    result, overlap, _ = state
     result = tuple(jnp.pad(c, ((0, 0), (0, rank-c.shape[-1]))) for c in result)
     if overlap is not None:
         overlap = jnp.pad(overlap, ((0, 0), (0, rank-overlap.shape[-1])))

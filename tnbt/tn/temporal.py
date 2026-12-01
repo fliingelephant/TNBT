@@ -21,6 +21,7 @@ class TemporalMaps(NamedTuple):
     self_factor: jax.Array
     rows: jax.Array
     gates: jax.Array
+    seed: jax.Array | None = None
 
 
 @partial(jax.jit, static_argnames=('memory',))
@@ -68,6 +69,27 @@ def influence_maps(eta):
                        jnp.stack((even / root2, 1 + even, odd), axis=-1),
                        jnp.stack((-odd / root2, -odd, 1 + even), axis=-1)), axis=-2)
     return TemporalMaps(self_factor, rows, gates)
+
+
+@jax.jit
+def physical_maps(maps):
+    """Write the same conditional forward operator in orthonormal history coordinates g.
+
+    g = T c = (c₀, √2 c₀ + 2 c₁, 2 c₂). In these coordinates the three
+    history evaluations are orthonormal, the trace covector is e₀, and the
+    constant response is T e₀. The formulas are r T⁻¹ and T G T⁻¹.
+    """
+    rows = (maps.rows / 2).at[:, 0].set(jnp.array([1, 0, 0, 1]))
+    gates = maps.gates.at[:, :, 1:, 0].set(0)
+    seed = jnp.array([1, 2**.5, 0], dtype=maps.rows.real.dtype)
+    return TemporalMaps(maps.self_factor, rows, gates, seed)
+
+
+@jax.jit
+def anchored_covectors(cores):
+    """Pull each fitted physical covector back by T for pairing with an anchored forward tooth."""
+    constant, even, odd = jnp.moveaxis(cores, -2, 0)
+    return jnp.stack((constant + 2**.5 * even, 2 * even, 2 * odd), axis=-2)
 
 
 @partial(jax.jit, static_argnames=('memory', 'rank', 'dtype'))
@@ -168,7 +190,8 @@ def advance(centers, tooth, maps, *, charges, rank, pin_trace=False, adjoint=Fal
     def rightward(carry, data):
         return orthogonalize(apply_gates(carry, *data))
 
-    tail_response = tuple(gates[-1, q, :, 0] for q in charges)
+    tip = gates[-1, :, :, 0] if maps.seed is None else gates[-1] @ maps.seed
+    tail_response = tuple(tip[q] for q in charges)
     if hermitian:
         tail_response = tuple(v if q == 1 else v.real for v, q in zip(tail_response, charges))
     if adjoint:

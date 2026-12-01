@@ -52,6 +52,28 @@ def test_discrete_adjoint_and_forward_against_paths(length):
                                        rtol=3e-13, atol=1e-11)
 
 
+def test_physical_guide_pairs_with_anchored_history():
+    length = 3
+    eta = np.array([.04-.10j, .03-.07j, .05+.04j, -.01+.02j])
+    physical = temporal.physical_maps(temporal.influence_maps(eta))
+    rows = np.asarray(physical.rows)[:3]
+    np.testing.assert_allclose(rows @ rows.conj().T, np.eye(3), atol=3e-16)
+    transform = np.array([[1, 0, 0], [np.sqrt(2), 2, 0], [0, 0, 2]])
+    tensor_transform = np.kron(np.kron(transform, transform), transform)
+    rng = np.random.default_rng(62)
+    tooth = rng.normal(size=(length, 2, 3, 2))
+    charges = (0, 1, 2, 3)
+    centers = tuple(rng.normal(size=(2, 2)) + 1j*rng.normal(size=(2, 2)) for _ in charges)
+    roots, updated, _ = temporal.advance(centers, tooth, physical, charges=charges,
+                                         rank=3**length, adjoint=True)
+    pulled = expanded(roots, temporal.anchored_covectors(updated))
+    for q, row, actual in zip(charges, expanded(centers, tooth), pulled):
+        forward = history_operator(eta, q)
+        # Row multiplication represents a column covector transposed.
+        expected = (row @ tensor_transform) @ forward.conj()
+        np.testing.assert_allclose(actual, expected, rtol=2e-13, atol=3e-12)
+
+
 def test_finite_memory_coherence_and_integrated_thermal_bath():
     dt = 4.
     raw = dict(freq=np.array([38., 185.]), rate=np.array([4., 32.]),

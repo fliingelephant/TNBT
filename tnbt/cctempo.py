@@ -152,7 +152,7 @@ class CCTEMPO:
     def observability(self, *, observables=None, shadows=2, seed=0, max_lags=None,
                       samples=16, dual_arm_rank=8, dual_back_rank=12,
                       bundle_rank=16, backbone_bundle_rank=16):
-        """Fit joint temporal and spatial guides in the dual of the declared anchored coordinates."""
+        """Fit temporal and spatial covectors in orthonormal physical history coordinates."""
         horizon = (self.memory or self.steps - 1) if max_lags is None else max_lags
         if not self.memory <= horizon <= self.steps or samples < 1 or (horizon and samples < 2):
             raise ValueError('Guide samples must include zero and reach every retained memory lag.')
@@ -183,7 +183,12 @@ class CCTEMPO:
         arm_cap = dual_arm_rank if self.memory else 1
         vacuum = temporal.initial_tooth(self.memory, arm_cap)
         depths = [min(self.memory, 1 << k.bit_length()) for k in range(horizon + 1)]
-        prefix_maps = {d: tuple(m._replace(gates=m.gates[:d]) for m in self.maps) for d in set(depths)}
+        unique = {}
+        for m in self.maps:
+            if id(m) not in unique:
+                unique[id(m)] = temporal.physical_maps(m)
+        physical = tuple(unique[id(m)] for m in self.maps)
+        prefix_maps = {d: tuple(m._replace(gates=m.gates[:d]) for m in physical) for d in set(depths)}
         pre_roots = [[] for _ in range(self.n)]
         pre_arms = [[] for _ in range(self.n)]
         backend = comb_1ex if self.single else comb_pauli
@@ -234,6 +239,12 @@ class CCTEMPO:
             bt.require_finite_weights(guide['electronic_bundle'])
         else:
             guide['electronic_bundle'] = guide['back_bundle']
+        if guide['bundles'] is not None:
+            # All pilot contractions above pair physical samples with physical
+            # bases. Only the online forward degrees of freedom are anchored.
+            guide['bundles'] = [(temporal.anchored_covectors(b), h) for b, h in guide['bundles']]
+            if guide['back_arm_bases'] is not None:
+                guide['back_arm_bases'] = [b for b, _ in guide['bundles']]
         guide['frame'] = self._guide_frame
         guide['lags'] = list(measure)
         guide['observables'] = len(targets)

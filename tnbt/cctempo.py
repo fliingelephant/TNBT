@@ -5,7 +5,6 @@ future influence factors per site. All ranks below include the protected
 direction. A single-excitation backbone applies its cap per charge sector.
 """
 from dataclasses import dataclass
-from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -32,7 +31,6 @@ class Superradiance:
     channel_tolerance: float = 1e-7
 
 
-@partial(jax.jit, static_argnames=('single', 'cap', 'pinned', 'adjoint'))
 def _advance_site(root, tooth, maps, guide, remaining, *, single, cap, pinned, adjoint):
     if single:
         factors, centers = comb_1ex.enter_arm(root)
@@ -46,6 +44,11 @@ def _advance_site(root, tooth, maps, guide, remaining, *, single, cap, pinned, a
     root = (comb_1ex.leave_arm(root, factors, centers) if single else
             comb_pauli.leave_arm((root.shape[0], root.shape[-1]), factors, centers))
     return root, tooth, transfer
+
+
+# The Pauli roots share a layout. Charge-packed roots share temporal centers
+# across different spatial layouts, so their three kernels dispatch separately.
+_advance_pauli_site = jax.jit(_advance_site, static_argnames=('single', 'cap', 'pinned', 'adjoint'))
 
 
 @jax.jit
@@ -114,9 +117,10 @@ class CCTEMPO:
             return roots, teeth, None
         roots, teeth = list(roots), list(teeth)
         transfers = []
+        advance = _advance_site if self.single else _advance_pauli_site
         for s in range(self.n):
             arm_guide = guide['bundles'][s] if guide is not None and self.memory else None
-            roots[s], teeth[s], overlap = _advance_site(
+            roots[s], teeth[s], overlap = advance(
                 roots[s], teeth[s], maps[s], arm_guide, remaining, single=self.single,
                 cap=arm_cap, pinned=exact is not None, adjoint=adjoint)
             transfers.append(overlap)

@@ -1,0 +1,241 @@
+import json
+import sys
+
+import numpy as np
+import pytest
+
+from benchmarks.lh2_2des import models, run
+
+
+def test_lh2_runner_uses_requested_modes_and_public_solver(tmp_path, monkeypatch):
+    def one_ohmic_pole(xi, wc, temp_k, **kwargs):
+        pole = dict(freq=np.array([200.]), rate=np.array([60.]), hr=np.array([.1]), temp=np.zeros(1))
+        return pole, dict(n_modes=1, lam_fit=20., lam_target=20.)
+
+    monkeypatch.setattr(models, 'fit_ohmic_cptp', one_ohmic_pole)
+    with monkeypatch.context() as missing:
+        missing.setattr(models, 'DATA_DIR', tmp_path)
+        with pytest.raises(FileNotFoundError):
+            models.build_lh2_bath(top_vib=1)
+        assert models.build_lh2_bath(top_vib=0)[2]['n_vib'] == 0
+    with pytest.raises(ValueError, match='50 modes'):
+        models.build_lh2_bath(top_vib=51)
+    table = np.loadtxt(models.DATA_DIR / 'legacy_50_modes.csv', delimiter=',', skiprows=1)
+    for count in (0, 3, 50):
+        baths, _, info = models.build_lh2_bath(top_vib=count)
+        indices = np.sort(np.argsort(-table.prod(axis=1))[:count])
+        assert info['n_vib'] == count
+        for b in (baths[0], baths[-1]):
+            np.testing.assert_array_equal(b['freq'][1:], table[indices, 0])
+            np.testing.assert_array_equal(b['hr'][1:], table[indices, 1])
+
+    out = tmp_path / 'response.npz'
+    monkeypatch.setattr(sys, 'argv', ['lh2', '--preset', 'legacy_50', '--out', str(out), '--t1', '0', '--t3', '0',
+                        '--t2-list', '0', '--degree', '2', '--metric', 'plain'])
+    run.main()
+    with np.load(out) as result:
+        meta = json.loads(str(result['meta']))
+        assert (meta['observability'], meta['basis'], meta['bath_diag']['n_vib']) == ('trace_only', 'bargmann', 50)
+        assert meta['solver_settings']['dual_iters'] == 1
+        assert meta['guide']['passes'] == []
+        _, dipoles, _ = models.load_1nkz_geometry()
+        mu = dipoles @ run.spectroscopy.DODECAHEDRON_POLARIZATIONS[0]
+        np.testing.assert_allclose(result['R1'].item(), (mu @ mu)**2)
+        np.testing.assert_allclose(result['R6'].item(), -2 * ((mu @ mu)**2 - sum(mu**4)))
+
+
+@pytest.mark.parametrize(
+    'temp,expected', [(293, [280.359034, 301.876402, 178.573297]), (80, [221.710802, 243.228170, 217.672118])]
+)
+def test_cupellini_draws_and_quadrature(temp, expected):
+    import csv
+
+    h, mu, arms, _, info = models.instance('cupellini', temp, '6', bins=57)
+    with (models.DATA_DIR / 'sites.csv').open() as f:
+        sites = list(csv.DictReader(f))
+    order = np.array(info['site_order'])
+    sigma = [float(s[f'sigma_{temp}_cm-1']) for s in sites]
+    shifts = np.random.default_rng(6).normal(0.0, sigma)
+    raw = np.loadtxt(models.DATA_DIR / f'H_vertical_{temp}K.csv', skiprows=1, delimiter=',')[:, 1:]
+    np.testing.assert_array_equal(h, (raw + np.diag(shifts))[np.ix_(order, order)])
+    np.testing.assert_array_equal(
+        mu, [[float(sites[i][f'dipole_{d}_source_units']) for d in 'xyz'] for i in order]
+    )
+    for a, lam in zip((arms[0], arms[2], arms[1]), expected):
+        np.testing.assert_allclose(a['freq'] @ a['hr'], lam, atol=1e-6)
+        np.testing.assert_array_equal(a['temp'], temp)
+
+
+def test_legacy_s06_frozen_poles_and_native_shifts():
+    h, _, arms, frame, meta = models.instance('legacy_50', 293, '6')
+    h0, _, _, _, _ = models.instance('legacy_50', 293, 'clean')
+    expected = np.random.default_rng(6).normal(0.0, [135.0] * 18 + [80.0] * 9)
+    np.testing.assert_allclose(np.diag(h - h0), expected[meta['site_order']], atol=1e-11)
+    assert frame == 12050 and all(len(b['freq']) == 85 for b in arms)
+    assert meta['b850']['n_modes'] == 35
+
+
+def test_finite_field_responds_to_waiting_frequency_and_pulse_order(monkeypatch):
+    from benchmarks.lh2_2des import instrument
+
+    # A single waiting beat has analytic colour selection on each incident field.
+    k = models.CM_TO_RAD_FS
+    t1 = t3 = np.arange(0.0, 22.0, 2.0)
+    t2 = np.arange(0.0, 2002.0, 2.0)
+    frame, pump, probe, beat = 12000.0, 12430.0, 11670.0, 270.0
+    waiting = np.array([900.0, 1001.0, 1100.0])
+
+    def field(w):
+        return np.exp(-0.5 * ((w - 11900.0) / 550.0) ** 2)
+
+    monkeypatch.setattr(instrument, 'pulse_field', lambda _: field)
+    for sign in (-1, 1):
+        r = np.exp(
+            -1j
+            * k
+            * (sign * (pump - frame) * t1[:, None, None] + beat * t2[None, :, None] + (probe - frame) * t3)
+        )
+        paths = [r, np.zeros_like(r)] if sign == -1 else [np.zeros_like(r), r]
+        actual = instrument.material_spectrum(
+            t1,
+            t2,
+            t3,
+            paths,
+            frame,
+            np.array([pump]),
+            waiting,
+            np.array([probe]),
+            tail='taper',
+            resolution=(0, 0),
+        ).ravel()
+        expected = (
+            ((len(t1) - 0.5) * 2) ** 2
+            * np.cos(k * beat * waiting)
+            * field(pump)
+            * field(probe)
+            * field(pump - sign * beat)
+            * field(probe - beat)
+        )
+        np.testing.assert_allclose(actual, expected, atol=2e-9, rtol=2e-10)
+
+
+def test_model_linear_origin_uses_only_linear_spectrum():
+    from benchmarks.lh2_2des.instrument import linear_origin
+
+    t = np.arange(0.0, 1001.0, 2.0)
+    frame, true_peak = 12000.0, 12700.0
+    corr = np.exp((-1j * models.CM_TO_RAD_FS * (true_peak - frame) - 0.006) * t)
+    expected = 12468.83 - true_peak
+    info = linear_origin(t, corr, frame, 293, band=(12500, 13000))
+    assert abs(info['delta_cm'] - expected) < 1
+    assert info['native_pixel_cm'] > 0
+
+
+def test_native_delay_axes(tmp_path):
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    zpath = tmp_path / 'raw.zip'
+    with ZipFile(zpath, 'w') as data:
+        for t in (199, 200):
+            block = BytesIO()
+            np.savetxt(block, [[0.0, 12.3, 12.5], [11.4, t, -2 * t], [11.6, 3 * t, -4 * t]])
+            data.writestr(
+                f'LH2_raw_data/2DES/293 K/native_MA_phased/2D_Total_Real_{t} fs.txt', block.getvalue()
+            )
+    native = models.load_lh2_exp_2des(293, 'MA', zip_path=zpath)
+    np.testing.assert_array_equal(native['w1'], [12300.0, 12500.0])
+    np.testing.assert_array_equal(native['s_real'][0, :, 1], [597.0, 600.0])
+    with pytest.raises(KeyError, match='exactly 201'):
+        models.load_lh2_exp_2des(293, 'MA', [201], zpath)
+
+
+def test_dimer_scored_in_disjoint_three_dimensional_tiles(tmp_path):
+    from itertools import product
+    from benchmarks.lh2_2des.compare_exp import index_tiles, ordered_responses
+    from benchmarks.lh2_2des.instrument import material_spectrum
+
+    h = np.array([[12020.0, 85.0], [85.0, 11925.0]])
+    t1, t2, t3, paths, frame = run.spectroscopy.solve_2des(
+        h,
+        None,
+        np.array([1.0, 0.7]),
+        2,
+        2,
+        2,
+        2.0,
+        frame_freq=12000.0,
+        degree=2,
+        arm_rank=1,
+        back_rank=6,
+        observability='trace_only',
+    )
+    grid = (t1, t2, t3)
+    shape = tuple(map(len, grid))
+    whole = tmp_path / 'whole.npz'
+    np.savez(whole, **paths)
+    tiles = []
+    for number, indices in enumerate(product(([0], [1, 2]), ([0, 2], [1]), ([0, 1], [2]))):
+        path = tmp_path / f'tile-{number}.npz'
+        np.savez(path, **{k: v[np.ix_(*indices)] for k, v in paths.items()})
+        tiles.append((path, tuple(g[i] for g, i in zip(grid, indices))))
+    out = []
+    for source in ([(whole, grid)], tiles[::-1]):
+        pieces = ordered_responses(index_tiles(source, grid), shape)
+        out.append(
+            material_spectrum(
+                *grid,
+                pieces,
+                frame,
+                np.array([11950.0, 12000.0]),
+                t2,
+                np.array([11950.0, 12000.0]),
+                tail='impulsive',
+                resolution=(0.0, 0.0),
+            )
+        )
+    np.testing.assert_array_equal(out[0], out[1])
+    with pytest.raises(ValueError, match='cover'):
+        index_tiles(tiles[:-1], grid)
+    with pytest.raises(ValueError, match='Overlapping'):
+        index_tiles([*tiles, tiles[0]], grid)
+
+
+def test_stratified_score_resamples_independent_orientation_blocks(tmp_path, monkeypatch):
+    from benchmarks.lh2_2des import compare_exp as scoring
+
+    n = 14
+    amplitude = 1 + np.arange(n, dtype=float)**2 / n**2
+    w = np.array([11100., 11495., 11695., 12369., 12569., 12800.])
+    field = np.linspace(.6, 1., len(w)**2).reshape(len(w), 1, len(w))
+    monkeypatch.setattr(scoring.models, 'load_lh2_exp_2des', lambda *a, **k: dict(
+        w1=w, w3=w, t2=np.array([20., 100.]), s_real=np.repeat(field, 2, axis=1)))
+    monkeypatch.setattr(scoring.instrument, 'material_spectrum',
+                        lambda t1, t2, t3, rs, *a, **k: next(rs)[0, 0, 0].real * field)
+    monkeypatch.setattr(scoring.instrument, 'linear_origin', lambda *a, **k: dict(measured_B800_cm=12469.))
+    linear, responses = [], []
+    for i, value in enumerate(amplitude):
+        meta = dict(draw=str(i), temp_k=293, preset='cupellini', dt=2., sample_stride=1, bath_diag={})
+        path = tmp_path/f'linear-{i}.npz'
+        np.savez(path, times=[0., 2.], corr=[1., .9], w_ref=12000., meta=json.dumps(
+            dict(meta, mode='linear', polarization='isotropic_linear', solver_settings={})))
+        linear.append(path)
+        path = tmp_path/f'map-{i}.npz'
+        zero = np.zeros((2, 2, 2), complex)
+        np.savez(path, t1=[0., 2.], t2=[0., 20.], t3=[0., 2.], w_ref=12000., R1=zero+value,
+                 **{f'R{k}': zero for k in range(2, 7)}, meta=json.dumps(
+                     dict(meta, mode='2des', polarization='MA', solver_settings=dict(orientation_seed=24))))
+        responses.append(path)
+    result = tmp_path/'scores.npz'
+    report = scoring.compare(responses=responses, linear=linear, raw=None, out=result, delays=[20.],
+                             tails=['impulsive'], origins=['absolute'], resolution=[0., 0.],
+                             linear_fwhm=0., band=None)
+    blocks = list(map(lambda row: list(map(int, row)), report['independent_draw_groups']))
+    assert sorted(map(len, blocks)) == [2, 6, 6]
+    residuals = [sum(amplitude[g] - amplitude.mean()) / n for g in blocks]
+    expected = np.sqrt(3/2)*np.linalg.norm(residuals)
+    with np.load(result) as source:
+        np.testing.assert_allclose(source['absolute_impulsive_MA_prediction'], field)
+        np.testing.assert_allclose(source['absolute_impulsive_MA_ensemble_sem_over_MA20'], field*expected/amplitude.mean())
+        # Multiplicative disorder cancels in each replicate's 20 fs normalization.
+        np.testing.assert_allclose(source['absolute_impulsive_MA_crosspeak_jackknife_sem'], 0., atol=3e-15)

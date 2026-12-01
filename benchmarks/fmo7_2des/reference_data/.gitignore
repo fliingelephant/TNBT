@@ -1,0 +1,22 @@
+# Track the named primary numerical and experimental records.
+!higgins_3eni_geometry.csv
+!higgins_bath_disorder.csv
+!higgins_fit_radius_sensitivity.csv
+!higgins_linear_absorption.csv
+!higgins_long_wait_traces.csv
+!higgins_table1.csv
+!higgins_window_traces.npz
+!higgins_wt_oxidized_hamiltonian.csv
+!higgins_wt_oxidized_maps.npz
+!higgins_wt_reduced_hamiltonian.csv
+!higgins_wt_reduced_maps.npz
+!lieberherr_dipoles.csv
+!lieberherr_fig8_heom_digitized.csv
+!lieberherr_hamiltonian.csv
+!ren_clean_k2_l5_spectra.npz
+!ren_convergence.csv
+!ren_cross_peak_traces.csv
+!ren_disorder_realizations.csv
+!ren_rqmc256_rephasing_spectra.npz
+!ren_rqmc64_polarized_spectra.npz
+!ren_rqmc64_time_response.npz

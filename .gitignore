@@ -12,6 +12,7 @@ __pycache__/
 benchmarks/external_data/
 benchmarks/fmo7_2des/data/
 *.npz
+!tests/data/lh2_gpu_svd_inputs.npz
 *.npy
 *.mat
 *.zip

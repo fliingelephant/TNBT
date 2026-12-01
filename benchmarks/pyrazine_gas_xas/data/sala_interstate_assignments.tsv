@@ -1,0 +1,7 @@
+operator_mode	Wilson_mode	Sala_D2h_irrep	lambda_eV	literal_initial	literal_final	Sala_initial	Sala_final	applied_change
+1	16a	Au	0.112	S2	S4	S3	S4	electronic_operator
+9	17a	Au	0.018	S2	S4	S3	S4	electronic_operator
+12	18b	B2u	0.044	S3	S4	S2	S4	electronic_operator
+13	14	B2u	0.044	S3	S4	S2	S4	electronic_operator
+17	19b	B2u	0.072	S3	S4	S2	S4	electronic_operator
+21	7b	B3g	0.020	S1	S2	S1	S2	label_only

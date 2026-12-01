@@ -49,7 +49,8 @@ from experiments.T203_cctempo_hermitian import numerical as hp
 from experiments.T206_protected_temporal import local as t206_local
 from experiments.T206_protected_temporal import numerical as t206_num
 
-from tnbt import comb, future
+from tnbt import bt
+from tnbt.tn import comb_1ex
 
 UNIT = t206_num.UNIT
 SWAP = tensor.SWAP
@@ -61,6 +62,7 @@ _SQRT2 = math.sqrt(2.0)
 #   g_2 = i (G(+) - G(-))/sqrt(2) = 2 c_2
 T_REAL = jnp.asarray([[1.0, 0.0, 0.0], [_SQRT2, 2.0, 0.0], [0.0, 0.0, 2.0]], dtype=jnp.float64)
 T_INV = jnp.asarray([[1.0, 0.0, 0.0], [-0.5 * _SQRT2, 0.5, 0.0], [0.0, 0.0, 0.5]], dtype=jnp.float64)
+TEMPORAL_METRIC = bt.LocalMetric(to_ortho=T_REAL, from_ortho=T_INV)
 
 
 def physical_maps(self_factor, gates_206, rows_206, to_ortho=T_REAL, to_ortho_inv=T_INV):
@@ -85,13 +87,13 @@ def physical_maps(self_factor, gates_206, rows_206, to_ortho=T_REAL, to_ortho_in
 
 @partial(jax.jit, static_argnames=('cap', 'physical', 'right'))
 def weighted_protected_arm(matrix, weight, cap, physical, right):
-    left, basis = comb.cut(matrix, cap=cap, weight=weight, pin_zero=True)
+    left, basis = bt.cut(matrix, cap, exact='e0', weight=weight)
     return left, basis.reshape(basis.shape[0], physical, right)
 
 
 @partial(jax.jit, static_argnames=('cap', 'protected'))
 def weighted_backbone_cut(matrix, weight, cap, protected):
-    return comb.cut(matrix, cap=cap, weight=weight, pin_zero=protected)
+    return bt.cut(matrix, cap, exact='e0' if protected else None, weight=weight)
 
 
 @jax.jit
@@ -175,7 +177,7 @@ def update_tooth_adjoint(root, arm, self_factor, gates, seed, rows, cap, max_len
                     for charge in sorted(centers)}
         matrix = hp.real_stack(matrices)
         right = next(iter(centers.values())).shape[1]
-        left, basis = comb.cut(matrix, cap=cap, pin_zero=False)
+        left, basis = bt.cut(matrix, cap, exact=None)
         new_arm[lag + 1] = basis.reshape(basis.shape[0], 3, right)
         following, offset = {}, 0
         for charge in sorted(centers):
@@ -196,7 +198,7 @@ def update_tooth_adjoint(root, arm, self_factor, gates, seed, rows, cap, max_len
         b0 = _prepend_lag0_branch(centers[charge], rows[charge].conj(), self_factor[charge].conj())
         lag0_mats[charge] = b0.reshape(centers[charge].shape[0], 3 * r0)
     matrix0 = hp.real_stack(lag0_mats)
-    left0, basis0 = comb.cut(matrix0, cap=cap, pin_zero=False)
+    left0, basis0 = bt.cut(matrix0, cap, exact=None)
     new_arm[0] = basis0.reshape(basis0.shape[0], 3, r0)
     final_centers, offset = {}, 0
     for charge in sorted(centers):
@@ -254,13 +256,13 @@ def _backbone_site_reading(back_tensors_s, back_heads_s, arm_transfer_s, right_o
         for (l, r), _ in b_site.items():
             if l != charge:
                 continue
-            bt = back_tensors_s[l, r]
-            tmp = comb.contract('lpr,pa->lar', bt, arm_transfer_s)
-            contracted = comb.contract('lar,rk->lak', tmp, right_overlap[r])
-            sub_flat[l, r] = contracted.reshape(bt.shape[0], -1)
-        reading, _, _ = comb._pack(sub_flat, 1, real=real_bond)
+            bt_core = back_tensors_s[l, r]
+            tmp = bt.contract('lpr,pa->lar', bt_core, arm_transfer_s)
+            contracted = bt.contract('lar,rk->lak', tmp, right_overlap[r])
+            sub_flat[l, r] = contracted.reshape(bt_core.shape[0], -1)
+        reading, _, _ = comb_1ex._pack(sub_flat, 1, real=real_bond)
         readings[charge] = reading
-        weights[charge] = comb.contract('ab,bc->ac', back_heads_s[charge], reading)
+        weights[charge] = bt.contract('ab,bc->ac', back_heads_s[charge], reading)
     return weights, readings
 
 
@@ -268,7 +270,7 @@ def _backbone_update_overlap(readings, right_factors):
     """Advance right backbone overlap `{q: (b_l, r_fwd_l)}` after truncating site `s`."""
     nxt = {}
     for charge, reading in readings.items():
-        ov = comb.contract('bc,rc->br', reading, right_factors[charge].conj())
+        ov = bt.contract('bc,rc->br', reading, right_factors[charge].conj())
         nxt[charge] = ov.real if charge in (0, 3) else ov
         if charge == 1:
             nxt[2] = ov.conj()
@@ -340,10 +342,10 @@ def _apply_electronic_bt(roots, prepared, cap, back_bundle=None, arm_transfers=N
                     for (l, r), val in roots[s].items():
                         if l != charge:
                             continue
-                        bt = back_tensors[s][l, r]
-                        tmp = comb.contract('lpr,pa->lar', bt, arm_transfers[s])
-                        tmp = comb.contract('lar,rk->lak', tmp, ov[r])
-                        c = comb.contract('lak,dak->ld', tmp, val.conj())
+                        bt_core = back_tensors[s][l, r]
+                        tmp = bt.contract('lpr,pa->lar', bt_core, arm_transfers[s])
+                        tmp = bt.contract('lar,rk->lak', tmp, ov[r])
+                        c = bt.contract('lak,dak->ld', tmp, val.conj())
                         acc = c if acc is None else (acc + c)
                     nxt[charge] = acc.real if real_bond else acc
                     if charge == 1:
@@ -511,20 +513,11 @@ def _compress_temporal_bundle(terms_arms, terms_grams, L_fut, cap, seed_vec, hea
     for lag in range(L_fut - 1, -1, -1):
         b_r = overlap.shape[2]
         tails = jnp.einsum('tldr,trk->tldk', stacked_arms[lag], overlap).reshape(n_terms, max_r[lag], 3 * b_r)
-        weighted = jnp.einsum('tab,tbc->tac', left_grams[lag], tails)
-        gram_c = jnp.einsum('tac,tad->cd', tails, weighted)
-        gram_c = 0.5 * (gram_c + gram_c.T)
-        vals, vecs = jnp.linalg.eigh(gram_c)
-        rank = min(cap, gram_c.shape[0])
-        top = vecs[:, ::-1][:, :rank]
-        basis = top.T
-        ov = jnp.einsum('tac,ck->tak', tails, top)
         if head_mode == 'full':
-            h_gram = jnp.einsum('tak,tal->kl', ov, jnp.einsum('tab,tbl->tal', left_grams[lag], ov))
-            h_gram = 0.5 * (h_gram + h_gram.T)
-            h_vals, h_vecs = jnp.linalg.eigh(h_gram)
-            heads[lag] = jnp.sqrt(jnp.clip(h_vals, 0.0))[:, None] * h_vecs.T
-        bundle[lag] = basis.reshape(rank, 3, b_r)
+            basis, heads[lag], ov = bt.sketch_basis(tails, left_grams[lag], cap, exact=True, return_head=True)
+        else:
+            basis, ov = bt.sketch_basis(tails, left_grams[lag], cap, exact=True, return_head=False)
+        bundle[lag] = basis.reshape(basis.shape[0], 3, b_r)
         overlap = ov
 
     if head_mode == 'seed':
@@ -550,7 +543,7 @@ def _project_temporal_root(root, arm_ov, left_dims, right_dims):
     out = {}
     for (l, r), val in root.items():
         b_arm = val.shape[1]
-        proj = comb.contract('aib,ik->akb', val, arm_ov[:b_arm, :])
+        proj = bt.contract('aib,ik->akb', val, arm_ov[:b_arm, :])
         out[l, r] = jnp.pad(
             proj,
             ((0, left_dims[l] - proj.shape[0]), (0, 0), (0, right_dims[r] - proj.shape[2])),
@@ -564,24 +557,14 @@ def build_temporal_future(
     dual_arm_cap=8, dual_back_cap=8, bundle_rank=16,
     backbone_bt=True, backbone_bundle_rank=16,
     head_mode='full', elec_bt=False, seed=0,
-    dual_metric='biorthogonal', dual_transform=None,
+    dual_transform=None,
 ):
-    """Evolve shadow observables backward under exact growing-arm T^dag.
-
-    `dual_metric`:
-      - 'biorthogonal' (default): evolve & compress dual comb in orthonormal physical basis
-        `g = to_ortho @ c` (default `T_REAL`, contractive), then pull bundle back via `to_ortho`.
-      - 'euclidean': naive coordinate transpose in T206 anchored coords (`to_ortho = I_3`).
-    """
-    if dual_metric not in ('biorthogonal', 'euclidean'):
-        raise ValueError(f"dual_metric must be 'biorthogonal' or 'euclidean', got {dual_metric!r}.")
-    if dual_transform is not None:
-        to_ortho, to_ortho_inv = dual_transform
-    elif dual_metric == 'biorthogonal':
-        to_ortho, to_ortho_inv = T_REAL, T_INV
-    else:
-        eye3 = jnp.eye(3, dtype=jnp.float64)
-        to_ortho, to_ortho_inv = eye3, eye3
+    """Evolve shadow observables backward under exact growing-arm intrinsic adjoint T^dag."""
+    leg_metric = (
+        TEMPORAL_METRIC if dual_transform is None
+        else bt.LocalMetric(to_ortho=dual_transform[0], from_ortho=dual_transform[1])
+    )
+    to_ortho, to_ortho_inv = leg_metric.to_ortho, leg_metric.from_ortho
 
     n_sites = hamiltonian.shape[0]
     L_cap = min(memory, max_lags)
@@ -668,7 +651,7 @@ def build_temporal_future(
                 k: jnp.stack([item[k] for item in projected], axis=0)
                 for k in projected[0]
             })
-        return future.compress_backbone(proj_roots, backbone_bundle_rank, seed=seed)
+        return comb_1ex.compress_backbone(proj_roots, backbone_bundle_rank, seed=seed)
 
     arm_ovs = []
     seed_v = seed_phys.reshape(3)
@@ -693,7 +676,6 @@ def build_temporal_future(
         back_bundle_pre=back_bundle_pre,
         lags_used=lags_used,
         L_fut=L_fut,
-        dual_metric=dual_metric,
     )
 
 
@@ -707,7 +689,7 @@ def solve(
     metric='full_bt', observables=2, max_lags=40, stop_tol=2e-3,
     dual_arm_cap=8, dual_back_cap=8, bundle_rank=16, backbone_bundle_rank=16,
     head_mode='full', elec_bt=False, seed=0, future_bundle=None,
-    dual_metric='biorthogonal', dual_transform=None,
+    dual_transform=None,
 ):
     """Run temporal-response CCTEMPO with `plain` (verbatim T206), `arm_bt`, or `full_bt`."""
     if metric not in ('plain', 'arm_bt', 'full_bt'):
@@ -733,7 +715,7 @@ def solve(
                 backbone_bt=(metric == 'full_bt'),
                 backbone_bundle_rank=backbone_bundle_rank,
                 head_mode=head_mode, elec_bt=elec_bt, seed=seed,
-                dual_metric=dual_metric, dual_transform=dual_transform,
+                dual_transform=dual_transform,
             )
 
     roots = tensor.matrix_network(jnp.asarray(case.rho0, dtype=jnp.complex128))

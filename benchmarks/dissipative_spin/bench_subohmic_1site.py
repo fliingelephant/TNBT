@@ -385,7 +385,7 @@ def run_ablation(alpha, m=8, dt=0.5, t_max=100.0, out_dir=Path('benchmarks/dissi
     # Uncoupled Non-CPTP Bargmann-HEOM (ESPRIT m modes, D_MPO=1, zero TDVP2!)
     def run_noncptp_bh(lams, wk, degs, cap):
         n_steps = int(round(t_max / dt))
-        gates, _ = gaussian.paired_rational_gates(lams, wk, dt, degs, eig_vals=(+0.5, -0.5), tol=1e-2)
+        gates, _ = gaussian.paired_rational_gates(lams, wk, dt, degs, eig_vals=(+0.5, -0.5))
         dims = [int(g.shape[1]) for g in gates]
         u_h = jnp.asarray(expm(-1j * (0.5 * 0.1 * np.array([[0.0, 1.0], [1.0, 0.0]])) * (0.5 * dt)))
         root = {
@@ -424,7 +424,7 @@ def run_ablation(alpha, m=8, dt=0.5, t_max=100.0, out_dir=Path('benchmarks/dissi
     bh_row = {}
     bh_parts = []
     for cap in (4, 6, 8, 12):
-        rbh = run_noncptp_bh(lams_e, wk_e, [6] * m, cap=cap)
+        rbh = run_noncptp_bh(lams_e, wk_e, 6, cap=cap)
         ebh = float(np.max(np.abs(rbh['sz'] - ref['sz'])))
         bh_row[str(cap)] = dict(max_err=ebh, tr_err=rbh['tr_err'], wall=rbh['wall'], mflops_step=rbh['mflops_step'], sz_end=float(rbh['sz'][-1]))
         bh_parts.append(f"chi={cap}: {ebh:.2e} ({rbh['mflops_step']:.2f}MF, tr={rbh['tr_err']:.1e})")

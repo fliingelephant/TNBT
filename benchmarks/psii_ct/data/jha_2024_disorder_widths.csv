@@ -1,0 +1,13 @@
+state,reported_disorder_cm-1
+PD1,50
+PD2,50
+ChlD1,50
+ChlD2,50
+PheoD1,70
+PheoD2,70
+ChlZ_D1,50
+ChlZ_D2,50
+PD2+_PD1-,100
+ChlD1+_PheoD1-,200
+PD1+_ChlD1-,200
+PD1+_PheoD1-,300

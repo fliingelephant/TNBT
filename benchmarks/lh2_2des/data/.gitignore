@@ -1,0 +1,14 @@
+# Track the published benchmark inputs and measured traces.
+!README.txt
+!H_vertical_293K.csv
+!H_vertical_80K.csv
+!bath_q_293K.csv
+!bath_q_80K.csv
+!bath_brownian_pade.csv
+!keil_absorption_293K_spectrometer.csv
+!keil_absorption_local_oscillator.csv
+!keil_b850_anisotropy.csv
+!keil_ma_crosspeak.csv
+!keil_pulse_in_band.csv
+!legacy_50_modes.csv
+!sites.csv

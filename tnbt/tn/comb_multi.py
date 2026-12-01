@@ -1,0 +1,843 @@
+"""Multi-exciton `(nk, nb)` complex comb TN, 1-site TDVP+CBE, BT, and 2DES spectroscopy."""
+from functools import lru_cache, partial
+import math
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax import lax
+
+from tnbt import bath as bath_mod, bt
+from tnbt.basis import normalized_maps
+from tnbt.tn import arm as arm_ops, comb, sector_sweep
+from tnbt.tn.comb import bond_storage as _bond_storage
+
+
+def _embed(array, shape):
+    """Reserve trailing dimensions without dropping pulse support or changing leading batch axes."""
+    tail = tuple((0, max(0, n - m)) for n, m in zip(shape, array.shape[-len(shape):]))
+    return jnp.pad(array, ((0, 0),) * (array.ndim - len(shape)) + tail) if any(p[1] for p in tail) else array
+
+
+def _local_charge(l, r):
+    return 2 * (r[0] - l[0]) + (r[1] - l[1])
+
+
+# ---------------------------------------------------------------------------
+# 1. Sector state builders, dipole kicks, and canonicalization
+# ---------------------------------------------------------------------------
+
+def vacuum_network(n_sites, value=1.0, *, dtype=None):
+    dtype = jnp.result_type(value, 0j) if dtype is None else dtype
+    one = jnp.ones((1, 1, 1), dtype=dtype)
+    val = jnp.asarray(value, dtype=dtype).reshape(1, 1, 1)
+    return [{((0, 0), (0, 0)): (val if s == 0 else one)} for s in range(n_sites)]
+
+
+def identity_network(n_sites, n_ex=1, *, dtype=complex):
+    one = jnp.ones((1, 1, 1), dtype=dtype)
+    roots = []
+    for s in range(n_sites):
+        root = {}
+        rem = n_sites - 1 - s
+        for k in range(max(0, n_ex - rem - 1), min(n_ex, s) + 1):
+            if k <= n_ex and n_ex - k <= rem:
+                root[(k, k), (k, k)] = one
+            if k + 1 <= n_ex and n_ex - (k + 1) <= rem:
+                root[(k, k), (k + 1, k + 1)] = one
+        roots.append(root)
+    return roots
+
+
+def initial_arms(site_dims, init_vec=None):
+    return arm_ops.initial_arms(site_dims, len(site_dims), init_vec=init_vec, stacked=True)
+
+
+def adjoint_state(roots, arms):
+    dag_roots = [
+        {((l[1], l[0]), (r[1], r[0])): val.conj() for (l, r), val in root.items()}
+        for root in roots
+    ]
+    return dag_roots, [arm.conj() for arm in arms]
+
+
+@partial(jax.jit, static_argnames=('layout',))
+def _kick_site(root, amplitude, *, layout):
+    result = {}
+    for key, shape, entries in layout:
+        source = root[entries[0][0]]
+        block = jnp.zeros(source.shape[:-3] + shape, dtype=jnp.result_type(source, amplitude))
+        for old, left, right, acted in entries:
+            value = root[old]
+            if acted:
+                value = amplitude * value
+            size_l, _, size_r = value.shape[-3:]
+            block = block.at[..., left:left + size_l, :, right:right + size_r].set(value)
+        result[key] = block
+    return result
+
+
+def _kick(roots, mu, create=True, *, leg):
+    """Apply a hard-core dipole MPO; its two virtual states count pulse insertion."""
+    n = len(roots)
+    delta = 1 if create else -1
+    target = next(iter(roots[-1]))[1][leg] + delta
+    if target < 0:
+        raise ValueError('Cannot lower an empty excitation sector.')
+    mu = jnp.asarray(mu)
+    amplitude = mu if create == (leg == 0) else mu.conj()
+
+    support = [{(0, 0): 1}]
+    support += [{r: core.shape[-1] for (_, r), core in site.items()} for site in roots]
+    offsets, widths = [], []
+    for site, bond in enumerate(support):
+        locations, sizes = {}, {}
+        insertions = (0,) if site == 0 else ((1,) if site == n else (0, 1))
+        for inserted in insertions:
+            for q, dim in sorted(bond.items()):
+                count = q[leg] + inserted * delta
+                if max(0, target - (n - site)) <= count <= min(target, site):
+                    out = (q[0], count) if leg else (count, q[1])
+                    offset = sizes.get(out, 0)
+                    locations[inserted, q] = (out, offset)
+                    sizes[out] = offset + dim
+        offsets.append(locations)
+        widths.append(sizes)
+
+    result = []
+    for s, site in enumerate(roots):
+        blocks = {}
+        dim = next(iter(site.values())).shape[-2]
+        for key in site:
+            l, r = key
+            for before, after in ((0, 0), (1, 1), (0, 1)):
+                left, right = offsets[s].get((before, l)), offsets[s + 1].get((after, r))
+                if left is None or right is None:
+                    continue
+                ql, ol = left
+                qr, org = right
+                if qr[leg] - ql[leg] in (0, 1):
+                    blocks.setdefault((ql, qr), []).append((key, ol, org, before != after))
+        layout = tuple((k, (widths[s][k[0]], dim, widths[s + 1][k[1]]), tuple(entries))
+                       for k, entries in sorted(blocks.items()))
+        result.append(_kick_site(site, amplitude[s], layout=layout))
+    return result
+
+
+kick_ket = partial(_kick, leg=0)
+kick_bra = partial(_kick, leg=1)
+
+
+@lru_cache(maxsize=64)
+def _identity_weights(n, n_ex):
+    """One Schmidt direction per diagonal charge of the restricted sector identity.
+
+    On a side of length L containing k excitations, the empty and occupied
+    parent blocks have amplitudes sqrt((L-k)/L) and sqrt(k/L). Every parent
+    stores its own normalized partial identity in its first live coordinate.
+    """
+    k = np.arange(n_ex + 1)
+    occupied = np.minimum(k / np.arange(1, n + 1)[:, None], 1.)
+    return np.sqrt(np.stack((1 - occupied, occupied), axis=-1))
+
+
+@jax.jit
+def _identity_leg(row, weights, live):
+    live = live & jnp.any(row != 0, axis=-1)
+    return live, weights[..., None] * (row * live[..., None])[..., None, None, :]
+
+
+@jax.jit
+def _identity_cuts(rows, weights):
+    left, right = [], []
+    prefix = suffix = True
+    for s in range(len(rows)):
+        # split_right factors Mᴴ and split_left factors M.
+        prefix, l = _identity_leg(rows[s].conj(), weights[s], prefix)
+        suffix, r = _identity_leg(rows[-1-s], weights[s, ::-1], suffix)
+        left.append(l)
+        right.append(r)
+    return tuple(zip(left, reversed(right)))
+
+
+def ensure_sectors(roots):
+    n = len(roots)
+    n_k = max(r[0] for _, r in roots[-1])
+    n_b = max(r[1] for _, r in roots[-1])
+    bonds = []
+    for s in range(n + 1):
+        rem = n - s
+        bd = {}
+        for nk in range(max(0, n_k - rem), min(n_k, s) + 1):
+            for nb in range(max(0, n_b - rem), min(n_b, s) + 1):
+                bd[nk, nb] = 1
+        bonds.append(bd)
+    for s in range(n):
+        for (l, r), v in roots[s].items():
+            if l in bonds[s] and r in bonds[s + 1]:
+                bonds[s][l] = max(bonds[s][l], v.shape[-3])
+                bonds[s + 1][r] = max(bonds[s + 1][r], v.shape[-1])
+    out = []
+    for s in range(n):
+        sample = next(iter(roots[s].values()))
+        b_arm = sample.shape[-2]
+        root = {}
+        for l, dl in bonds[s].items():
+            for r, dr in bonds[s + 1].items():
+                if r[0] - l[0] in (0, 1) and r[1] - l[1] in (0, 1):
+                    if (l, r) in roots[s]:
+                        v = roots[s][l, r]
+                        root[l, r] = _embed(v, (dl, b_arm, dr))
+                    else:
+                        root[l, r] = jnp.zeros((*sample.shape[:-3], dl, b_arm, dr), dtype=sample.dtype)
+        out.append(root)
+    return out
+
+
+def arm_widths(roots):
+    """Physical row dimensions of the fixed arm maps at an electronic step."""
+    return tuple(next(iter(site.values())).shape[-2] for site in roots)
+
+
+@lru_cache(maxsize=None)
+def _physical_plan(widths, sector, budget):
+    """Compute shared cut geometry from the active rows of the current bath isometries."""
+    def plan(arms):
+        masks = tuple(mask[:w] for w, mask in zip(widths, comb.arm_support(arms)))
+        ambient = tuple(min(w, a.shape[-2] ** len(a)) for w, a in zip(widths, arms))
+        return comb.physical_sides(ambient, masks, sector, budget)
+    return jax.jit(jax.vmap(plan))
+
+
+def canonicalize(roots, cap=math.inf, *, storage=(), arm_dims=None, identities=None):
+    """Admit a pulse losslessly at site zero. Unoccupied static slots are zero."""
+    panel, cuts = jax.tree.map(lambda x: jnp.asarray(x)[None], (roots, identities))
+    packed = sector_sweep.canonicalize(panel, cuts, cap=cap, storage=storage, arm_dims=arm_dims)
+    return jax.tree.map(lambda a: a[0], packed.unpack())
+
+
+@partial(jax.jit, static_argnames=('charges',))
+def enter_arm(root, charges):
+    factors, centers = {}, []
+    for ch in charges:
+        keys = sorted(k for k in root if _local_charge(*k) == ch)
+        pieces = [root[k].transpose(0, 2, 1).reshape(-1, root[k].shape[1]) for k in keys]
+        q_mat, r_mat = bt.qr(jnp.concatenate(pieces, axis=0))
+        off = 0
+        for k, piece in zip(keys, pieces):
+            nr = piece.shape[0]
+            factors[k] = q_mat[off:off + nr]
+            off += nr
+        centers.append(r_mat)
+    return factors, tuple(centers)
+
+
+@partial(jax.jit, static_argnames=('charges',))
+def leave_arm(root, factors, centers, charges, population=None):
+    cur = dict(zip(charges, centers))
+    out = {}
+    for k, factor in factors.items():
+        cen = cur[_local_charge(*k)]
+        mat = factor @ cen
+        if population is not None and _local_charge(*k) in (0, 3):
+            # On a diagonal branch the physical trace is unchanged by the gate.
+            # Assemble its dependent coefficient directly in the outgoing arm
+            # frame; passing this small action through the entrance QR loses it.
+            (before, old_scale), (after, new_scale) = population
+            row = after[:cen.shape[1]]
+            pivot = jnp.argmax(bt._component_size(row))
+            active = row[pivot] != 0
+            value = jnp.einsum('aib,i->ab', root[k], before[:root[k].shape[1]]).ravel()
+            value = _restore_scale(value, jnp.where(active, old_scale - new_scale, 0.))
+            rest = mat @ row.at[pivot].set(0)
+            dependent = (value - rest) / jnp.where(active, row[pivot], 1.)
+            mat = mat.at[:, pivot].set(jnp.where(active, dependent, mat[:, pivot]))
+        out[k] = mat.reshape(root[k].shape[0], root[k].shape[2], cen.shape[-1]).transpose(0, 2, 1)
+    return out
+
+
+def _gate_arm(root, arm, gates, bundle, heads, trace, s, si, identity, *, cap, mode, charges):
+    factors, centers = enter_arm(root, charges)
+    centers, cores, transfer, _ = arm_ops._advance_gaussian_arm_jit(
+        centers, arm, gates, charges, cap, bundle, heads, mode, trace, s, si, hermitian=False,
+    )
+    target = _arm_trace_row(cores, identity[1]) if identity is not None else None
+    population = (identity[0], target) if identity is not None and identity[0] is not None else None
+    return leave_arm(root, factors, centers, charges, population), cores, transfer, target
+
+
+def update_arm(root, arm, gates, cap=16, *, bundle=None, heads=None,
+               exact='e0', metric=None, batched=False, identity=None):
+    charges = tuple(sorted({_local_charge(l, r) for l, r in root}))
+    mode, vec = arm_ops._split_exact_arg(exact)
+    s, si = normalized_maps(metric, arm.shape[-4])
+    operation = _kernel(_gate_arm, batched, (0, 0, None, None, None, None, None, None,
+                                              None if identity is None else (0, None)),
+                        cap=cap, mode=mode, charges=charges)
+    return operation(root, arm, gates, bundle, heads, vec, s, si, identity)
+
+
+# ---------------------------------------------------------------------------
+# 2. Complex MPO & 1-site TDVP + square-root CBE (delegated to `evolve.tdvp`)
+# ---------------------------------------------------------------------------
+
+def build_mpo(hamiltonian, tol=None, *, site_energy_shifts=None):
+    """Share the hopping automaton across draws with distinct onsite coefficients."""
+    h = np.asarray(hamiltonian)
+    shifts = None if site_energy_shifts is None else jnp.asarray(site_energy_shifts)
+    energy_dtype = np.result_type(h, 1.) if shifts is None else np.result_type(h, shifts.dtype, 1.)
+    h = h.astype(energy_dtype, copy=False)
+    n = h.shape[0]
+    onsite = jnp.asarray(h.diagonal())
+    if shifts is not None:
+        onsite = onsite + shifts
+    onsite = onsite * bath_mod.CM_TO_RAD_FS
+    dtype = jnp.result_type(onsite, 0j)
+    onsite = onsite.astype(dtype)
+    one = jnp.ones((1, 1), dtype=dtype)
+    factors = comb.hopping_mpo_factors(h * bath_mod.CM_TO_RAD_FS, tol=tol)
+    width = max(right for _, right, *_ in factors)
+    sites = []
+    for s, (r_prev, r_next, start, passed, finish) in enumerate(factors):
+        w = {}
+        if s < n - 1:
+            w[0, 0] = one
+        if s > 0:
+            w[3, 3] = one
+        w[0, 3] = onsite[..., s, None, None]
+        if r_prev > 0:
+            end = jnp.asarray(np.pad(finish, ((0, width - r_prev), (0, 0))), dtype=dtype)
+            w[2, 3], w[1, 3] = end, end.conj()
+        if r_next > 0:
+            begin = jnp.asarray(np.pad(start, ((0, 0), (0, width - r_next))), dtype=dtype)
+            w[0, 2], w[0, 1] = begin, begin.conj()
+            if r_prev > 0:
+                middle = jnp.asarray(np.pad(passed, ((0, width - r_prev), (0, width - r_next))), dtype=dtype)
+                w[2, 2], w[1, 1] = middle, middle.conj()
+        sites.append(w)
+    return tuple(sites)
+
+
+@jax.jit
+def _arm_trace_row(chain, covector):
+    """Physical evaluation row in the incoming arm coordinates, with its log norm."""
+    dtype = jnp.result_type(chain, *jax.tree.leaves(covector))
+    tip = jnp.eye(1, chain.shape[-1], dtype=dtype)[0]
+    initial = (tip, jnp.zeros((), tip.real.dtype))
+    if not len(chain):
+        return initial
+    rows = None if covector is None else jnp.broadcast_to(covector.conj(), chain.shape[:1] + chain.shape[2:3])
+
+    def contract(carry, pair):
+        v, exponent = carry
+        core, row = pair
+        v = core[:, 0] @ v if row is None else (core @ v) @ row
+        unit, norm = bt.unit_norm(v)
+        return (unit, exponent + jnp.log(norm)), None
+
+    return lax.scan(contract, initial, (chain, rows), reverse=True)[0]
+
+
+@lru_cache(maxsize=None)
+def _kernel(fn, batched, axes, out_axes=0, **options):
+    """Lift over independent states. Each numerical kernel owns its JIT so a
+    charge layout never recompiles the linear algebra inside an entire sweep."""
+    operation = partial(fn, **options)
+    return jax.vmap(operation, in_axes=axes, out_axes=out_axes, axis_name='trajectory') if batched else operation
+
+
+def apply_tdvp(roots, mpo, duration_fs, center, cap=16, *, probes, k_exp=2, krylov_dim=6,
+               back_bundle=None, arm_transfers=None, batched=False, spaces=None, identities=None):
+    """Advance a sector from its external charge blocks."""
+    if not batched:
+        roots, spaces, identities, arm_transfers = jax.tree.map(
+            lambda x: jnp.asarray(x)[None], (roots, spaces, identities, arm_transfers))
+    state = sector_sweep.Backbone.pack(roots)
+    prepared = sector_sweep.prepare(mpo, probes, back_bundle, sector=state.sector)
+    state = sector_sweep.apply(state, mpo, duration_fs, center, cap, probes=probes, k_exp=k_exp,
+                               krylov_dim=krylov_dim, spaces=spaces, identities=identities,
+                               overlaps=arm_transfers, prepared=prepared)
+    result = state.unpack()
+    return result if batched else jax.tree.map(lambda x: x[0], result)
+
+
+def _restore_scale(value, log_scale):
+    """Combine the physical exponent with the magnitude before exponentiating."""
+    size = bt._component_size(value)
+    unit = value / jnp.where(size == 0, 1, size)
+    return unit * jnp.exp(jnp.log(size) + log_scale)
+
+
+@jax.jit
+def _scaled_arm_overlap(bra_arm, ket_arm, metric_mats, log_scale):
+    ov = jnp.zeros((bra_arm.shape[1], ket_arm.shape[1]), dtype=jnp.result_type(bra_arm, ket_arm)).at[0, 0].set(1)
+    log_scale = jnp.asarray(log_scale, ov.real.dtype)
+    if not len(bra_arm):
+        return ov, log_scale
+    if metric_mats is not None:
+        sub = 'pq,mlqr->mlpr' if metric_mats.ndim == 2 else 'mpq,mlqr->mlpr'
+        ket_arm = jnp.einsum(sub, metric_mats, ket_arm)
+
+    def step(carry, data):
+        env, exponent = carry
+        bra, ket = data
+        bra, bscale = bt.scale_factors(bra)
+        ket, kscale = bt.scale_factors(ket)
+        val = jnp.einsum('bdk,adk->ba', bra.conj(), jnp.einsum('adr,kr->adk', ket, env))
+        val, scale = bt.scale_factors(val)
+        return (val, exponent + jnp.log(bscale) + jnp.log(kscale) + jnp.log(scale)), None
+
+    return lax.scan(step, (ov, log_scale), (bra_arm, ket_arm), reverse=True)[0]
+
+
+def _arm_overlap(bra_arm, ket_arm, metric_mats=None, log_scale=0.):
+    return _restore_scale(*_scaled_arm_overlap(bra_arm, ket_arm, metric_mats, log_scale))
+
+
+@jax.jit
+def _root_overlap(env, bra_root, ket_root, arm_ov):
+    bra_root, bscale = bt.scale_factors(bra_root)
+    ket_root, kscale = bt.scale_factors(ket_root)
+    nxt = {}
+    for (l, r), ket in ket_root.items():
+        if l in env and (l, r) in bra_root:
+            bra = bra_root[l, r]
+            value = jnp.einsum('ba,aic->bic', env[l], ket)
+            value = jnp.einsum('ji,bic->bjc', arm_ov, value)
+            value = jnp.einsum('bjd,bjc->dc', bra.conj(), value)
+            nxt[r] = nxt.get(r, 0) + value
+    if not nxt:
+        return nxt, jnp.zeros_like(bscale)
+    nxt, scale = bt.scale_factors(nxt)
+    return nxt, jnp.log(bscale) + jnp.log(kscale) + jnp.log(scale)
+
+
+def _inner(bra_roots, bra_arms, ket_roots, ket_arms, mats, scales, *, detector_batch=False, ket_batch=False):
+    arm_kernel = _kernel(_kernel(_scaled_arm_overlap, detector_batch, (0, None, None, None)),
+                         ket_batch, (None, 0, None, None))
+    root_kernel = _kernel(_kernel(_root_overlap, detector_batch, (0, 0, None, 0)),
+                          ket_batch, (0, None, 0, 0))
+    local = next(iter(ket_roots[0].values()))
+    shape = local.shape[:-3] + ((bra_arms[0].shape[0],) if detector_batch else ())
+    env = {(0, 0): jnp.ones(shape + (1, 1), dtype=local.dtype)}
+    log_scale = jnp.zeros(shape, dtype=local.real.dtype)
+    for i, (bra, ket) in enumerate(zip(bra_roots, ket_roots, strict=True)):
+        ov, arm_log = arm_kernel(bra_arms[i], ket_arms[i], None if mats is None else mats[i],
+                                 0. if scales is None else scales[i])
+        env, root_log = root_kernel(env, bra, ket, ov[..., :next(iter(bra.values())).shape[-2],
+                                                     :next(iter(ket.values())).shape[-2]])
+        log_scale = log_scale + arm_log + root_log
+    total = sum((v[..., 0, 0] for v in env.values()), jnp.zeros(shape, dtype=local.dtype))
+    return _restore_scale(total, log_scale)
+
+
+def comb_inner(bra_roots, bra_arms, ket_roots, ket_arms, pair_mats=None, log_scales=None):
+    return _inner(bra_roots, bra_arms, ket_roots, ket_arms, pair_mats, log_scales)
+
+
+def stack_states(states, arm_rank=1, *, back_rank=0):
+    """Pack states without changing their gauge. Evolution admits the pulse once."""
+    n = len(states[0][0])
+    bonds = [{(0, 0): 1}] + [{} for _ in range(n)]
+    physical = tuple(map(max, zip(*(arm_widths(r) for r, _ in states))))
+    widths = tuple(max(arm_rank if len(site[0]) else 1, *(max(a.shape[-3], a.shape[-1]) for a in site))
+                   for site in zip(*(arms for _, arms in states)))
+    storage = ()
+    if back_rank:
+        physical = tuple(max(d, min(w, a.shape[2] ** len(a))) for d, w, a in zip(physical, widths, states[0][1]))
+        storage = _bond_storage(physical, next(iter(states[0][0][-1]))[1], back_rank)
+    for roots, arms in states:
+        for s, root in enumerate(roots):
+            for (l, r), core in root.items():
+                bonds[s][l] = max(bonds[s].get(l, storage[s] if storage else 0), core.shape[0])
+                bonds[s + 1][r] = max(bonds[s + 1].get(r, storage[s + 1] if storage else 0), core.shape[2])
+
+    packed_roots, packed_arms = [], []
+    for s, width in enumerate(widths):
+        packed = {}
+        for l, r in sorted(set.union(*(set(roots[s]) for roots, _ in states))):
+            shape = (bonds[s][l], physical[s], bonds[s + 1][r])
+            blocks = []
+            for roots, _ in states:
+                core = roots[s].get((l, r))
+                if core is None:
+                    blocks.append(jnp.zeros(shape, dtype=next(iter(roots[s].values())).dtype))
+                else:
+                    blocks.append(_embed(core, shape))
+            packed[l, r] = jnp.stack(blocks)
+        packed_roots.append(packed)
+        packed_arms.append(jnp.stack([bt.pad_chain(a[s], width) for _, a in states]))
+    return packed_roots, tuple(packed_arms)
+
+
+def prepare_bra_batch(states, pair_mats=None, log_scales=None):
+    """Save detectors in the evaluation frame once for all pump delays."""
+    roots, arms = stack_states(states)
+    if pair_mats is not None:
+        arms = tuple(
+            a if metric is None else jnp.einsum('...pq,b...lpr->b...lqr', metric.conj(), a)
+            for a, metric in zip(arms, pair_mats)
+        )
+    scales = (0.0,) * len(arms) if log_scales is None else log_scales
+    return roots, arms, scales
+
+
+def detector_inner(detectors, ket_roots, ket_arms, *, batched=False):
+    """Contract all detectors against one ket or a batch of pump-delay kets."""
+    roots, arms, scales = detectors
+    return _inner(roots, arms, ket_roots, ket_arms, None, scales, detector_batch=True, ket_batch=batched)
+
+
+@jax.jit
+def _backbone_left_factor_step_complex(left_factors, site_blocks):
+    pieces = {}
+    for (l, r), core in site_blocks.items():
+        if l not in left_factors:
+            continue
+        terms = core.shape[0]
+        moved = jnp.einsum('tab,tbpc->tapc', left_factors[l], core).reshape(terms, -1, core.shape[3])
+        pieces.setdefault(r, []).append(moved)
+    nxt = {}
+    for r, plist in pieces.items():
+        stacked = plist[0] if len(plist) == 1 else jnp.concatenate(plist, axis=1)
+        _, nxt[r] = jax.vmap(bt.qr)(stacked)
+    return bt.unit_factors(nxt)
+
+
+@partial(jax.jit, static_argnames=('cap',))
+def _compress_backbone_site_complex(site_blocks, left_factors, right_overlap, site, cap, seed):
+    tensors, heads, next_overlap = {}, {}, {}
+    for q in sorted({k[0] for k in site_blocks}):
+        if q not in left_factors:
+            continue
+        sub_keys = sorted(k for k in site_blocks if k[0] == q and k[1] in right_overlap)
+        if not sub_keys:
+            continue
+        pieces, sub_shapes = [], {}
+        for k in sub_keys:
+            contracted = jnp.einsum('tlpu,tuk->tlpk', site_blocks[k], right_overlap[k[1]])
+            sub_shapes[k] = (contracted.shape[2], contracted.shape[3])
+            pieces.append(contracted.reshape(contracted.shape[0], contracted.shape[1], -1))
+        tails = jnp.concatenate(pieces, axis=2)
+        rank = min(cap, tails.shape[2])
+        basis, heads[q], ov = bt.sketch_basis(
+            tails, None, cap, key=jax.random.key(seed + 41 * site + 7 * q[0] + q[1]),
+            left_factor=left_factors[q],
+        )
+        off = 0
+        for k, piece in zip(sub_keys, pieces):
+            nc = piece.shape[2]
+            tensors[k] = basis[:, off:off + nc].reshape(rank, *sub_shapes[k])
+            off += nc
+        next_overlap[q] = ov
+    return tensors, heads, next_overlap
+
+
+def _compress_backbone_complex(proj_roots, cap, seed=0):
+    sample = next(iter(proj_roots[0].values()))
+    boundary = jnp.ones((sample.shape[0], 1, 1), dtype=sample.dtype)
+    final = next(iter(proj_roots[-1]))[1]
+    return comb.compress_backbone(
+        proj_roots, {(0, 0): boundary}, {final: boundary}, _backbone_left_factor_step_complex,
+        lambda core, factor, overlap, site: _compress_backbone_site_complex(core, factor, overlap, site, cap, seed),
+    )
+
+
+@partial(jax.jit, static_argnames=('root_width',))
+def _reortho_arm_ortho(arm, root_width):
+    """Right QR with explicit bath boundary width and an unpadded root center."""
+    modes, capacity, d, _ = arm.shape
+    carry = jnp.eye(capacity, 1, dtype=arm.dtype)
+    tip = []
+    s = modes - 1
+    while s > 0 and carry.shape[1] < capacity:
+        width = carry.shape[1]
+        block = (arm[s] @ carry).reshape(capacity, d * width)
+        q, r = bt.qr(block.conj().T)
+        rows = q.shape[1]
+        tip.append(jnp.pad(q.conj().T.reshape(rows, d, width),
+                           ((0, capacity - rows), (0, 0), (0, capacity - width))))
+        carry = r.conj().T
+        s -= 1
+
+    def bulk(c, tensor):
+        q, r = bt.qr((tensor @ c).reshape(capacity, -1).conj().T)
+        return r.conj().T, q.conj().T.reshape(capacity, d, capacity)
+
+    suffix = []
+    if s:
+        carry, cores = lax.scan(bulk, carry, arm[1:s+1], reverse=True)
+        suffix.append(cores)
+    if tip:
+        suffix.append(jnp.stack(tip[::-1]))
+    block = (arm[0, :root_width] @ carry).reshape(root_width, -1)
+    center, q = bt.cut(block, math.inf, active=True)
+    rows = q.shape[0]
+    root = jnp.pad(q.reshape(rows, d, carry.shape[1]),
+                   ((0, capacity - rows), (0, 0), (0, capacity - carry.shape[1])))
+    return center, jnp.concatenate((root[None], *suffix))
+
+
+def reorthogonalize_arms(roots, arms, *, leg_metrics=None, primal=False):
+    """Restore right-orthonormality of bath arms in physical-HS coordinates, absorbing `R0` into `roots`."""
+    new_roots = [dict(r_s) for r_s in roots]
+    new_arms = []
+    for s, arm in enumerate(arms):
+        if arm.shape[0] == 0:
+            new_arms.append(arm)
+            continue
+        arm = bt.pad_chain(arm, max(arm.shape[-3], arm.shape[-1]))
+        lm = None if leg_metrics is None else leg_metrics[s]
+        need_metric = primal and lm is not None and not lm.is_ortho
+        width = next(iter(new_roots[s].values())).shape[1]
+        if need_metric:
+            s_arr, si_arr = normalized_maps(lm, arm.shape[0])
+            arm_work = jnp.einsum('mqp,mlpr->mlqr', s_arr, arm)
+            r0, q_work = _reortho_arm_ortho(arm_work, width)
+            q_arm = jnp.einsum('mqp,mlpr->mlqr', si_arr, q_work)
+        else:
+            r0, q_arm = _reortho_arm_ortho(arm, width)
+        new_arms.append(q_arm)
+        new_roots[s] = {k: jnp.einsum('aib,ij->ajb', v, r0) for k, v in new_roots[s].items()}
+    return new_roots, tuple(new_arms)
+
+
+def build_observability_from_states(
+    state_list, mode_counts, *, observability='full', bundle_rank=16, backbone_bt=True,
+    backbone_bundle_rank=16, leg_metrics=None, adjoint_guide=False, seed=0, weights=None,
+):
+    if observability != 'full' or not state_list:
+        return dict(bundles=None, back_bundle=None, bundle_rank=None)
+    width = max(a.shape[1] for _, chains in state_list for a in chains)
+    if weights is None:
+        weights = [1.] * len(state_list)
+    samples = ((state, comb.sector_marginals(state[0], width, real=False), weight)
+               for state, weight in zip(state_list, weights, strict=True))
+    return comb.fit_samples(samples, len(mode_counts), bundle_rank, lambda roots, overlaps:
+        _compress_backbone_complex(comb.project_sectors(roots, overlaps), backbone_bundle_rank, seed),
+        arm_bt=True, backbone_bt=backbone_bt, metrics=leg_metrics,
+        primal=adjoint_guide, seed=seed)
+
+
+def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann', *,
+                       custom_metric=None, site_energy_shifts=None, dtype=None):
+    gf, gb, leg_metrics, free_gates = bath_mod.compile_local_bath(
+        bath, len(hamiltonian), step_fs, degree, basis, custom_metric=custom_metric,
+    )
+    mode_counts = [len(g) for g in gf]
+    site_dims = tuple((g.shape[-1],) * len(g) for g in gf)
+    mpo = build_mpo(hamiltonian, site_energy_shifts=site_energy_shifts)
+    active_metrics = [m for m, count in zip(leg_metrics, mode_counts) if count]
+    dtype = jnp.result_type(mpo[0][0, 3], *(g for g in gf if len(g)),
+                            *jax.tree.leaves(active_metrics), 0j if dtype is None else dtype)
+    pair_mats = None if all(lm.is_ortho for lm in leg_metrics) else [lm.to_ortho for lm in leg_metrics]
+    log_scales = tuple(lm.log_scale(m) for lm, m in zip(leg_metrics, mode_counts))
+    boundaries = tuple(
+        tuple(arm_ops.product_arm(dims, v, stacked=True, dtype=dtype)
+              for dims, v in zip(site_dims, vectors))
+        for vectors in ([m.init_vec for m in leg_metrics], [m.dual_init_vec for m in leg_metrics])
+    )
+    constraints = tuple(
+        tuple('e0' if t is None else t for t in traces)
+        for traces in ([m.trace_vec for m in leg_metrics], [m.dual_trace_vec for m in leg_metrics])
+    )
+    return dict(
+        free_gates=free_gates, boundaries=boundaries, constraints=constraints, mpo=mpo,
+        mpo_axes=jax.tree.map(lambda block: 0 if block.ndim == 3 else None, mpo), gates_fwd=gf, gates_bwd=gb, mode_counts=mode_counts,
+        site_dims=site_dims,
+        basis=basis, degree=degree, leg_metrics=leg_metrics,
+        pair_mats=pair_mats, log_scales=log_scales,
+    )
+
+
+def _panel_width(lanes):
+    """Use CPU pairs and a single parallel GPU batch in multiples of four."""
+    return 4 * ((lanes + 3) // 4) if jax.default_backend() == 'gpu' else 2
+
+
+def stream_state(roots, arms, prep, n_steps, step_fs, *, save_steps, arm_rank=16, back_rank=16,
+                 k_exp=2, krylov_dim=6, adjoint=False, fut=None, exact='auto', batched=False,
+                 canonical_arms=False, ensemble=False, resume=None):
+    """Map optical histories onto compute panels and expose only their physical lanes."""
+    comb.validate_guide(fut)
+    axis = int(ensemble)
+    width = next(iter(roots[0].values())).shape[axis] if batched else 1
+    panel = _panel_width(width)
+    sector = next(iter(roots[-1]))[1]
+    backbone = (fut or {}).get('back_bundle')
+
+    @lru_cache(maxsize=1)
+    def prepare(shapes, dtype):
+        probes = (sector_sweep.bond_probes(shapes, arms, back_rank, k_exp, dtype, arm_rank=arm_rank)
+                  if k_exp and len(shapes) > 1 else None)
+        pack = partial(sector_sweep.prepare, sector=sector)
+        if ensemble:
+            pack = jax.vmap(pack, in_axes=(prep['mpo_axes'], None, 0), axis_name='draw')
+        return probes, pack(prep['mpo'], probes, backbone)
+
+    options = dict(arm_rank=arm_rank, back_rank=back_rank, k_exp=k_exp, krylov_dim=krylov_dim,
+                   adjoint=adjoint, fut=fut, exact=exact, save_steps=frozenset(save_steps), prepare=prepare,
+                   canonical_arms=canonical_arms, ensemble=ensemble)
+    if batched and width == panel:
+        yield from _stream_panel(roots, arms, prep, n_steps, step_fs, resume=resume, **options)
+        return
+
+    def select(a, indices):
+        if width == 1:
+            shape = a.shape[:axis] + (panel,) + a.shape[axis+int(batched):]
+            return jnp.broadcast_to(a if batched else jnp.expand_dims(a, axis), shape)
+        return jnp.take(a, indices, axis=axis, mode='clip')
+
+    def join(*blocks):
+        if not batched:
+            return lax.index_in_dim(blocks[0], 0, axis=axis, keepdims=False)
+        x = blocks[0] if len(blocks) == 1 else jnp.concatenate(blocks, axis=axis)
+        return lax.slice_in_dim(x, 0, width, axis=axis) if width % panel else x
+
+    panels = []
+    for first in range(0, width, panel):
+        indices = None if width == 1 else jnp.arange(first, first + panel, dtype=jnp.int32)
+        local = partial(select, indices=indices)
+        r, a = jax.tree.map(local, (roots, arms))
+        cursor = (resume[0], jax.tree.map(local, resume[1])) if resume is not None else None
+        panels.append(_stream_panel(r, a, prep, n_steps, step_fs, resume=cursor, **options))
+    for records in zip(*panels, strict=True):
+        step = records[0][0]
+        closed_roots = jax.tree.map(join, *(state[0] for _, state, _ in records))
+        open_roots, saved_arms, pulled, transfers = jax.tree.map(join, *(cursor[1] for _, _, cursor in records))
+        yield step, (closed_roots, saved_arms), (step, (open_roots, saved_arms, pulled, transfers))
+
+
+def _stream_panel(roots, arms, prep, n_steps, step_fs, *, prepare, save_steps, arm_rank, back_rank,
+                  k_exp, krylov_dim, adjoint, fut, exact,
+                  canonical_arms=False, ensemble=False, resume=None):
+    """Yield (step, physical state, open Strang cursor) at the requested observations.
+
+    A cursor contains the state immediately after the bath sweep, including the
+    physical trace and guide coordinates. Closing an observation never changes it.
+    Resumption skips the already committed observation and uses the same pulse seed.
+    """
+    def mapped(fn, axes):
+        return jax.vmap(fn, in_axes=axes, axis_name='draw') if ensemble else fn
+
+    if n_steps and not canonical_arms:
+        normalize = partial(reorthogonalize_arms, leg_metrics=prep['leg_metrics'], primal=not adjoint)
+        roots, arms = mapped(jax.vmap(normalize), (0, 0))(roots, arms)
+    sector = next(iter(roots[-1]))[1]
+    widths = tuple(max(arm_rank if a.shape[-4] else 1, a.shape[-3], a.shape[-1]) for a in arms)
+    physical = tuple(max(d, min(w, a.shape[-2] ** a.shape[-4])) for d, w, a in zip(arm_widths(roots), widths, arms))
+    storage = _bond_storage(physical, sector, back_rank) if n_steps else ()
+    arms = tuple(bt.pad_chain(a, w) for a, w in zip(arms, widths))
+    automatic = isinstance(exact, str) and exact == 'auto'
+    specs = prep['constraints'][adjoint] if automatic else [exact] * len(arms)
+    gates = prep['gates_bwd' if adjoint else 'gates_fwd']
+    dt = -step_fs if adjoint else step_fs
+    bundles = (fut or {}).get('bundles') or [None] * len(arms)
+    backbone = (fut or {}).get('back_bundle')
+    if backbone:
+        bases = fut['back_arm_bases']
+        bundles = [pair or (basis, None) for pair, basis in zip(bundles, bases)]
+
+    pullbacks = None
+    weights = None
+    if n_steps and exact is not None and sector[0] == sector[1]:
+        # The adjoint transports the physical identity S⁻ᴴt. Its independent
+        # arm-cut action can still involve the reference preparation Sv₀.
+        covectors = ([a[:, 0, :, 0] for a in prep['boundaries'][1]] if adjoint else
+                     [None if isinstance(t, str) else t for t in specs])
+        evaluate = mapped(_kernel(_arm_trace_row, True, (0, None)), (0, None))
+        pullbacks = tuple(evaluate(a, t) for a, t in zip(arms, covectors))
+        weights = jnp.asarray(_identity_weights(len(roots), sector[0]), dtype=pullbacks[0][0].real.dtype)
+    cuts = _identity_cuts([v for v, _ in pullbacks], weights) if pullbacks is not None else None
+
+    admit = partial(sector_sweep.canonicalize, storage=storage, arm_dims=physical if storage else None)
+    state = mapped(admit, (0, 0))(ensure_sectors(roots), cuts)
+    probes, prepared = prepare(state.shapes, state.blocks[0].dtype) if n_steps else (None, None)
+    transfers = None
+    if backbone and resume is None:
+        overlap = mapped(_kernel(arm_ops.bundle_overlap, True, (None, 0)), (0, 0))
+        transfers = tuple(overlap(b, a)[..., :site[0][1][1]]
+                          for b, a, site in zip(bases, arms, state.shapes))
+
+    start = 0
+    if resume is not None:
+        start, carry = resume
+        roots, arms, pullbacks, transfers = jax.tree.map(jnp.asarray, carry)
+        state = sector_sweep.Backbone.pack(roots)
+        cuts = _identity_cuts([v for v, _ in pullbacks], weights) if pullbacks is not None else None
+
+    def electronic(state, mpo, spaces, identities, overlaps, model, duration, center):
+        return sector_sweep.apply(state, mpo, duration, center, back_rank, probes=probes, k_exp=k_exp,
+                                  krylov_dim=krylov_dim, spaces=spaces, identities=identities,
+                                  overlaps=overlaps, prepared=model)
+
+    advance_electronic = mapped(electronic, (0, prep['mpo_axes'], 0, 0, 0, 0, None, None))
+    geometry = mapped(_physical_plan(physical, sector, back_rank), (0,)) if k_exp and n_steps else None
+    arm_width = max(physical)
+
+    def advance_arms(state, a, rows, overlaps, guides):
+        shapes = list(state.shapes)
+        width = max(max(l, r) for site in shapes for _, (l, _, r) in site)
+        width = max(max(storage), width + int(rows is not None))
+        blocks, a = list(state.resized(width, arm_width)), list(a)
+        rows = list(rows) if rows is not None else None
+        overlaps = list(overlaps) if overlaps is not None else None
+        live, prefix = True, None
+        for s, count in enumerate(prep['mode_counts']):
+            if s:
+                sector_sweep.gauge_move(blocks, shapes, s-1, prefix, sector=sector, right=True, storage=storage[s])
+            if count:
+                bundle, heads = guides[s] or (None, None)
+                identity = None if rows is None else (rows[s] if automatic and not adjoint else None, covectors[s])
+                root, = sector_sweep.unpack_roots((blocks[s],), sector=sector, shapes=(shapes[s],))
+                root, a[s], transfer, target = update_arm(
+                    root, a[s], gates[s], arm_rank, bundle=bundle, heads=heads, exact=specs[s],
+                    metric=None if adjoint else prep['leg_metrics'][s], batched=True, identity=identity,
+                )
+                blocks[s], = sector_sweep.pack_roots((root,), sector=sector, width=width, arm=arm_width)
+                shapes[s], = sector_sweep.root_shapes((root,))
+                if rows is not None:
+                    rows[s] = target
+                if overlaps is not None:
+                    overlaps[s] = transfer
+            if rows is not None:
+                live, prefix = _identity_leg(rows[s][0].conj(), weights[s], live)
+        return (sector_sweep.Backbone(tuple(blocks), tuple(shapes)), tuple(a),
+                tuple(rows) if rows is not None else None, tuple(overlaps) if overlaps is not None else None)
+
+    advance_bath = mapped(advance_arms, (0, 0, 0, 0, 0))
+    center = len(roots)-1 if start else 0
+    spaces = geometry(arms) if geometry is not None else None
+    if not start and resume is None and 0 in save_steps:
+        roots = state.unpack()
+        yield 0, (roots, arms), (0, (roots, arms, pullbacks, transfers))
+    for step in range(start + 1, n_steps + 1):
+        state = advance_electronic(state, prep['mpo'], spaces, cuts, transfers, prepared,
+                                   dt / 2 if step == 1 else dt, center)
+        state, arms, pullbacks, transfers = advance_bath(state, arms, pullbacks, transfers, bundles)
+        cuts = _identity_cuts([v for v, _ in pullbacks], weights) if pullbacks is not None else None
+        spaces = geometry(arms) if geometry is not None else None
+        center = len(state.blocks)-1
+        if step in save_steps:
+            closed = advance_electronic(state, prep['mpo'], spaces, cuts, transfers, prepared, dt / 2, center)
+            yield step, (closed.unpack(), arms), (step, (state.unpack(), arms, pullbacks, transfers))
+
+
+def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,
+                 degree=6, arm_rank=16, back_rank=16, k_exp=2, krylov_dim=6,
+                 adjoint=False, fut=None, save_steps=None, on_save=None, prebuilt=None,
+                 basis='bargmann', exact='auto', custom_metric=None, batched=False, canonical_arms=False):
+    """Propagate a sector state, collecting selected snapshots or emitting them immediately."""
+    prep = prebuilt if prebuilt is not None else prepare_propagator(
+        hamiltonian, bath, step_fs, degree=degree, basis=basis, custom_metric=custom_metric,
+    )
+    history = stream_state(roots0, arms0, prep, n_steps, step_fs,
+                           save_steps={n_steps} if save_steps is None else save_steps, arm_rank=arm_rank,
+                           back_rank=back_rank, k_exp=k_exp, krylov_dim=krylov_dim, adjoint=adjoint,
+                           fut=fut, exact=exact, batched=batched,
+                           canonical_arms=canonical_arms)
+    if on_save is None:
+        states = {step: state for step, state, _ in history}
+        return states[n_steps] if save_steps is None else states
+    for step, state, _ in history:
+        on_save(step, *state)

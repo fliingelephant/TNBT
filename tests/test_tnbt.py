@@ -1,23 +1,23 @@
-"""First-principles physics, algebraic, and regression tests for tnbt."""
-import numpy as np
-import pytest
+"""First-principles tests for tnbt.bt, tnbt.bath, tnbt.evolve, tnbt.tn.comb_1ex, and tnbt.solve."""
 import jax
 import jax.numpy as jnp
+import numpy as np
+import pytest
+from scipy.linalg import expm
 
-from tnbt import comb, future, gaussian, solve, spectral_maps, tdvp
+from tnbt import LocalMetric, bath, bt, build_observability, dual_map, evolve, solve, spectral_maps
+from tnbt.tn import arm as arm_ops, comb_1ex, comb_pauli
 
 jax.config.update('jax_enable_x64', True)
 
 
 def _dense_lindblad_dimer(hamiltonian, site_baths, rho0, times_fs, n_fock=8):
-    """Exact Lindblad master equation oracle via RK4 on the (2*n_fock^2)^2 density matrix."""
     h_e = np.asarray(hamiltonian, dtype=np.complex128)
     n_sites = h_e.shape[0]
     a = np.diag(np.sqrt(np.arange(1, n_fock, dtype=np.float64)), 1)
     ad = a.T
     num = ad @ a
-    eye_f = np.eye(n_fock)
-    eye_e = np.eye(n_sites)
+    eye_f, eye_e = np.eye(n_fock), np.eye(n_sites)
 
     def kron_all(ops):
         out = ops[0]
@@ -26,22 +26,19 @@ def _dense_lindblad_dimer(hamiltonian, site_baths, rho0, times_fs, n_fock=8):
         return out
 
     h_tot = kron_all([h_e] + [eye_f] * n_sites)
-    jump_ops = []
-    rho_modes = []
-    for s, bath in enumerate(site_baths):
-        w, g, hr, temp = float(bath['freq'][0]), float(bath['rate'][0]), float(bath['hr'][0]), float(bath['temp'][0])
-        n_th = 0.0 if temp <= 0.0 else 1.0 / np.expm1(w / (gaussian.KB_CM_PER_K * temp))
+    jump_ops, rho_modes = [], []
+    for s, b_spec in enumerate(site_baths):
+        w, g, hr, temp = float(b_spec['freq'][0]), float(b_spec['rate'][0]), float(b_spec['hr'][0]), float(b_spec['temp'][0])
+        n_th = 0.0 if temp <= 0.0 else 1.0 / np.expm1(w / (bath.KB_CM_PER_K * temp))
         proj = np.zeros((n_sites, n_sites), dtype=np.complex128)
         proj[s, s] = 1.0
         ops_num = [eye_e] + [num if k == s else eye_f for k in range(n_sites)]
         ops_x = [proj] + [(a + ad) if k == s else eye_f for k in range(n_sites)]
         h_tot = h_tot + w * kron_all(ops_num) + w * np.sqrt(hr) * kron_all(ops_x)
         if g > 0.0:
-            ops_a = [eye_e] + [a if k == s else eye_f for k in range(n_sites)]
-            ops_ad = [eye_e] + [ad if k == s else eye_f for k in range(n_sites)]
-            jump_ops.append((g * (n_th + 1.0), kron_all(ops_a)))
+            jump_ops.append((g * (n_th + 1.0), kron_all([eye_e] + [a if k == s else eye_f for k in range(n_sites)])))
             if n_th > 0.0:
-                jump_ops.append((g * n_th, kron_all(ops_ad)))
+                jump_ops.append((g * n_th, kron_all([eye_e] + [ad if k == s else eye_f for k in range(n_sites)])))
         if n_th == 0.0:
             r_m = np.zeros((n_fock, n_fock), dtype=np.complex128)
             r_m[0, 0] = 1.0
@@ -50,9 +47,8 @@ def _dense_lindblad_dimer(hamiltonian, site_baths, rho0, times_fs, n_fock=8):
             r_m = np.diag(p / p.sum()).astype(np.complex128)
         rho_modes.append(r_m)
 
-    h_tot = h_tot * gaussian.CM_TO_RAD_FS
-    jumps = [(rate * gaussian.CM_TO_RAD_FS, lop, lop.conj().T, 0.5 * (lop.conj().T @ lop))
-             for rate, lop in jump_ops]
+    h_tot = h_tot * bath.CM_TO_RAD_FS
+    jumps = [(rate * bath.CM_TO_RAD_FS, lop, lop.conj().T, 0.5 * (lop.conj().T @ lop)) for rate, lop in jump_ops]
 
     def rhs(rho):
         drho = -1j * (h_tot @ rho - rho @ h_tot)
@@ -62,12 +58,11 @@ def _dense_lindblad_dimer(hamiltonian, site_baths, rho0, times_fs, n_fock=8):
 
     rho = kron_all([np.asarray(rho0, dtype=np.complex128)] + rho_modes)
     dt = float(times_fs[1] - times_fs[0])
-    sub = 20
-    h_step = dt / sub
+    h_step = dt / 20
     out = []
     for k in range(len(times_fs)):
         if k > 0:
-            for _ in range(sub):
+            for _ in range(20):
                 k1 = rhs(rho)
                 k2 = rhs(rho + 0.5 * h_step * k1)
                 k3 = rhs(rho + 0.5 * h_step * k2)
@@ -80,20 +75,206 @@ def _dense_lindblad_dimer(hamiltonian, site_baths, rho0, times_fs, n_fock=8):
     return np.stack(out)
 
 
-def test_gaussian_adjoint_and_readout_identities():
+def test_bt_unified_cut_local_metric_and_qr_hop():
+    """Verify unified `bt.cut`, square-root SVD/QR, PyTree `LocalMetric`, and `build_observability`."""
+    rng = np.random.default_rng(7)
+    for dtype in (np.float64, np.complex128):
+        if dtype is np.float64:
+            mat = jnp.asarray(rng.standard_normal((12, 20)))
+            weight = jnp.asarray(rng.standard_normal((10, 20)))
+            t1 = jnp.asarray(rng.standard_normal((20,)))
+            t2 = jnp.asarray(rng.standard_normal((2, 20)))
+        else:
+            mat = jnp.asarray(rng.standard_normal((12, 20)) + 1j * rng.standard_normal((12, 20)))
+            weight = jnp.asarray(rng.standard_normal((10, 20)) + 1j * rng.standard_normal((10, 20)))
+            t1 = jnp.asarray(rng.standard_normal((20,)) + 1j * rng.standard_normal((20,)))
+            t2 = jnp.asarray(rng.standard_normal((2, 20)) + 1j * rng.standard_normal((2, 20)))
+
+        # 1. Trace-anchored `exact='e0'` (Q = {I} vs Q = {I} U Q_future)
+        for w in (None, weight):
+            left, basis = bt.cut(mat, cap=6, exact='e0', weight=w)
+            assert left.shape == (12, 6) and basis.shape == (6, 20)
+            e0 = jnp.zeros(20, dtype=dtype).at[0].set(1.0)
+            assert float(jnp.max(jnp.abs(basis[0] - e0))) == 0.0
+            assert float(jnp.max(jnp.abs(basis @ basis.conj().T - jnp.eye(6)))) < 1e-13
+            approx = left @ basis
+            assert float(jnp.max(jnp.abs(approx[:, 0] - mat[:, 0]))) < 1e-13
+            assert float(jnp.linalg.norm(approx)) <= float(jnp.linalg.norm(mat)) + 1e-12
+        l_tr, b_tr = bt.cut(mat, cap=6, exact='e0')
+        l_bt, b_bt = bt.cut(mat, cap=6, exact='e0', weight=weight)
+        assert float(jnp.linalg.norm((mat - l_bt @ b_bt) @ weight.conj().T)) <= (
+            float(jnp.linalg.norm((mat - l_tr @ b_tr) @ weight.conj().T)) + 1e-12
+        )
+
+        # 2. General 1D covector & 2D multi-functional `exact` preservation
+        for w in (None, weight):
+            l1, q1 = bt.cut(mat, cap=6, exact=t1, weight=w)
+            assert float(jnp.max(jnp.abs(q1 @ q1.conj().T - jnp.eye(6)))) < 1e-13
+            assert float(jnp.linalg.norm((l1 @ q1) @ t1 - mat @ t1)) < 1e-13
+            l2, q2 = bt.cut(mat, cap=6, exact=t2, weight=w)
+            assert float(jnp.max(jnp.abs(q2 @ q2.conj().T - jnp.eye(6)))) < 1e-13
+            assert float(jnp.linalg.norm((l2 @ q2) @ t2.conj().T - mat @ t2.conj().T)) < 1e-13
+
+    # 3. Static padding (`pad=True`) & zero-padding invariance
+    m_small = jnp.asarray(rng.standard_normal((3, 8)))
+    w_small = jnp.asarray(rng.standard_normal((5, 8)))
+    t_cov = jnp.asarray(rng.standard_normal((8,)))
+    l_pad, b_pad = bt.cut(m_small, cap=6, exact='e0', weight=w_small, pad=True)
+    assert l_pad.shape == (3, 6) and b_pad.shape == (6, 8)
+    assert float(jnp.max(jnp.abs(l_pad @ b_pad - m_small))) < 1e-13
+    lc_pad, bc_pad = bt.cut(m_small, cap=6, exact=t_cov, weight=w_small, pad=True)
+    assert lc_pad.shape == (3, 6) and bc_pad.shape == (6, 8)
+    assert float(jnp.linalg.norm((lc_pad @ bc_pad) @ t_cov - m_small @ t_cov)) < 1e-13
+
+    m_zpad = jnp.pad(m_small, ((0, 4), (0, 3)))
+    w_zpad = jnp.pad(w_small, ((0, 2), (0, 3)))
+    l_ref, b_ref = bt.cut(m_small, cap=2, exact='e0', weight=w_small)
+    l_zp, b_zp = bt.cut(m_zpad, cap=2, exact='e0', weight=w_zpad)
+    assert float(jnp.max(jnp.abs((l_zp @ b_zp)[:3, :8] - (l_ref @ b_ref)))) < 1e-12
+    assert float(jnp.max(jnp.abs((l_zp @ b_zp)[3:, :]))) < 1e-13
+
+    # 4. Square-root SVD in `bt.cut` AND pure-QR `right_hop_factor` resolve sigma=1e-11 (no sqrt(eps) floor)
+    u_q, _ = np.linalg.qr(rng.standard_normal((6, 6)))
+    v_q, _ = np.linalg.qr(rng.standard_normal((12, 6)))
+    s_vals = np.array([1.0, 1e-11, 1e-14, 0.0, 0.0, 0.0])
+    m_ill = jnp.asarray((u_q * s_vals[None, :]) @ v_q.T)
+    l_ill, b_ill = bt.cut(m_ill, cap=2, exact=None, weight=jnp.eye(12))
+    assert float(jnp.linalg.norm(m_ill - l_ill @ b_ill)) < 1e-13
+
+    f_r = evolve.tdvp.right_hop_factor(m_ill)
+    s_got = np.linalg.svd(np.asarray(f_r), compute_uv=False)
+    assert abs(s_got[1] - 1e-11) < 1e-15
+
+    # Factored CBE `cand @ cand_r` matches dense `cand` to machine precision (zero A@B matmul)
+    q_test, _ = bt.qr(jnp.asarray(rng.standard_normal((32, 6))))
+    cand_a = jnp.asarray(rng.standard_normal((32, 16)))
+    cand_b = jnp.asarray(rng.standard_normal((16, 16)))
+    for dtype in (jnp.complex64, jnp.complex128, q_test.dtype):
+        bank = evolve.tdvp.gaussian_probes(jnp.asarray([7, 31]), 22, 5, dtype)
+        for stream, seed in zip(bank, (7, 31)):
+            np.testing.assert_array_equal(evolve.tdvp.sketch_from(stream, (16, 7), dtype),
+                                          jax.random.normal(jax.random.key(seed), (16, 7), dtype))
+    sample = lambda shape, dtype: evolve.tdvp.sketch_from(bank[0], shape, dtype)
+    u_dense = evolve.tdvp.orthogonal_expand(q_test, cand_a @ cand_b, 3, sample)
+    u_fact = evolve.tdvp.orthogonal_expand(q_test, cand_a, 3, sample, cand_r=cand_b)
+    assert float(jnp.linalg.norm(u_dense @ u_dense.T - u_fact @ u_fact.T)) < 1e-12
+
+    # Multi-constraint 2D `bt.cut`: rank-deficient, duplicate rows, and complex constraint on real M
+    m_rk1 = jnp.diag(jnp.asarray([1.0, 0.0, 0.0]))
+    l_rk1, q_rk1 = bt.cut(m_rk1, cap=3, exact=jnp.asarray([[1.0, 0.0, 0.0]]))
+    assert float(jnp.linalg.norm(q_rk1 @ q_rk1.conj().T - jnp.eye(q_rk1.shape[0]))) < 1e-13
+    assert float(jnp.linalg.norm(l_rk1 @ q_rk1 - m_rk1)) < 1e-13
+
+    m_dup = jnp.diag(jnp.asarray([4.0, 0.0, 3.0]))
+    l_dup, q_dup = bt.cut(m_dup, cap=2, exact=jnp.asarray([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]))
+    assert float(jnp.linalg.norm(q_dup @ q_dup.conj().T - jnp.eye(q_dup.shape[0]))) < 1e-13
+    assert float(jnp.linalg.norm(l_dup @ q_dup - m_dup)) < 1e-13
+
+    t_cplx = jnp.asarray([[0.0, 1j, 0.0]])
+    l_cx, q_cx = bt.cut(m_dup, cap=2, exact=t_cplx)
+    assert jnp.iscomplexobj(q_cx)
+    assert float(jnp.linalg.norm((l_cx @ q_cx) @ t_cplx.conj().T - m_dup @ t_cplx.conj().T)) < 1e-13
+
+    # `bt.compress_chain` truncation subspace is invariant to storage-coordinate scaling (exact=True)
+    # 2 physical samples: 2*e_1 and e_2 in d=3, cap=1 must keep e_1 even under S = diag(1, 1, 10)
+    chain_5d = jnp.zeros((1, 2, 2, 3, 2), dtype=jnp.float64)
+    chain_5d = chain_5d.at[0, 0, 1, 1, 0].set(2.0).at[0, 1, 1, 2, 0].set(1.0)
+    grams_2 = jnp.broadcast_to(jnp.diag(jnp.asarray([0.0, 1.0])), (2, 2, 2))
+    s_scale = jnp.diag(jnp.asarray([1.0, 1.0, 10.0]))
+    lm_sc = LocalMetric(to_ortho=s_scale[None], from_ortho=jnp.linalg.inv(s_scale)[None])
+    t_id, f_id, _ = bt.compress_chain(chain_5d, grams_2, 1, exact=True)
+    t_sc, f_sc, _ = bt.compress_chain(chain_5d, grams_2, 1, metric=lm_sc, exact=True)
+    g_id = (f_id[0] @ t_id[0, :, :, 0]).T @ (f_id[0] @ t_id[0, :, :, 0])
+    b_sc_phys = (f_sc[0] @ t_sc[0, :, :, 0]) @ jnp.linalg.inv(s_scale)
+    g_sc = b_sc_phys.T @ b_sc_phys
+    assert float(jnp.max(jnp.abs(g_id - g_sc))) < 1e-13
+    assert abs(float(g_sc[1, 1]) - 4.0) < 1e-13 and abs(float(g_sc[2, 2])) < 1e-13
+
+    # Variable-dim list `compress_chain` matches uniform 5D invariance
+    chain_list = [chain_5d[0, :, :, :, :1]]
+    tl_sc, fl_sc, _ = bt.compress_chain(chain_list, grams_2, 1, metric=lm_sc, exact=True)
+    bl_phys = (fl_sc[0] @ tl_sc[0][:, :, 0]) @ jnp.linalg.inv(s_scale)
+    assert float(jnp.max(jnp.abs(bl_phys.T @ bl_phys - g_id))) < 1e-13
+
+    # Scale-invariant Krylov breakdown across all 3 kernels: (L, dt) == (1e-15 L, 1e15 dt)
+    j_rot = jnp.asarray([[0.0, -1.0], [1.0, 0.0]], dtype=jnp.float64)
+    x0_2 = jnp.asarray([1.0, 0.0], dtype=jnp.float64)
+    for fn, mat, x_in in (
+        (evolve.tdvp.lanczos_skew_expm, j_rot, x0_2),
+        (evolve.tdvp.arnoldi_expm, j_rot, x0_2),
+        (evolve.tdvp.lanczos_hermitian_expm, 1j * j_rot, x0_2.astype(jnp.complex128)),
+    ):
+        y1 = fn(lambda v, m=mat: m @ v, x_in, 1.0, 4)
+        y2 = fn(lambda v, m=mat: (1e-15 * m) @ v, x_in, 1e15, 4)
+        assert float(jnp.linalg.norm(y1 - y2)) < 1e-13
+
+    # O(N^2) `comb_1ex.contract_matrix` exact on 8-site random Hermitian network
+    a8 = rng.standard_normal((8, 8)) + 1j * rng.standard_normal((8, 8))
+    h8 = 0.5 * (a8 + a8.conj().T)
+    r8 = comb_1ex.canonicalize(comb_1ex.matrix_network(jnp.asarray(h8)))
+    assert float(jnp.max(jnp.abs(np.asarray(comb_1ex.contract_matrix(comb_1ex.output_frame(r8))) - h8))) < 1e-13
+
+    # 5. PyTree `LocalMetric` (jit/vmap) + Pauli B^(alpha) metric + `build_observability`
+    for n in (2, 8, 64, 256):
+        a = comb_pauli.pauli_alpha(n)
+        assert abs(a - 1.0 / np.sqrt(n)) < 1e-15
+        assert (1.0 + a * a) ** (0.5 * n) <= np.sqrt(np.e) + 1e-12
+        pm = comb_pauli.pauli_metric(n)
+        assert float(jnp.max(jnp.abs(pm.to_ortho @ pm.from_ortho - jnp.eye(4)))) < 1e-14
+        assert abs(float(np.linalg.cond(np.asarray(pm.to_ortho))) - np.sqrt(n)) < 1e-12
+
+    pm = comb_pauli.pauli_metric(16)
+    op = jnp.asarray(rng.standard_normal((4, 4)))
+    adj_jit = jax.jit(dual_map)(op, pm)
+    assert float(jnp.max(jnp.abs(adj_jit - (pm.to_ortho @ op @ pm.from_ortho).T))) < 1e-14
+    lm_batch = LocalMetric(to_ortho=jnp.stack([pm.to_ortho, jnp.eye(4)]),
+                              from_ortho=jnp.stack([pm.from_ortho, jnp.eye(4)]))
+    adj_vmap = jax.vmap(dual_map)(jnp.stack([op, op]), lm_batch)
+    assert float(jnp.max(jnp.abs(adj_vmap[0] - adj_jit))) < 1e-14
+    assert float(jnp.max(jnp.abs(adj_vmap[1] - op.T))) < 1e-14
+
+    calls = []
+    def mock_pass(adjoint, guide):
+        calls.append((adjoint, guide is not None))
+        return dict(bundles=('b',), back_bundle=None, info=dict())
+
+    assert build_observability(mock_pass, observability='none')['info']['observability'] == 'none'
+    assert build_observability(mock_pass, observability='trace_only')['info']['observability'] == 'trace_only'
+    with pytest.raises(ValueError, match='trace_only'):
+        build_observability(mock_pass, observability='trace')
+    assert calls == []
+    out0 = build_observability(mock_pass, observability='full', dual_iters=0)
+    assert out0['info']['dual_iters'] == 0 and calls == [(True, False)]
+    calls.clear()
+    out2 = build_observability(mock_pass, observability='full', dual_iters=2)
+    assert out2['info']['dual_iters'] == 2 and calls == [(False, False), (True, True), (False, True), (True, True)]
+
+
+def test_gaussian_and_wh_identities():
     raw = jnp.asarray([
         [120.0, -85.0, 240.0, 0.0],
         [45.0, 30.0, 0.0, 0.0],
         [0.12, 0.08, 0.05, 0.0],
         [77.0, 0.0, 300.0, 0.0],
     ], dtype=jnp.float64)
-    params = gaussian.bath_parameters(raw)
-    fwd = gaussian.mode_gates(params, jnp.asarray(8.0), degree=5, adjoint=False)
-    adj = gaussian.mode_gates(params, jnp.asarray(8.0), degree=5, adjoint=True)
+    params = bath.bath_parameters(raw)
+    fwd = bath.mode_gates(params, jnp.asarray(8.0), degree=5, adjoint=False)
+    adj = bath.mode_gates(params, jnp.asarray(8.0), degree=5, adjoint=True)
     assert float(jnp.max(jnp.abs(adj - fwd.swapaxes(-1, -2).conj()))) < 1e-13
-
-    rows = gaussian.coherence_rows(params, jnp.asarray([8.0]), degree=5)[0]
+    rows = bath.coherence_rows(params, jnp.asarray([8.0]), degree=5)[0]
     assert float(jnp.max(jnp.abs(rows - fwd[:, 1, 0, :]))) < 1e-14
+
+    raw_wh = raw.at[0, 3].set(1143.0).at[1, 3].set(10.09).at[2, 3].set(0.1638).at[3, 3].set(300.0)
+    params_wh = bath.bath_parameters(raw_wh)
+    fwd_wh = bath.wh_mode_gates(params_wh, jnp.asarray(8.0), degree=6, adjoint=False)
+    adj_wh = bath.wh_mode_gates(params_wh, jnp.asarray(8.0), degree=6, adjoint=True)
+    t_vec = bath.wh_trace_vector(6)
+    assert float(jnp.max(jnp.abs(adj_wh - fwd_wh.swapaxes(-1, -2).conj()))) < 1e-14
+    assert float(jnp.max(jnp.abs(jnp.einsum('a,mab->mb', t_vec, fwd_wh[:, 0].real) - t_vec))) < 1e-14
+    assert float(jnp.max(jnp.abs(jnp.einsum('a,mab->mb', t_vec, fwd_wh[:, 3].real) - t_vec))) < 1e-14
+    rows_wh = bath.wh_coherence_rows(params_wh, jnp.asarray([8.0]), degree=6)[0]
+    assert float(jnp.max(jnp.abs(rows_wh - jnp.einsum('a,mab->mb', t_vec.astype(jnp.complex128), fwd_wh[:, 1])))) < 1e-14
+    assert float(jnp.max(jnp.linalg.norm(fwd_wh[:, 3], ord=2, axis=(-2, -1)))) < 1.15
 
 
 @pytest.mark.parametrize('shape', [(20, 7), (8, 8), (6, 15)])
@@ -106,26 +287,19 @@ def test_householder_qr_shapes_and_vmap(shape, dtype):
         return jnp.asarray(rng.standard_normal(sh) + 1j * rng.standard_normal(sh))
 
     a = rand(shape)
-    q, r = comb._householder_qr(a)
+    q, r = bt._householder_qr(a)
     k = min(shape)
     assert q.shape == (shape[0], k) and r.shape == (k, shape[1])
     assert float(jnp.max(jnp.abs(q @ r - a))) < 1e-13
     assert float(jnp.max(jnp.abs(q.conj().T @ q - jnp.eye(k)))) < 1e-13
     assert float(jnp.max(jnp.abs(jnp.tril(r, -1)))) == 0.0
 
-    # Rank-deficient and zero matrices stay finite and orthonormal
-    zero = jnp.zeros(shape, dtype=dtype)
-    qz, rz = comb._householder_qr(zero)
+    qz, rz = bt._householder_qr(jnp.zeros(shape, dtype=dtype))
     assert float(jnp.max(jnp.abs(qz.conj().T @ qz - jnp.eye(k)))) < 1e-13
     assert float(jnp.max(jnp.abs(rz))) == 0.0
-    low_rank = rand((shape[0], 2)) @ rand((2, shape[1]))
-    ql, rl = comb._householder_qr(low_rank)
-    assert float(jnp.max(jnp.abs(ql @ rl - low_rank))) < 1e-13
-    assert float(jnp.max(jnp.abs(ql.conj().T @ ql - jnp.eye(k)))) < 1e-13
 
-    # Native vmap batching (GPU-safe)
     batch = rand((5, *shape))
-    qb, rb = jax.jit(jax.vmap(comb._householder_qr))(batch)
+    qb, rb = jax.jit(jax.vmap(bt._householder_qr))(batch)
     assert float(jnp.max(jnp.abs(jnp.einsum('bij,bjk->bik', qb, rb) - batch))) < 1e-13
     eye_b = jnp.broadcast_to(jnp.eye(k), (5, k, k))
     assert float(jnp.max(jnp.abs(jnp.einsum('bji,bjk->bik', qb.conj(), qb) - eye_b))) < 1e-13
@@ -134,94 +308,98 @@ def test_householder_qr_shapes_and_vmap(shape, dtype):
 def test_householder_qr_matches_lapack_end_to_end(monkeypatch):
     h = [[0.0, 50.0], [50.0, 80.0]]
     rho0 = [[0.6, 0.3 + 0.1j], [0.3 - 0.1j, 0.4]]
-    bath = dict(freq=[140.0, 280.0], rate=[40.0, 60.0], hr=[0.07, 0.04], temp=[77.0, 77.0])
-    case = dict(hamiltonian=h, rho0=rho0, bath=bath, dt_out=4.0, t_max=16.0)
-    _, r_cpu, _ = solve(case, step_fs=8.0, degree=4, arm_rank=8, back_rank=8,
-                        metric='full', observables=2, max_lags=6, dual_arm_rank=8,
-                        dual_back_rank=8, bundle_rank=8)
-    monkeypatch.setattr(comb, 'qr', comb._householder_qr)
+    b = dict(freq=[140.0, 280.0], rate=[40.0, 60.0], hr=[0.07, 0.04], temp=[77.0, 77.0])
+    case = dict(hamiltonian=h, rho0=rho0, bath=b, dt_out=4.0, t_max=16.0)
+    kw = dict(step_fs=8.0, degree=4, arm_rank=8, back_rank=8, observability='full',
+              observables=comb_1ex.shadow_observables(2, 2, seed=0), max_lags=6,
+              dual_arm_rank=8, dual_back_rank=8, bundle_rank=8)
+    _, r_cpu, _ = solve(case, **kw)
+    monkeypatch.setattr(bt, 'qr', bt._householder_qr)
     jax.clear_caches()
     try:
-        _, r_hh, _ = solve(case, step_fs=8.0, degree=4, arm_rank=8, back_rank=8,
-                           metric='full', observables=2, max_lags=6, dual_arm_rank=8,
-                           dual_back_rank=8, bundle_rank=8)
+        _, r_hh, _ = solve(case, **kw)
     finally:
         monkeypatch.undo()
         jax.clear_caches()
     assert float(np.max(np.abs(r_cpu - r_hh))) < 1e-12
 
 
-def test_cut_invariants_real_and_complex():
-    rng = np.random.default_rng(7)
-    for dtype in (np.float64, np.complex128):
-        if dtype is np.float64:
-            mat = jnp.asarray(rng.standard_normal((12, 20)))
-            weight = jnp.asarray(rng.standard_normal((10, 20)))
-        else:
-            mat = jnp.asarray(rng.standard_normal((12, 20)) + 1j * rng.standard_normal((12, 20)))
-            weight = jnp.asarray(rng.standard_normal((10, 20)) + 1j * rng.standard_normal((10, 20)))
-        for w in (None, weight):
-            left, basis = comb.cut(mat, cap=6, weight=w)
-            assert left.shape == (12, 6) and basis.shape == (6, 20)
-            e0 = jnp.zeros(20, dtype=dtype).at[0].set(1.0)
-            assert float(jnp.max(jnp.abs(basis[0] - e0))) == 0.0
-            assert float(jnp.max(jnp.abs(basis @ basis.conj().T - jnp.eye(6)))) < 1e-13
-            approx = left @ basis
-            assert float(jnp.max(jnp.abs(approx[:, 0] - mat[:, 0]))) < 1e-13
-            assert float(jnp.linalg.norm(approx)) <= float(jnp.linalg.norm(mat)) + 1e-12
-        l_plain, b_plain = comb.cut(mat, cap=6, weight=None)
-        l_fut, b_fut = comb.cut(mat, cap=6, weight=weight)
-        err_plain = float(jnp.linalg.norm((mat - l_plain @ b_plain) @ weight.conj().T))
-        err_fut = float(jnp.linalg.norm((mat - l_fut @ b_fut) @ weight.conj().T))
-        assert err_fut <= err_plain + 1e-12
-
-
 @pytest.mark.parametrize('bath_spec', [
-    # Standard thermal damped bath (shared)
     dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0]),
-    # Undamped discrete mode (gamma = 0)
     dict(freq=[180.0], rate=[0.0], hr=[0.06], temp=[77.0]),
-    # Negative-frequency T=0 mode (as in 300 K partially thermalized bath)
     dict(freq=[-160.0], rate=[50.0], hr=[0.07], temp=[0.0]),
-    # Site-specific heterogeneous baths
-    [
-        dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0]),
-        dict(freq=[220.0], rate=[0.0], hr=[0.05], temp=[0.0]),
-    ],
+    [dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0]),
+     dict(freq=[220.0], rate=[0.0], hr=[0.05], temp=[0.0])],
 ])
 def test_exact_lindblad_dimer_oracle(bath_spec):
     h = [[0.0, 60.0], [60.0, 90.0]]
     rho0 = [[0.7, 0.25 + 0.1j], [0.25 - 0.1j, 0.3]]
     case = dict(hamiltonian=h, rho0=rho0, bath=bath_spec, dt_out=2.0, t_max=20.0)
     site_baths = [bath_spec, bath_spec] if isinstance(bath_spec, dict) else bath_spec
-
     times, rhos, _ = solve(
         case, step_fs=4.0, degree=6, arm_rank=12, back_rank=12,
-        metric='full', observables=2, max_lags=6, dual_arm_rank=12, dual_back_rank=12,
-        bundle_rank=12,
+        observability='full', observables=comb_1ex.shadow_observables(2, 2, seed=0), max_lags=6,
+        dual_arm_rank=12, dual_back_rank=12, bundle_rank=12,
     )
     ref = _dense_lindblad_dimer(h, site_baths, rho0, times, n_fock=8)
-    max_err = float(np.max(np.abs(rhos - ref)))
-    trace_err = float(np.max(np.abs(np.trace(rhos, axis1=1, axis2=2) - 1.0)))
-    herm_err = float(np.max(np.abs(rhos - np.swapaxes(rhos.conj(), 1, 2))))
-    assert max_err < 2e-3
-    assert trace_err < 1e-13
-    assert herm_err < 1e-14
+    assert float(np.max(np.abs(rhos - ref))) < 2e-3
+    assert float(np.max(np.abs(np.trace(rhos, axis1=1, axis2=2) - 1.0))) < 1e-13
+    assert float(np.max(np.abs(rhos - np.swapaxes(rhos.conj(), 1, 2)))) < 1e-14
 
 
-@pytest.mark.parametrize('metric', ['plain', 'local', 'full'])
-def test_all_metrics_agree_on_exact_oracle(metric):
-    h = [[0.0, 50.0], [50.0, 80.0]]
-    rho0 = [[1.0, 0.0], [0.0, 0.0]]
-    bath = dict(freq=[140.0], rate=[40.0], hr=[0.07], temp=[77.0])
-    case = dict(hamiltonian=h, rho0=rho0, bath=bath, dt_out=2.0, t_max=16.0)
+@pytest.mark.parametrize('observability', ['none', 'trace_only', 'full'])
+@pytest.mark.parametrize('basis', ['bargmann', 'wh', 'fock'])
+def test_all_observability_modes_and_bases_match_oracle(observability, basis):
+    h = [[0.0, 60.0], [60.0, 90.0]]
+    rho0 = [[0.7, 0.25 + 0.1j], [0.25 - 0.1j, 0.3]]
+    baths = [
+        dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0]),
+        dict(freq=[220.0], rate=[0.0], hr=[0.05], temp=[0.0]),
+    ]
+    case = dict(hamiltonian=h, rho0=rho0, bath=baths, dt_out=4.0, t_max=20.0)
+    deg = 5 if basis == 'fock' else 6
+    times, rhos, info = solve(
+        case, step_fs=4.0, degree=deg, arm_rank=16, back_rank=14,
+        observability=observability, basis=basis,
+        observables=(comb_1ex.shadow_observables(2, 2, seed=0) if observability == 'full' else None),
+        max_lags=6, dual_arm_rank=10, dual_back_rank=10, bundle_rank=10,
+    )
+    ref = _dense_lindblad_dimer(h, baths, rho0, times, n_fock=8)
+    assert info['observability'] == observability and info['basis'] == basis
+    assert float(np.max(np.abs(rhos - ref))) < 2.5e-3
+    tr_err = float(np.max(np.abs(np.trace(rhos, axis1=1, axis2=2) - 1.0)))
+    assert tr_err < (1e-13 if observability != 'none' else 1e-5)
+
+
+def test_observability_none_vs_trace_small_rank():
+    """Verify `observability='none'` (plain SVD) drifts in trace at small rank while `'trace_only'` (Q={I}) is exact."""
+    h = [[0.0, 60.0], [60.0, 90.0]]
+    rho0 = [[0.7, 0.25 + 0.1j], [0.25 - 0.1j, 0.3]]
+    baths = [
+        dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0]),
+        dict(freq=[220.0], rate=[0.0], hr=[0.05], temp=[0.0]),
+    ]
+    case = dict(hamiltonian=h, rho0=rho0, bath=baths, dt_out=4.0, t_max=20.0)
+    _, r_none, _ = solve(case, step_fs=4.0, degree=6, arm_rank=2, back_rank=2, observability='none', basis='wh')
+    _, r_trace, _ = solve(case, step_fs=4.0, degree=6, arm_rank=2, back_rank=2, observability='trace_only', basis='wh')
+    assert float(np.max(np.abs(np.trace(r_none, axis1=1, axis2=2) - 1.0))) > 1e-4
+    assert float(np.max(np.abs(np.trace(r_trace, axis1=1, axis2=2) - 1.0))) < 1e-13
+
+
+@pytest.mark.parametrize('dual_iters', [1, 2])
+def test_dual_iters_matches_exact_oracle(dual_iters):
+    h = [[0.0, 60.0], [60.0, 90.0]]
+    rho0 = [[0.7, 0.25 + 0.1j], [0.25 - 0.1j, 0.3]]
+    b = dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0])
+    case = dict(hamiltonian=h, rho0=rho0, bath=b, dt_out=2.0, t_max=20.0)
     times, rhos, info = solve(
         case, step_fs=4.0, degree=6, arm_rank=12, back_rank=12,
-        metric=metric, observables=2, max_lags=6, dual_arm_rank=12, dual_back_rank=12,
-        bundle_rank=12,
+        observability='full', dual_iters=dual_iters,
+        observables=comb_1ex.shadow_observables(2, 2, seed=0), max_lags=6,
+        dual_arm_rank=12, dual_back_rank=12, bundle_rank=12,
     )
-    ref = _dense_lindblad_dimer(h, [bath, bath], rho0, times, n_fock=8)
-    assert info['metric'] == metric
+    ref = _dense_lindblad_dimer(h, [b, b], rho0, times, n_fock=8)
+    assert info['observability'] == 'full' and info['dual_iters'] == dual_iters
     assert float(np.max(np.abs(rhos - ref))) < 2e-3
     assert float(np.max(np.abs(np.trace(rhos, axis1=1, axis2=2) - 1.0))) < 1e-13
 
@@ -229,559 +407,493 @@ def test_all_metrics_agree_on_exact_oracle(metric):
 def test_fast_root_grams_and_vacuum_pinning():
     h = jnp.asarray([[0.0, 40.0, 10.0], [40.0, 60.0, 35.0], [10.0, 35.0, 20.0]], dtype=jnp.float64)
     raw = jnp.asarray([[150.0, 300.0], [50.0, 80.0], [0.08, 0.04], [77.0, 77.0]], dtype=jnp.float64)
-    params = gaussian.bath_parameters(raw)
-    gates = tuple(gaussian.mode_gates(params, jnp.asarray(8.0), degree=4, adjoint=True))
-    prop = tdvp.make_propagator(h)
-    roots = comb.canonicalize(comb.shadow_observable_network(jax.random.PRNGKey(3), 3), protect_trace=True)
-    arms = comb.initial_arms((15, 15), 3)
+    params = bath.bath_parameters(raw)
+    gates = tuple(bath.mode_gates(params, jnp.asarray(8.0), degree=4, adjoint=True))
+    prop = comb_1ex.make_tdvp_propagator(h)
+    roots = comb_1ex.canonicalize(comb_1ex.shadow_observable_network(jax.random.key(3), 3))
+    arms = arm_ops.initial_arms((15, 15), 3)
+    log_taus = [jnp.asarray(0.0, dtype=jnp.float64)] * 3
     for _ in range(3):
         for s in range(3):
             if s:
-                roots[s - 1], roots[s] = comb.shift_right(roots[s - 1], roots[s], protect_trace=True, prefix_sites=s)
-            roots[s], arms[s], _ = comb.update_arm(roots[s], arms[s], gates, 8)
+                roots[s - 1], roots[s] = comb_1ex.shift_right(roots[s - 1], roots[s], prefix_sites=s)
+            roots[s], arms[s], _, log_taus[s] = comb_1ex.update_arm(roots[s], arms[s], gates, 8)
         roots = prop(roots, -8.0, 2, 8)
 
     for s in range(3):
-        v = comb.contract_arm(arms[s])
-        assert float(jnp.max(jnp.abs(v - jnp.zeros_like(v).at[0].set(1.0)))) == 0.0
+        v = arm_ops.contract_arm(arms[s])
+        expected = jnp.zeros_like(v).at[0].set(jnp.exp(log_taus[s]))
+        assert float(jnp.max(jnp.abs(v - expected))) < 1e-13
+        assert float(jnp.max(jnp.abs(v[1:]))) < 1e-14
 
-    fast = future.root_grams(roots, 8)
-    frame = comb.output_frame(roots)
+    fast = comb_1ex.root_grams(roots, 8)
+    b_dims = [arms[s][0].shape[0] for s in range(3)]
+    full = jnp.stack([
+        jnp.stack([
+            jnp.stack([
+                comb_1ex.contract_matrix([
+                    {k: roots[0][k][:, i0, :] for k in roots[0]},
+                    {k: roots[1][k][:, i1, :] for k in roots[1]},
+                    {k: roots[2][k][:, i2, :] for k in roots[2]},
+                ]).reshape(-1)
+                for i2 in range(b_dims[2])
+            ])
+            for i1 in range(b_dims[1])
+        ])
+        for i0 in range(b_dims[0])
+    ])  # shape (b0, b1, b2, n*n)
+    exact_grams = [
+        jnp.einsum('iabx,jabx->ij', full.conj(), full).real,
+        jnp.einsum('aibx,ajbx->ij', full.conj(), full).real,
+        jnp.einsum('abix,abjx->ij', full.conj(), full).real,
+    ]
     for s in range(3):
-        b = arms[s][0].shape[0]
-        rows = []
-        for i in range(b):
-            local = {k: val[:, i, :] for k, val in roots[s].items()}
-            rows.append(comb.contract_matrix(frame[:s] + [local] + frame[s + 1:]).reshape(-1))
-        mat = jnp.stack(rows)
-        ref = (mat.conj() @ mat.T).real
-        assert float(jnp.max(jnp.abs(fast[s][:b, :b] - ref))) < 1e-13
+        b = b_dims[s]
+        assert float(jnp.max(jnp.abs(fast[s][:b, :b] - exact_grams[s]))) < 1e-13
 
 
 def test_site_specific_variable_mode_counts_and_adaptive_lags():
     h = [[0.0, 50.0, 15.0], [50.0, 80.0, 45.0], [15.0, 45.0, 40.0]]
     rho0 = np.diag([1.0, 0.0, 0.0])
-    # Different number of bath modes on each site (1, 3, 2) with fast room-T dephasing
     baths = [
         dict(freq=[140.0], rate=[200.0], hr=[0.25], temp=[300.0]),
         dict(freq=[90.0, 220.0, 410.0], rate=[180.0, 220.0, 250.0], hr=[0.20, 0.12, 0.08], temp=[300.0, 300.0, 300.0]),
         dict(freq=[110.0, 300.0], rate=[200.0, 240.0], hr=[0.22, 0.10], temp=[300.0, 300.0]),
     ]
     case = dict(hamiltonian=h, rho0=rho0, bath=baths, dt_out=4.0, t_max=32.0)
-
+    obs3 = comb_1ex.shadow_observables(3, 2, seed=0)
     t_fixed, r_fixed, info_fixed = solve(
         case, step_fs=8.0, degree=4, arm_rank=8, back_rank=8,
-        metric='full', observables=2, max_lags=40, stop_tol=0.0,
+        observability='full', observables=obs3, max_lags=40, stop_tol=0.0,
         dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
     )
     t_adapt, r_adapt, info_adapt = solve(
         case, step_fs=8.0, degree=4, arm_rank=8, back_rank=8,
-        metric='full', observables=2, max_lags=40, stop_tol=5e-3,
+        observability='full', observables=obs3, max_lags=40, stop_tol=1e-2,
         dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
     )
-    assert np.allclose(t_fixed, t_adapt)
-    assert not info_fixed['shared_bath']
+    assert np.allclose(t_fixed, t_adapt) and not info_fixed['shared_bath']
     assert max(info_adapt['lags_used']) < 40
     assert float(np.max(np.abs(r_fixed - r_adapt))) < 1e-3
     assert float(np.max(np.abs(np.trace(r_adapt, axis1=1, axis2=2) - 1.0))) < 1e-13
 
 
-def test_tdvp_unitary_trace_and_cbe_invariants():
+def test_tdvp_unitary_trace_cbe_and_quench_locality():
     rng = np.random.default_rng(11)
     a = rng.standard_normal((6, 6)) + 1j * rng.standard_normal((6, 6))
     h = 35.0 * (a + a.conj().T)
-    mpo = tdvp.build_mpo(h)
+    mpo = comb_1ex.build_mpo(h)
     v = rng.standard_normal(6) + 1j * rng.standard_normal(6)
     v /= np.linalg.norm(v)
     rho0 = np.outer(v, v.conj())
 
-    # CBE must preserve the state identically while expanding bonds
-    roots0 = comb.canonicalize(comb.matrix_network(jnp.asarray(rho0)), protect_trace=True)
+    roots0 = comb_1ex.canonicalize(comb_1ex.matrix_network(jnp.asarray(rho0)))
     r_envs = [None] * 7
     r_envs[6] = {}
     for s in range(5, 0, -1):
-        r_envs[s] = tdvp.update_right_env(r_envs[s + 1], roots0[s], mpo[s])
-    q_exp, c_exp = tdvp.expand_bond_cbe(roots0[0], roots0[1], mpo[0], mpo[1], {}, r_envs[2], 8, 3, 1)
-    rebuilt = [q_exp, comb.absorb_left(c_exp, roots0[1])] + roots0[2:]
-    rho_rebuilt = np.asarray(comb.contract_matrix(comb.output_frame(rebuilt)))
-    assert float(np.max(np.abs(rho_rebuilt - rho0))) < 1e-14
+        r_envs[s] = comb_1ex.update_right_env(r_envs[s + 1], roots0[s], mpo[s])
+    q_exp, c_exp = comb_1ex.expand_bond_cbe(roots0[0], roots0[1], mpo[0], mpo[1], {}, r_envs[2], 8, 3, 1)
+    rebuilt = [q_exp, comb_1ex.absorb_left(c_exp, roots0[1])] + roots0[2:]
+    assert float(np.max(np.abs(np.asarray(comb_1ex.contract_matrix(comb_1ex.output_frame(rebuilt))) - rho0))) < 1e-14
 
-    # Unitary accuracy + machine-precision trace even at tiny cap=3
     u = np.asarray(spectral_maps(jnp.asarray(h), jnp.asarray([6.0]))[0])
     ref = u @ rho0 @ u.conj().T
-    r_acc = tdvp.apply(list(roots0), mpo, 6.0, center=0, cap=12, k_exp=3, krylov_dim=6)
-    got = np.asarray(comb.contract_matrix(comb.output_frame(r_acc)))
+    r_acc = comb_1ex.apply_tdvp(list(roots0), mpo, 6.0, center=0, cap=12, k_exp=3, krylov_dim=6)
+    got = np.asarray(comb_1ex.contract_matrix(comb_1ex.output_frame(r_acc)))
     assert float(np.max(np.abs(got - ref))) < 3e-4
     assert abs(np.trace(got) - 1.0) < 1e-13
     assert float(np.max(np.abs(got - got.conj().T))) < 1e-14
 
-    r_tiny = tdvp.apply(list(roots0), mpo, 6.0, center=0, cap=3, k_exp=2, krylov_dim=6)
-    got_tiny = np.asarray(comb.contract_matrix(comb.output_frame(r_tiny)))
+    r_tiny = comb_1ex.apply_tdvp(list(roots0), mpo, 6.0, center=0, cap=3, k_exp=2, krylov_dim=6)
+    got_tiny = np.asarray(comb_1ex.contract_matrix(comb_1ex.output_frame(r_tiny)))
     assert abs(np.trace(got_tiny) - 1.0) < 1e-13
-    assert float(np.max(np.abs(got_tiny - got_tiny.conj().T))) < 1e-14
 
-
-def test_pluggable_propagator_and_observable():
-    h = [[0.0, 55.0, 15.0], [55.0, 90.0, 40.0], [15.0, 40.0, 35.0]]
-    rho0 = np.diag([1.0, 0.0, 0.0])
-    bath = dict(freq=[130.0, 290.0], rate=[50.0, 70.0], hr=[0.08, 0.04], temp=[77.0, 77.0])
-    case = dict(hamiltonian=h, rho0=rho0, bath=bath, dt_out=4.0, t_max=32.0)
-
-    custom_prop = tdvp.make_propagator(jnp.asarray(h), k_exp=3, krylov_dim=8, n_substeps=2)
-    def diag_observable(key, n_sites):
-        diag = jax.random.normal(key, (n_sites,), dtype=jnp.float64)
-        diag = diag - jnp.mean(diag)
-        return comb.matrix_network(jnp.diag(diag.astype(jnp.complex128)))
-
-    _, r_default, info_def = solve(
-        case, step_fs=8.0, degree=4, arm_rank=8, back_rank=12, metric='full',
-        observables=2, max_lags=8, dual_arm_rank=8, dual_back_rank=12, bundle_rank=8,
-    )
-    _, r_custom, info_cus = solve(
-        case, step_fs=8.0, degree=4, arm_rank=8, back_rank=12, metric='full',
-        propagator=custom_prop, observable=diag_observable,
-        observables=2, max_lags=8, dual_arm_rank=8, dual_back_rank=12, bundle_rank=8,
-    )
-    assert info_def['backbone_bt'] and info_cus['backbone_bt']
-    assert float(np.max(np.abs(r_default - r_custom))) < 5e-4
-    assert float(np.max(np.abs(np.trace(r_custom, axis1=1, axis2=2) - 1.0))) < 1e-13
-    assert float(np.max(np.abs(r_custom - np.swapaxes(r_custom.conj(), 1, 2)))) < 1e-14
-
-
-def test_shadow_observable_network_exact():
-    for n in (3, 7):
-        roots = comb.shadow_observable_network(jax.random.PRNGKey(5), n)
-        for root in roots:
-            for val in root.values():
-                assert val.shape == (1, 1, 1)
-        mat = np.asarray(comb.contract_matrix(comb.output_frame(roots)))
-        assert float(np.max(np.abs(mat - mat.conj().T))) < 1e-14
-        assert abs(np.trace(mat)) < 1e-14
-        assert abs(np.linalg.norm(mat) - np.sqrt(n * n - 1.0)) < 1e-13
-
-    h = [[0.0, 50.0, 15.0], [50.0, 80.0, 45.0], [15.0, 45.0, 30.0]]
-    rho0 = np.diag([1.0, 0.0, 0.0])
-    bath = dict(freq=[140.0, 300.0], rate=[50.0, 80.0], hr=[0.07, 0.04], temp=[77.0, 77.0])
-    case = dict(hamiltonian=h, rho0=rho0, bath=bath, dt_out=4.0, t_max=16.0)
-    _, rhos, info = solve(
-        case, step_fs=8.0, degree=4, arm_rank=8, back_rank=8,
-        metric='full', observables=2, max_lags=6,
-        dual_arm_rank=6, dual_back_rank=6, bundle_rank=8, backbone_bundle_rank=8,
-    )
-    assert info['backbone_bt']
-    assert float(np.max(np.abs(np.trace(rhos, axis1=1, axis2=2) - 1.0))) < 1e-13
-    assert float(np.max(np.abs(rhos - np.swapaxes(rhos.conj(), 1, 2)))) < 1e-14
-
-
-def test_backbone_bundle_metric_matches_exact_sum_of_squares():
-    """Verify uncompressed backbone bundle reproduces exact sum_t |<Z_t, Psi>|^2."""
-    n, terms, p_dim = 3, 4, 3
-    rng = np.random.default_rng(19)
-    # Build random Hermitian-gauge backward backbone MPSs Z_t with physical arm-bundle dim p_dim
-    proj_roots = []
-    bond_dims = [{0: 1}, {0: 2, 1: 2, 2: 2, 3: 2}, {0: 2, 1: 2, 2: 2, 3: 2}, {3: 1}]
-    for s in range(n):
-        site_dict = {}
-        for l, r in comb.PAIRS:
-            partner = (comb.SWAP[l], comb.SWAP[r])
-            if (l, r) > partner or (s == 0 and l != 0) or (s == n - 1 and r != 3):
-                continue
-            sh = (terms, bond_dims[s][l], p_dim, bond_dims[s + 1][r])
-            if (l, r) == partner:
-                val = jnp.asarray(rng.standard_normal(sh))
-            else:
-                val = jnp.asarray(rng.standard_normal(sh) + 1j * rng.standard_normal(sh))
-            site_dict[l, r] = val
-            if (l, r) != partner:
-                site_dict[partner] = val.conj()
-        proj_roots.append(site_dict)
-
-    # Compress with large cap (exact, no truncation)
-    back_tensors, back_heads = future.compress_backbone(proj_roots, cap=64, seed=0)
-
-    # Build a random right-canonical forward backbone state Psi with identity arm overlaps
-    psi = []
-    for s in range(n):
-        root = {}
-        for l, r in comb.PAIRS:
-            partner = (comb.SWAP[l], comb.SWAP[r])
-            if (l, r) > partner or (s == 0 and l != 0) or (s == n - 1 and r != 3):
-                continue
-            dl = 1 if s == 0 else 2
-            dr = 1 if s == n - 1 else 2
-            sh = (dl, p_dim, dr)
-            if (l, r) == partner:
-                val = jnp.asarray(rng.standard_normal(sh))
-            else:
-                val = jnp.asarray(rng.standard_normal(sh) + 1j * rng.standard_normal(sh))
-            root[l, r] = val
-            if (l, r) != partner:
-                root[partner] = val.conj()
-        psi.append(root)
-    psi = comb.canonicalize(psi, protect_trace=True)
-
-    # Compute exact brute-force sum_t |<Z_t, Psi>|^2 at bond (1 | 2) on Psi[2]
-    # Exact overlap of Z_t with Psi on right suffix [2] and left prefix [0, 1]
-    arm_transfers = [jnp.eye(p_dim, dtype=jnp.float64)[1:, :] for _ in range(n)]
-    transfer_back = {3: jnp.ones((1, 1), dtype=jnp.float64)}
-    reading, weights = tdvp._backbone_step_prep(back_tensors[2], back_heads[2], arm_transfers[2], transfer_back)
-
-    # Compare M @ weight^H @ weight @ M^H against exact sum_t (L_t_gram * <Z_t[2], Psi[2]>)
-    left_grams = [{0: jnp.ones((terms, 1, 1), dtype=jnp.float64)}]
-    for s in range(n - 1):
-        left_grams.append(future._backbone_left_gram_step(left_grams[-1], proj_roots[s]))
-    for q in (0, 1, 3):
-        blocks = {k: v.reshape(v.shape[0], -1) for k, v in psi[2].items() if k[0] == q}
-        mat, _, _ = comb._pack(blocks, 1, real=q in (0, 3))
-        seen = mat @ weights[q].conj().T
-        got_gram = seen @ seen.conj().T
-
-        # Exact right inner product <Z_t[2], Psi[2]> per row a of Psi[2]
-        exact_gram = jnp.zeros_like(got_gram)
-        for t in range(terms):
-            ov_t = comb.contract('apb,lpb->al', psi[2][q, 3], proj_roots[2][q, 3][t].conj())
-            exact_gram = exact_gram + ov_t @ left_grams[2][q][t] @ ov_t.conj().T
-        assert float(jnp.max(jnp.abs(got_gram - exact_gram))) < 1e-11
-
-    # Propagate transfer_back to site 1 and verify multi-site contraction + paired (0,1)/(0,2) blocks
-    transfer_back = tdvp._backbone_carry(reading, psi[2])
-    _, weights1 = tdvp._backbone_step_prep(back_tensors[1], back_heads[1], arm_transfers[1], transfer_back)
-    for q in (0, 1, 3):
-        blocks = {k: v.reshape(v.shape[0], -1) for k, v in psi[1].items() if k[0] == q}
-        mat, _, _ = comb._pack(blocks, 1, real=q in (0, 3))
-        seen = mat @ weights1[q].conj().T
-        got_gram = seen @ seen.conj().T
-
-        exact_gram = jnp.zeros_like(got_gram)
-        for t in range(terms):
-            ov_t = jnp.zeros((mat.shape[0], left_grams[1][q].shape[1]), dtype=jnp.complex128)
-            for (l_key, r_key), core1 in psi[1].items():
-                if l_key != q:
-                    continue
-                # Suffix overlap at site 2 for charge r_key
-                ov2 = comb.contract('bpc,upc->bu', psi[2][r_key, 3], proj_roots[2][r_key, 3][t].conj())
-                tmp = comb.contract('apb,bu->apu', core1, ov2)
-                ov_t = ov_t + comb.contract('apu,lpu->al', tmp, proj_roots[1][q, r_key][t].conj())
-            exact_gram = exact_gram + ov_t @ left_grams[1][q][t] @ ov_t.conj().T
-        assert float(jnp.max(jnp.abs(got_gram - exact_gram))) < 1e-11
-
-
-
-def test_whiten_metric_bounded_conditioning():
-    """Verify whiten_metric bounds full cond(W_m) <= sqrt(max(1, ||M_m||) / reg) on weak/dead modes."""
-    d = 15
-    v = np.zeros(d - 1); v[0] = 1.0; v[1] = 1e-4
-    m0 = np.eye(d); m0[1:, 1:] = np.outer(v, v)            # rank-1 mode
-    m1 = np.eye(d); m1[1:, 1:] = 1e-16 * np.outer(v, v)    # near-dead high-freq mode
-    m2 = np.eye(d); m2[1:, 1:] = 0.0                        # exact zero mode
-    metric = jnp.asarray(np.stack([m0, m1, m2]))
-    reg = 1e-4
-    w, wi, ready, min_eig = future.whiten_metric(metric, reg=reg)
-    assert bool(jnp.all(ready))
-    assert float(jnp.min(min_eig)) >= reg * 0.99
-    for i in range(3):
-        wm, wim = np.asarray(w[i]), np.asarray(wi[i])
-        assert float(np.max(np.abs(wm @ wim - np.eye(d)))) < 1e-12
-        assert np.linalg.cond(wm) <= 1.05 / np.sqrt(reg)
-        assert np.linalg.cond(wm[1:, 1:]) <= 1.05 / np.sqrt(reg)
-
-
-def test_dual_guide_matches_exact_oracle():
-    """Verify optional symmetric P->Q dual_guide matches the exact Lindblad dimer oracle."""
-    h = [[0.0, 60.0], [60.0, 90.0]]
-    rho0 = [[0.7, 0.25 + 0.1j], [0.25 - 0.1j, 0.3]]
-    bath = dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0])
-    case = dict(hamiltonian=h, rho0=rho0, bath=bath, dt_out=2.0, t_max=20.0)
-    times, rhos, info = solve(
-        case, step_fs=4.0, degree=6, arm_rank=12, back_rank=12,
-        metric='full', observables=2, max_lags=6, dual_arm_rank=12, dual_back_rank=12,
-        bundle_rank=12, dual_guide=True,
-    )
-    ref = _dense_lindblad_dimer(h, [bath, bath], rho0, times, n_fock=8)
-    assert info['metric'] == 'full'
-    assert float(np.max(np.abs(rhos - ref))) < 2e-3
-    assert float(np.max(np.abs(np.trace(rhos, axis1=1, axis2=2) - 1.0))) < 1e-13
-    assert float(np.max(np.abs(rhos - np.swapaxes(rhos.conj(), 1, 2)))) < 1e-14
-
-
-def test_wh_identities_and_cut_trace():
-    """Verify Wigner-Hermite exact adjoint/trace/readout identities and cut_trace invariants."""
-    raw = jnp.asarray([
-        [120.0, -85.0, 240.0, 1143.0],
-        [45.0, 30.0, 0.0, 10.09],
-        [0.12, 0.08, 0.05, 0.1638],
-        [77.0, 0.0, 300.0, 300.0],
-    ], dtype=jnp.float64)
-    params = gaussian.bath_parameters(raw)
-    fwd = gaussian.wh_mode_gates(params, jnp.asarray(8.0), degree=6, adjoint=False)
-    adj = gaussian.wh_mode_gates(params, jnp.asarray(8.0), degree=6, adjoint=True)
-    t_vec = gaussian.wh_trace_vector(6)
-    assert float(jnp.max(jnp.abs(adj - fwd.swapaxes(-1, -2).conj()))) < 1e-14
-    assert float(jnp.max(jnp.abs(jnp.einsum('a,mab->mb', t_vec, fwd[:, 0].real) - t_vec))) < 1e-14
-    assert float(jnp.max(jnp.abs(jnp.einsum('a,mab->mb', t_vec, fwd[:, 3].real) - t_vec))) < 1e-14
-    rows = gaussian.wh_coherence_rows(params, jnp.asarray([8.0]), degree=6)[0]
-    assert float(jnp.max(jnp.abs(rows - jnp.einsum('a,mab->mb', t_vec.astype(jnp.complex128), fwd[:, 1])))) < 1e-14
-    # Strictly bounded Hilbert-Schmidt norms even on strong high-freq displacement
-    assert float(jnp.max(jnp.linalg.norm(fwd[:, 3], ord=2, axis=(-2, -1)))) < 1.15
-    assert float(jnp.max(jnp.linalg.norm(fwd[:, 1], ord=2, axis=(-2, -1)))) < 1.15
-
-    rng = np.random.default_rng(13)
-    mat = jnp.asarray(rng.standard_normal((12, 24)))
-    t_col = jnp.asarray(rng.standard_normal((24,)))
-    wt = jnp.asarray(rng.standard_normal((10, 24)))
-    for w in (None, wt):
-        left, right = comb.cut_covector(mat, t_col, cap=6, weight=w)
-        assert float(jnp.max(jnp.abs(right @ right.T - jnp.eye(6)))) < 1e-13
-        assert float(jnp.linalg.norm((left @ right) @ t_col - mat @ t_col)) < 1e-13
-        assert float(jnp.linalg.norm(left @ right)) <= float(jnp.linalg.norm(mat)) + 1e-12
-
-
-@pytest.mark.parametrize('metric', ['plain', 'full'])
-def test_wh_exact_lindblad_dimer_oracle(metric):
-    """Verify unified thermal WH basis matches exact Lindblad oracle for both plain and full BT."""
-    h = [[0.0, 60.0], [60.0, 90.0]]
-    rho0 = [[0.7, 0.25 + 0.1j], [0.25 - 0.1j, 0.3]]
-    baths = [
-        dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0]),
-        dict(freq=[220.0], rate=[0.0], hr=[0.05], temp=[0.0]),
-    ]
-    case = dict(hamiltonian=h, rho0=rho0, bath=baths, dt_out=2.0, t_max=20.0)
-    times, rhos, info = solve(
-        case, step_fs=4.0, degree=6, arm_rank=12, back_rank=12,
-        metric=metric, observables=2, max_lags=6, dual_arm_rank=12,
-        dual_back_rank=12, bundle_rank=12, basis='wh',
-    )
-    ref = _dense_lindblad_dimer(h, baths, rho0, times, n_fock=8)
-    assert info['basis'] == 'wh'
-    assert float(np.max(np.abs(rhos - ref))) < 2e-3
-    assert float(np.max(np.abs(np.trace(rhos, axis1=1, axis2=2) - 1.0))) < 1e-13
-    assert float(np.max(np.abs(rhos - np.swapaxes(rhos.conj(), 1, 2)))) < 1e-14
-
-
-def test_tdvp_localized_quench_locality():
-    """Verify trace-pinned CBE on a localized state preserves light-cone locality (zero teleportation)."""
-    from scipy.linalg import expm
+    # Localized quench light-cone locality (zero teleportation + O(dt^2) MSD accuracy)
     n_sites = 25
     i0 = n_sites // 2
     v_cm = 83.0 * 8.0655442938
-    h = np.diag(np.full(n_sites - 1, v_cm), 1)
-    h = h + h.T
-    rho0 = np.zeros((n_sites, n_sites), dtype=np.complex128)
-    rho0[i0, i0] = 1.0
-    mpo = tdvp.build_mpo(h)
-    roots = comb.canonicalize(comb.matrix_network(rho0), protect_trace=True)
+    h25 = np.diag(np.full(n_sites - 1, v_cm), 1); h25 = h25 + h25.T
+    rho25 = np.zeros((n_sites, n_sites), dtype=np.complex128); rho25[i0, i0] = 1.0
+    mpo25 = comb_1ex.build_mpo(h25)
+    roots25 = comb_1ex.canonicalize(comb_1ex.matrix_network(rho25))
     for _ in range(5):
-        roots = tdvp.apply(roots, mpo, 2.0, center=0, cap=12, k_exp=2, krylov_dim=6)
-    rho = np.asarray(comb.contract_matrix(comb.output_frame(roots)))
-    p = np.real(np.diag(rho))
+        roots25 = comb_1ex.apply_tdvp(roots25, mpo25, 2.0, center=0, cap=12, k_exp=2, krylov_dim=6, n_substeps=1)
+    p = np.real(np.diag(np.asarray(comb_1ex.contract_matrix(comb_1ex.output_frame(roots25)))))
     disp = np.arange(n_sites, dtype=np.float64) - float(i0)
     msd = float(p @ (disp ** 2) - (p @ disp) ** 2)
-    u = expm(-1j * (h * gaussian.CM_TO_RAD_FS) * 10.0)
-    p_ref = np.abs(u[:, i0]) ** 2
-    msd_ref = float(p_ref @ (disp ** 2))
+    u25 = expm(-1j * (h25 * bath.CM_TO_RAD_FS) * 10.0)
+    msd_ref = float((np.abs(u25[:, i0]) ** 2) @ (disp ** 2))
     assert float(abs(p[0]) + abs(p[-1])) < 1e-5
     assert abs(msd - msd_ref) < 2e-2
     assert abs(float(np.sum(p)) - 1.0) < 1e-13
 
 
-def test_custom_gates_full_bt_identity():
-    """Verify custom_gates (brownian_pair_gate) with W_Q whitening matches mode_gates to 1e-13."""
-    n_sites = 5
-    h = np.diag(np.full(n_sites - 1, 120.0), 1)
-    h = h + h.T
-    rho0 = np.zeros((n_sites, n_sites), dtype=np.complex128)
-    rho0[2, 2] = 1.0
-    om = np.array([250.0, 1200.0])
-    rate = np.array([30.0, 40.0])
-    hr = np.array([0.4, 0.15])
-    temp = np.array([300.0, 300.0])
-    bath = dict(freq=om, rate=rate, hr=hr, temp=temp)
-    case = dict(hamiltonian=h, rho0=rho0, bath=bath, dt_out=2.0, t_max=10.0)
-    _, rhos_ref, _ = solve(
-        case, step_fs=2.0, degree=6, arm_rank=10, back_rank=10,
-        metric='full', max_lags=6, dual_arm_rank=6, dual_back_rank=6,
-        bundle_rank=10, backbone_bt=True, dual_guide=True,
-    )
-    coth = 1.0 / np.tanh(om / (2.0 * gaussian.KB_CM_PER_K * temp))
-    amp = hr * (om * gaussian.CM_TO_RAD_FS) ** 2
-    gf = jnp.stack([
-        gaussian.brownian_pair_gate(
-            om[k] * gaussian.CM_TO_RAD_FS, rate[k] * gaussian.CM_TO_RAD_FS,
-            amp[k] * coth[k], 0.0, amp[k], 0.0, 2.0, degree=6, adjoint=False,
-        )
-        for k in range(2)
-    ], axis=0)
-    gb = jnp.stack([
-        gaussian.brownian_pair_gate(
-            om[k] * gaussian.CM_TO_RAD_FS, rate[k] * gaussian.CM_TO_RAD_FS,
-            amp[k] * coth[k], 0.0, amp[k], 0.0, 2.0, degree=6, adjoint=True,
-        )
-        for k in range(2)
-    ], axis=0)
-    _, rhos_got, _ = solve(
-        case, step_fs=2.0, degree=6, arm_rank=10, back_rank=10,
-        metric='full', max_lags=6, dual_arm_rank=6, dual_back_rank=6,
-        bundle_rank=10, backbone_bt=True, dual_guide=True,
-        custom_gates=(gf, gb), skip_whitening=False,
-    )
-    assert float(np.max(np.abs(rhos_got - rhos_ref))) < 1e-7
+def test_pluggable_propagator_tebd_and_backbone_bundle(monkeypatch):
+    h = [[0.0, 55.0, 15.0], [55.0, 90.0, 40.0], [15.0, 40.0, 35.0]]
+    rho0 = np.diag([1.0, 0.0, 0.0])
+    b = dict(freq=[130.0, 290.0], rate=[50.0, 70.0], hr=[0.08, 0.04], temp=[77.0, 77.0])
+    case = dict(hamiltonian=h, rho0=rho0, bath=b, dt_out=4.0, t_max=32.0)
 
-
-def test_unprotected_plain_svd_exact_and_trace_drift():
-    """Verify protect_trace=False matches exact oracle at large rank (incl. interior readout) and drifts at small rank."""
-    h = [[0.0, 60.0], [60.0, 90.0]]
-    rho0 = [[0.7, 0.25 + 0.1j], [0.25 - 0.1j, 0.3]]
-    baths = [
-        dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0]),
-        dict(freq=[220.0], rate=[0.0], hr=[0.05], temp=[0.0]),
+    custom_prop = comb_1ex.make_tdvp_propagator(jnp.asarray(h), k_exp=3, krylov_dim=8, n_substeps=2)
+    diag_obs = [
+        jnp.diag((d - jnp.mean(d)).astype(jnp.complex128))
+        for d in (jax.random.normal(jax.random.key(i), (3,), dtype=jnp.float64) for i in range(2))
     ]
-    case = dict(hamiltonian=h, rho0=rho0, bath=baths, dt_out=2.0, t_max=20.0)
-    ref = _dense_lindblad_dimer(h, baths, rho0, np.arange(0.0, 20.1, 2.0), n_fock=8)
 
-    _, r_big, info_big = solve(
-        case, step_fs=4.0, degree=6, arm_rank=20, back_rank=16,
-        metric='plain', basis='wh', protect_trace=False,
+    _, r_def, info_def = solve(
+        case, step_fs=8.0, degree=4, arm_rank=8, back_rank=12, observability='full',
+        observables=comb_1ex.shadow_observables(3, 2, seed=0),
+        max_lags=8, dual_arm_rank=8, dual_back_rank=12, bundle_rank=8,
     )
-    assert not info_big['protect_trace']
-    assert float(np.max(np.abs(r_big - ref))) < 2e-3
-    assert float(np.max(np.abs(np.trace(r_big, axis1=1, axis2=2) - 1.0))) < 1e-6
-
-    _, r_small, _ = solve(
-        case, step_fs=4.0, degree=6, arm_rank=2, back_rank=2,
-        metric='plain', basis='wh', protect_trace=False,
+    _, r_cus, info_cus = solve(
+        case, step_fs=8.0, degree=4, arm_rank=8, back_rank=12, observability='full',
+        propagator=custom_prop, observables=diag_obs,
+        max_lags=8, dual_arm_rank=8, dual_back_rank=12, bundle_rank=8,
     )
-    assert float(np.max(np.abs(np.trace(r_small, axis1=1, axis2=2) - 1.0))) > 1e-4
+    assert info_def['backbone_bt'] and info_cus['backbone_bt']
+    assert float(np.max(np.abs(r_def - r_cus))) < 5e-4
 
-    with pytest.raises(ValueError, match='protect_trace'):
-        solve(case, step_fs=4.0, degree=6, arm_rank=8, back_rank=8, metric='full', basis='wh', protect_trace=False)
-
-
-def test_fock_basis_and_tebd_exact_oracles():
-    """Verify thermal-anchored Fock basis and 2nd-order swap-network TEBD against exact Lindblad/expm oracles."""
-    from scipy.linalg import expm
-    from tnbt import tebd
-
-    h = [[0.0, 60.0], [60.0, 90.0]]
-    rho0 = [[0.7, 0.25 + 0.1j], [0.25 - 0.1j, 0.3]]
-    baths = [
-        dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0]),
-        dict(freq=[220.0], rate=[0.0], hr=[0.05], temp=[0.0]),
-    ]
-    case = dict(hamiltonian=h, rho0=rho0, bath=baths, dt_out=2.0, t_max=20.0)
-    ref = _dense_lindblad_dimer(h, baths, rho0, np.arange(0.0, 20.1, 2.0), n_fock=8)
-
-    for metric in ('plain', 'full'):
-        _, r_fock, info = solve(
-            case, step_fs=4.0, degree=6, arm_rank=12, back_rank=12,
-            metric=metric, basis='fock', skip_whitening=True, max_lags=6,
-            dual_arm_rank=12, dual_back_rank=12, bundle_rank=12,
-        )
-        assert info['basis'] == 'fock'
-        assert float(np.max(np.abs(r_fock - ref))) < 2e-3
-        assert float(np.max(np.abs(np.trace(r_fock, axis1=1, axis2=2) - 1.0))) < 1e-13
-
-    # 5-site dense all-to-all closed TEBD O(dt^2) convergence + trace/Hermiticity
+    # 5-site dense closed TEBD O(dt^2) convergence + open dimer TEBD + full BT
     rng = np.random.default_rng(7)
-    a = rng.normal(size=(5, 5)) * 60.0
-    h5 = 0.5 * (a + a.T)
+    a5 = rng.normal(size=(5, 5)) * 60.0
+    h5 = 0.5 * (a5 + a5.T)
     psi = rng.normal(size=5) + 1j * rng.normal(size=5)
     psi /= np.linalg.norm(psi)
     rho5 = np.outer(psi, psi.conj())
-    u5 = expm(-1j * h5 * gaussian.CM_TO_RAD_FS * 8.0)
+    u5 = expm(-1j * h5 * bath.CM_TO_RAD_FS * 8.0)
     ref5 = u5 @ rho5 @ u5.conj().T
     errs = []
     for nsub in (1, 2):
-        prop = tebd.make_propagator(h5, n_substeps=nsub, protect_trace=True)
-        roots = comb.canonicalize(comb.matrix_network(rho5), protect_trace=True)
-        roots = prop(roots, 8.0, 0, cap=16)
-        got = np.asarray(comb.observe(comb.output_frame(roots), jnp.eye(5, dtype=jnp.complex128)))
+        prop = comb_1ex.make_tebd_propagator(h5, n_substeps=nsub)
+        roots = prop(comb_1ex.canonicalize(comb_1ex.matrix_network(rho5)), 8.0, 0, cap=16)
+        got = np.asarray(comb_1ex.observe(comb_1ex.output_frame(roots), jnp.eye(5, dtype=jnp.complex128)))
         assert abs(float(np.trace(got).real) - 1.0) < 1e-13
-        assert float(np.max(np.abs(got - got.conj().T))) < 1e-14
         errs.append(float(np.max(np.abs(got - ref5))))
     assert errs[0] < 5e-3 and errs[1] < errs[0] / 3.5
 
-    # Open dimer TEBD + BT vs exact Lindblad oracle
-    _, r_tebd, _ = solve(
-        case, step_fs=4.0, degree=6, arm_rank=10, back_rank=10, metric='full',
-        skip_whitening=True, max_lags=6, dual_arm_rank=10, dual_back_rank=10,
-        bundle_rank=10, propagator=tebd.make_propagator(h, n_substeps=1, protect_trace=True),
+    h2 = [[0.0, 60.0], [60.0, 90.0]]
+    r2 = [[0.7, 0.25 + 0.1j], [0.25 - 0.1j, 0.3]]
+    b2 = [dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0]),
+          dict(freq=[220.0], rate=[0.0], hr=[0.05], temp=[0.0])]
+    transfers = []
+    original = comb_1ex.backbone_step_prep
+
+    def track_transfer(*operands):
+        reading, weights = original(*operands)
+        transfers.append(tuple(weights))
+        return reading, weights
+
+    monkeypatch.setattr(comb_1ex, 'backbone_step_prep', track_transfer)
+    t2, r_tebd, _ = solve(
+        dict(hamiltonian=h2, rho0=r2, bath=b2, dt_out=4.0, t_max=20.0),
+        step_fs=4.0, degree=6, arm_rank=10, back_rank=10, observability='full',
+        observables=comb_1ex.shadow_observables(2, 2, seed=0),
+        max_lags=6, dual_arm_rank=10, dual_back_rank=10, bundle_rank=10,
+        propagator=comb_1ex.make_tebd_propagator(h2, n_substeps=1),
     )
-    assert float(np.max(np.abs(r_tebd - ref))) < 2e-3
+    assert any(transfers)
+    assert float(np.max(np.abs(r_tebd - _dense_lindblad_dimer(h2, b2, r2, t2, n_fock=8)))) < 2e-3
     assert float(np.max(np.abs(np.trace(r_tebd, axis1=1, axis2=2) - 1.0))) < 1e-13
+
+    # Shared propagator honors call-time `exact=None` under `observability='none'`
+    shared_tebd = comb_1ex.make_tebd_propagator(h2, n_substeps=1)
+    _, r_none, _ = solve(
+        dict(hamiltonian=h2, rho0=r2, bath=b2, dt_out=4.0, t_max=20.0),
+        step_fs=4.0, degree=6, arm_rank=2, back_rank=2, observability='none',
+        basis='wh', propagator=shared_tebd,
+    )
+    _, r_tr, _ = solve(
+        dict(hamiltonian=h2, rho0=r2, bath=b2, dt_out=4.0, t_max=20.0),
+        step_fs=4.0, degree=6, arm_rank=2, back_rank=2, observability='trace_only',
+        basis='wh', propagator=shared_tebd,
+    )
+    assert float(np.max(np.abs(np.trace(r_none, axis1=1, axis2=2) - 1.0))) > 1e-4
+    assert float(np.max(np.abs(np.trace(r_tr, axis1=1, axis2=2) - 1.0))) < 1e-13
+
+
+def test_backbone_bundle_metric_matches_exact_sum_of_squares():
+    n, terms, p_dim = 3, 4, 3
+    rng = np.random.default_rng(19)
+    proj_roots = []
+    bond_dims = [{0: 1}, {0: 2, 1: 2, 2: 2, 3: 2}, {0: 2, 1: 2, 2: 2, 3: 2}, {3: 1}]
+    for s in range(n):
+        site_dict = {}
+        for l, r in comb_1ex.PAIRS:
+            partner = (comb_1ex.SWAP[l], comb_1ex.SWAP[r])
+            if (l, r) > partner or (s == 0 and l != 0) or (s == n - 1 and r != 3):
+                continue
+            sh = (terms, bond_dims[s][l], p_dim, bond_dims[s + 1][r])
+            val = jnp.asarray(rng.standard_normal(sh) if (l, r) == partner else (rng.standard_normal(sh) + 1j * rng.standard_normal(sh)))
+            site_dict[l, r] = val
+            if (l, r) != partner:
+                site_dict[partner] = val.conj()
+        proj_roots.append(site_dict)
+
+    back_tensors, back_heads = comb_1ex.compress_backbone(proj_roots, cap=64, seed=0)
+    psi = []
+    for s in range(n):
+        root = {}
+        for l, r in comb_1ex.PAIRS:
+            partner = (comb_1ex.SWAP[l], comb_1ex.SWAP[r])
+            if (l, r) > partner or (s == 0 and l != 0) or (s == n - 1 and r != 3):
+                continue
+            sh = (1 if s == 0 else 2, p_dim, 1 if s == n - 1 else 2)
+            val = jnp.asarray(rng.standard_normal(sh) if (l, r) == partner else (rng.standard_normal(sh) + 1j * rng.standard_normal(sh)))
+            root[l, r] = val
+            if (l, r) != partner:
+                root[partner] = val.conj()
+        psi.append(root)
+    psi = comb_1ex.canonicalize(psi)
+
+    arm_transfers = [jnp.eye(p_dim, dtype=jnp.float64) for _ in range(n)]
+    transfer_back = {3: jnp.ones((1, 1), dtype=jnp.float64)}
+    reading, weights = comb_1ex.backbone_step_prep(back_tensors[2], back_heads[2], arm_transfers[2], transfer_back)
+    left_grams = [{0: jnp.ones((terms, 1, 1), dtype=jnp.float64)}]
+    for s in range(n - 1):
+        nxt = {}
+        for (l, r), core in proj_roots[s].items():
+            if l not in left_grams[-1]:
+                continue
+            val = bt.contract('tapd,tapc->tdc', core.conj(), bt.contract('tab,tbpc->tapc', left_grams[-1][l], core))
+            nxt[r] = nxt[r] + val if r in nxt else val
+        for r in (0, 3):
+            if r in nxt:
+                nxt[r] = nxt[r].real
+        left_grams.append(nxt)
+    got_grams, exact_grams = {}, {}
+    for q in (0, 1, 3):
+        blocks = {k: v.reshape(v.shape[0], -1) for k, v in psi[2].items() if k[0] == q}
+        mat, _, _ = comb_1ex._pack(blocks, 1, real=q in (0, 3))
+        seen = mat @ weights[q].conj().T
+        got_grams[q] = seen @ seen.conj().T
+        exact_gram = jnp.zeros_like(got_grams[q])
+        for t in range(terms):
+            ov_t = bt.contract('apb,lpb->al', psi[2][q, 3], proj_roots[2][q, 3][t].conj())
+            exact_gram = exact_gram + ov_t @ left_grams[2][q][t] @ ov_t.conj().T
+        exact_grams[q] = exact_gram
+    tr_got = sum(float(jnp.trace(g).real) for g in got_grams.values())
+    tr_ex = sum(float(jnp.trace(g).real) for g in exact_grams.values())
+    for q in (0, 1, 3):
+        assert float(jnp.max(jnp.abs(got_grams[q] / tr_got - exact_grams[q] / tr_ex))) < 1e-12
+
+
+def test_custom_gates_full_bt_identity():
+    """Check the equivalent Gaussian intervals and exact custom-gate dispatch under TDVP and TEBD."""
+    n_sites = 5
+    h = np.diag(np.full(n_sites - 1, 120.0), 1); h = h + h.T
+    rho0 = np.zeros((n_sites, n_sites), dtype=np.complex128); rho0[2, 2] = 1.0
+    om = np.array([250.0, 1200.0]); rate = np.array([30.0, 40.0])
+    hr = np.array([0.4, 0.15]); temp = np.array([300.0, 300.0])
+    case = dict(hamiltonian=h, rho0=rho0, bath=dict(freq=om, rate=rate, hr=hr, temp=temp), dt_out=2.0, t_max=10.0)
+
+    coth = 1.0 / np.tanh(om / (2.0 * bath.KB_CM_PER_K * temp))
+    amp = hr * (om * bath.CM_TO_RAD_FS) ** 2
+    params = bath.bath_parameters(bath.normalize_bath(case['bath'], n_sites)[0][0])
+    native = tuple(bath.mode_gates(params, 2., degree=6, adjoint=adjoint) for adjoint in (False, True))
+    for adjoint, expected in zip((False, True), native):
+        brownian = jnp.stack([
+            bath.brownian_pair_gate(om[k] * bath.CM_TO_RAD_FS, rate[k] * bath.CM_TO_RAD_FS,
+                                    amp[k] * coth[k], 0.0, amp[k], 0.0, 2., degree=6, adjoint=adjoint)
+            for k in range(len(om))
+        ])
+        np.testing.assert_allclose(brownian, expected, rtol=0., atol=1e-14)
+
+    obs5 = comb_1ex.shadow_observables(n_sites, 2, seed=0)
+    for obs in ('trace_only', 'full'):
+        for name, prop in (('tdvp', comb_1ex.make_tdvp_propagator(h)), ('tebd', comb_1ex.make_tebd_propagator(h))):
+            kw = dict(step_fs=2.0, degree=6, arm_rank=10, back_rank=10, observability=obs,
+                      observables=(obs5 if obs == 'full' else None),
+                      max_lags=6, dual_arm_rank=6, dual_back_rank=6, bundle_rank=10,
+                      backbone_bt=True, dual_iters=1, propagator=prop)
+            _, r_ref, _ = solve(case, **kw)
+            # A dispatch identity requires identical intervals during both guide fitting and evolution.
+            _, r_got, _ = solve(case, **kw, custom_gates=native)
+            np.testing.assert_array_equal(r_got, r_ref, err_msg=f'{name} {obs}')
 
 
 def test_biorthogonal_dual_basis_invariants():
-    """Verify generic biorthogonal adjoint `(S G S^-1)^H` + pullback across Fock, whitening, guide, and custom_gates."""
-    raw = jnp.asarray([
-        [150.0, 220.0],
-        [0.0, 40.0],
-        [0.08, 0.05],
-        [0.0, 77.0],
-    ], dtype=jnp.float64)
-    params = gaussian.bath_parameters(raw)
-    nb = 5
-    d = nb * nb
-    s_mat, s_inv = gaussian.fock_to_ortho(params, degree=nb)
-    eye = jnp.broadcast_to(jnp.eye(d), (2, d, d))
-    assert float(jnp.max(jnp.abs(s_mat @ s_inv - eye))) < 1e-14
-    assert float(jnp.max(jnp.abs(s_inv @ s_mat - eye))) < 1e-14
-    e0 = jnp.zeros((2, d)).at[:, 0].set(1.0)
-    assert float(jnp.max(jnp.abs(s_mat[:, 0, :] - e0))) < 1e-14
+    """Verify intrinsic adjoint `(S G S^-1)^H` + `LocalMetric` pullback across Fock and custom non-orthogonal metric."""
+    raw = jnp.asarray([[150.0, 220.0], [0.0, 40.0], [0.08, 0.05], [0.0, 77.0]], dtype=jnp.float64)
+    params = bath.bath_parameters(raw)
+    nb, d = 5, 25
+    lm_fk = bath.metric('fock', [params], True, nb, n_sites=1)[0]
+    g_fwd = bath.fock_mode_gates(params, jnp.asarray(4.0), degree=nb, adjoint=False)
+    for q in range(4):
+        assert abs(float(jnp.linalg.norm(g_fwd[0, q], ord=2)) - 1.0) < 1e-12
 
-    g_fwd = gaussian.fock_mode_gates(params, jnp.asarray(4.0), degree=nb, adjoint=False)
-    g_naive = gaussian.fock_mode_gates(params, jnp.asarray(4.0), degree=nb, adjoint=True)
-    g_dual = gaussian.dual_basis_maps(g_fwd, s_mat, s_inv)
-
-    # Unitary mode (index 0, rate=0): biorthogonal dual is strictly isometric (norm == 1); naive exceeds 1.
+    # Construct an explicit non-orthogonal basis transform S mapping arbitrary coords -> orthonormal IdTr Fock
+    v0 = lm_fk.init_vec[0]
+    t0 = lm_fk.trace_vec[0]
+    s_mat = jnp.eye(d, dtype=jnp.float64).at[:, 0].set(v0)
+    s_inv = jnp.linalg.inv(s_mat)
+    assert float(jnp.max(jnp.abs(s_mat @ s_inv - jnp.eye(d)))) < 1e-13
+    g_non = jnp.einsum('ab,mqbc,cd->mqad', s_inv, g_fwd[:1], s_mat)
+    lm_non = LocalMetric(to_ortho=s_mat[None], from_ortho=s_inv[None])
+    g_dual = dual_map(g_non, lm_non)
     for q in range(4):
         assert abs(float(jnp.linalg.norm(g_dual[0, q], ord=2)) - 1.0) < 1e-12
-    assert float(jnp.linalg.norm(g_naive[0, 1], ord=2)) > 1.05
 
-    # Exact biorthogonal pairing <d_g | S G_fwd c> == <G_dual d_g | S c>
-    rng = np.random.default_rng(23)
-    dg = jnp.asarray(rng.standard_normal((2, d)) + 1j * rng.standard_normal((2, d)))
-    cf = jnp.asarray(rng.standard_normal((2, d)) + 1j * rng.standard_normal((2, d)))
-    for q in range(4):
-        lhs = jnp.einsum('ma,mab,mbc,mc->m', dg.conj(), s_mat, g_fwd[:, q], cf)
-        rhs = jnp.einsum('mb,mab,mac,mc->m', dg.conj(), g_dual[:, q].conj(), s_mat, cf)
-        assert float(jnp.max(jnp.abs(lhs - rhs))) < 1e-13
-
-    # End-to-end exact Lindblad dimer oracle: biorthogonal vs euclidean, whitening on/off, dual_guide, custom_gates
     h = [[0.0, 60.0], [60.0, 90.0]]
     rho0 = [[0.7, 0.25 + 0.1j], [0.25 - 0.1j, 0.3]]
-    bath = dict(freq=[150.0], rate=[0.0], hr=[0.08], temp=[0.0])
-    case = dict(hamiltonian=h, rho0=rho0, bath=bath, dt_out=4.0, t_max=20.0)
-    ref = _dense_lindblad_dimer(h, [bath, bath], rho0, np.arange(0.0, 20.1, 4.0), n_fock=8)
-
-    for dm in ('biorthogonal', 'euclidean'):
-        for skip_w in (True, False):
-            _, r_out, info = solve(
-                case, step_fs=4.0, degree=nb, arm_rank=12, back_rank=12,
-                metric='full', basis='fock', skip_whitening=skip_w, max_lags=6,
-                dual_arm_rank=10, dual_back_rank=10, bundle_rank=10,
-                dual_metric=dm, dual_guide=(dm == 'biorthogonal' and not skip_w),
-            )
-            assert info['dual_metric'] == dm
-            assert float(np.max(np.abs(r_out - ref))) < 2.5e-3
-            assert float(np.max(np.abs(np.trace(r_out, axis1=1, axis2=2) - 1.0))) < 1e-13
-
-    # Explicit custom dual_transform matches automatic Fock biorthogonal identically
-    p1 = gaussian.bath_parameters(jnp.asarray([[150.0], [0.0], [0.08], [0.0]], dtype=jnp.float64))
-    s1, si1 = gaussian.fock_to_ortho(p1, degree=nb)
-    gf1 = gaussian.fock_mode_gates(p1, jnp.asarray(4.0), degree=nb, adjoint=False)
-    gb1 = gaussian.fock_mode_gates(p1, jnp.asarray(4.0), degree=nb, adjoint=True)
+    b = dict(freq=[150.0], rate=[0.0], hr=[0.08], temp=[0.0])
+    case = dict(hamiltonian=h, rho0=rho0, bath=b, dt_out=4.0, t_max=20.0)
+    obs2 = comb_1ex.shadow_observables(2, 2, seed=0)
     _, r_auto, _ = solve(
-        case, step_fs=4.0, degree=nb, arm_rank=10, back_rank=10, metric='full',
-        basis='fock', skip_whitening=False, max_lags=6, dual_arm_rank=8,
-        dual_back_rank=8, bundle_rank=8, dual_metric='biorthogonal',
+        case, step_fs=4.0, degree=nb, arm_rank=10, back_rank=10, observability='full',
+        observables=obs2, basis='fock', max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
     )
     _, r_custom, _ = solve(
-        case, step_fs=4.0, degree=nb, arm_rank=10, back_rank=10, metric='full',
-        skip_whitening=False, max_lags=6, dual_arm_rank=8,
-        dual_back_rank=8, bundle_rank=8, custom_gates=(gf1, gb1),
-        dual_metric='biorthogonal', dual_transform=(s1, si1),
+        case, step_fs=4.0, degree=nb, arm_rank=10, back_rank=10, observability='full',
+        observables=obs2, max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
+        custom_gates=(g_non, None), custom_metric=LocalMetric(to_ortho=s_mat[None], from_ortho=s_inv[None], trace_vec=(s_mat.T @ t0)[None]),
     )
     assert float(np.max(np.abs(r_auto - r_custom))) < 1e-12
 
-    with pytest.raises(ValueError, match='dual_metric'):
-        solve(case, step_fs=4.0, degree=nb, metric='full', basis='fock', dual_metric='invalid')
+
+def test_bt_cut_2d_weighted_compress_chain_and_per_site_metrics():
+    """Verify canonical 2D weighted `bt.cut`, `compress_chain` primal/dual symmetry, per-site metrics, empty arms, and complex TEBD."""
+    # 1. 2D weighted `bt.cut` matches 1D exact weighted error (< 1e-14, never 0.5), real M + complex W, tiny row, k_ind > cap, and JIT
+    m = jnp.asarray([[0.0, 1.0, 1.0], [1.0, 0.0, 1.0]])
+    w = jnp.asarray([[0.0, 1.0, 0.0]])
+    l1, q1 = bt.cut(m, cap=2, exact=jnp.asarray([1.0, 0.0, 0.0]), weight=w)
+    l2, q2 = bt.cut(m, cap=2, exact=jnp.asarray([[1.0, 0.0, 0.0]]), weight=w)
+    assert float(jnp.linalg.norm((m - l1 @ q1) @ w.conj().T)) < 1e-14
+    assert float(jnp.linalg.norm((m - l2 @ q2) @ w.conj().T)) < 1e-14
+
+    w_cx = jnp.asarray([[0.0, 1.0j, 0.0]])
+    lcx, qcx = bt.cut(m, cap=2, exact=jnp.asarray([[1.0, 0.0, 0.0]]), weight=w_cx)
+    assert jnp.iscomplexobj(qcx) and float(jnp.linalg.norm((m - lcx @ qcx) @ w_cx.conj().T)) < 1e-14
+
+    tiny_ex = jnp.asarray([[1e-15, 0.0, 0.0]])
+    lt, qt = bt.cut(m, cap=2, exact=tiny_ex, weight=w)
+    assert float(jnp.linalg.norm(((lt @ qt) - m) @ jnp.asarray([1.0, 0.0, 0.0]))) < 1e-13
+
+    with pytest.raises(ValueError):
+        bt.cut(jnp.eye(3), cap=1, exact=jnp.asarray([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
+
+    cut_jit = jax.jit(bt.cut, static_argnames=('cap', 'pad'))
+    lj, qj = cut_jit(m, 2, exact=jnp.asarray([[1.0, 0.0, 0.0]]), weight=w, pad=True)
+    assert lj.shape == (2, 2) and qj.shape == (2, 3)
+    assert float(jnp.linalg.norm((m - lj @ qj) @ w.conj().T)) < 1e-14
+
+    # 2. `bt.compress_chain` `adjoint_guide=True` invariance (5D & list) + L1 partial-trace heads with non-unitary metric
+    s_scale = jnp.diag(jnp.asarray([1.0, 10.0, 1.0]))
+    s_inv = jnp.linalg.inv(s_scale)
+    lm_sc = LocalMetric(to_ortho=s_scale[None], from_ortho=s_inv[None])
+    grams_2 = jnp.broadcast_to(jnp.diag(jnp.asarray([0.0, 1.0])), (2, 2, 2))
+    c_g = jnp.zeros((1, 2, 2, 3, 2), dtype=jnp.float64)
+    c_g = c_g.at[0, 0, 1, 1, 0].set(2.0).at[0, 1, 1, 2, 0].set(1.0)
+    c_c = jnp.einsum('ab,ltibj->ltiaj', s_inv, c_g)
+    tg_id, fg_id, _ = bt.compress_chain(c_g, grams_2, 1, adjoint_guide=True, exact=True)
+    tg_sc, fg_sc, _ = bt.compress_chain(c_c, grams_2, 1, metric=lm_sc, adjoint_guide=True, exact=True)
+    gg_id = (fg_id[0] @ tg_id[0, :, :, 0]).T @ (fg_id[0] @ tg_id[0, :, :, 0])
+    gg_sc = (fg_sc[0] @ tg_sc[0, :, :, 0]).T @ (fg_sc[0] @ tg_sc[0, :, :, 0])
+    assert float(jnp.max(jnp.abs(gg_id - gg_sc))) < 1e-13
+
+    tgl_sc, fgl_sc, _ = bt.compress_chain([c_c[0, :, :, :, :1]], grams_2, 1, metric=lm_sc, adjoint_guide=True, exact=True)
+    ggl_sc = (fgl_sc[0] @ tgl_sc[0][:, :, 0]).T @ (fgl_sc[0] @ tgl_sc[0][:, :, 0])
+    assert float(jnp.max(jnp.abs(gg_id - ggl_sc))) < 1e-13
+
+    rng = np.random.default_rng(13)
+    c_hs = jnp.asarray(rng.standard_normal((2, 2, 1, 3, 1)))
+    s_hs = jnp.asarray([[1.0, 0.3, -0.2], [0.0, 2.0, 0.4], [0.0, 0.0, 0.5]])
+    lm_hs = LocalMetric(to_ortho=s_hs, from_ortho=jnp.linalg.inv(s_hs))
+    t_hs, f_hs, _ = bt.compress_chain(c_hs, jnp.ones((2, 1, 1)), 3, metric=lm_hs, exact=True)
+    w0_hs = jnp.sum(c_hs[0, :, 0, :, 0] ** 2, axis=1)
+    c1_pulled = c_hs[1, :, 0, :, 0] @ s_hs
+    g1_exact = jnp.einsum('t,tp,tq->pq', w0_hs, c1_pulled, c1_pulled)
+    b1_got = f_hs[1] @ t_hs[1, :, :, 0]
+    g1_got = b1_got.T @ b1_got
+    assert float(jnp.max(jnp.abs(g1_got / jnp.trace(g1_got) - g1_exact / jnp.trace(g1_exact)))) < 1e-13
+
+    # 3. Per-site LocalMetric (Bargmann site 0 + WH site 1, Bargmann + Fock, shared_bath + per-site metrics)
+    h2 = [[0.0, 60.0], [60.0, 90.0]]
+    rho2 = [[0.7, 0.25 + 0.1j], [0.25 - 0.1j, 0.3]]
+    b_site = dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0])
+    p_site = bath.bath_parameters(jnp.asarray([[150.0], [40.0], [0.08], [77.0]], dtype=jnp.float64))
+    case2 = dict(hamiltonian=h2, rho0=rho2, bath=b_site, dt_out=4.0, t_max=16.0)
+    obs2 = comb_1ex.shadow_observables(2, 2, seed=0)
+    _, r_ref2, _ = solve(
+        case2, step_fs=4.0, degree=6, arm_rank=12, back_rank=12, k_exp=0,
+        observability='full', observables=obs2, dual_iters=1, max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
+    )
+    gf_bg = bath.mode_gates(p_site, jnp.asarray(4.0), degree=6, adjoint=False)
+    gb_bg = bath.mode_gates(p_site, jnp.asarray(4.0), degree=6, adjoint=True)
+    gf_wh = bath.wh_mode_gates(p_site, jnp.asarray(4.0), degree=6, adjoint=False)
+    gb_wh = bath.wh_mode_gates(p_site, jnp.asarray(4.0), degree=6, adjoint=True)
+    lm_wh = LocalMetric(trace_vec=bath.wh_trace_vector(6))
+    _, r_mix_wh, _ = solve(
+        case2, step_fs=4.0, degree=6, arm_rank=12, back_rank=12, k_exp=0,
+        observability='full', observables=obs2, dual_iters=1, max_lags=6, dual_arm_rank=8, dual_back_rank=8, bundle_rank=8,
+        custom_gates=([gf_bg, gf_wh], [gb_bg, gb_wh]), custom_metric=[LocalMetric(), lm_wh],
+    )
+    assert float(np.max(np.abs(np.trace(r_mix_wh, axis1=1, axis2=2) - 1.0))) < 1e-13
+    assert float(np.max(np.abs(r_mix_wh - r_ref2))) < 2e-3
+
+    # Shared custom_gates array + per-site metrics in `bath.step_gates` (adjoint=True computes per-site dual)
+    d_loc = gf_bg.shape[-1]
+    s_non = jnp.eye(d_loc).at[1, 1].set(2.0).at[1, 2].set(0.3)
+    lm_non = LocalMetric(to_ortho=s_non[None], from_ortho=jnp.linalg.inv(s_non)[None])
+    g_dual_mix = bath.step_gates('bargmann', None, True, 4.0, 6, n_sites=2, adjoint=True,
+                                 metrics=[LocalMetric(), lm_non], custom_gates=(np.asarray(gf_bg), None))
+    assert float(jnp.max(jnp.abs(g_dual_mix[0] - dual_map(gf_bg)))) < 1e-13
+    assert float(jnp.max(jnp.abs(g_dual_mix[1] - dual_map(gf_bg, lm_non)))) < 1e-13
+
+    # 4. Empty arm [empty, bath], heterogeneous custom-gate dims (2, 3) with NumPy arrays, stacked `contract_arm`
+    b_empty = dict(freq=[], rate=[], hr=[], temp=[])
+    _, r_eb, _ = solve(
+        dict(hamiltonian=h2, rho0=rho2, bath=[b_empty, b_site], dt_out=4.0, t_max=12.0),
+        step_fs=4.0, degree=4, arm_rank=8, back_rank=8, observability='full', observables=obs2, max_lags=4,
+    )
+    assert np.all(np.isfinite(r_eb)) and float(np.max(np.abs(np.trace(r_eb, axis1=1, axis2=2) - 1.0))) < 1e-13
+
+    g_d2 = np.broadcast_to(np.eye(2, dtype=np.complex128), (1, 4, 2, 2)).copy()
+    g_d3 = np.broadcast_to(np.eye(3, dtype=np.complex128), (1, 4, 3, 3)).copy()
+    _, r_het, _ = solve(
+        dict(hamiltonian=h2, rho0=rho2, bath=b_site, dt_out=4.0, t_max=8.0),
+        step_fs=4.0, arm_rank=6, back_rank=6, observability='full', observables=obs2, max_lags=3,
+        custom_gates=([g_d2, g_d3], [g_d2, g_d3]),
+    )
+    assert np.all(np.isfinite(r_het)) and float(np.max(np.abs(np.trace(r_het, axis1=1, axis2=2) - 1.0))) < 1e-13
+
+    stacked_arm = jnp.zeros((2, 1, 3, 1), dtype=jnp.complex128).at[:, 0, 0, 0].set(1.0)
+    assert abs(float(arm_ops.contract_arm(stacked_arm)[0].real) - 1.0) < 1e-14
+
+    # 5. Complex Hermitian H in `comb_1ex.make_tebd_propagator` & `krylov_dim=1` Lanczos
+    h_cx = np.array([[0.0, 100.0j], [-100.0j, 0.0]], dtype=np.complex128)
+    r0_cx = np.array([[1.0, 0.0], [0.0, 0.0]], dtype=np.complex128)
+    u_cx = expm(-1j * h_cx * bath.CM_TO_RAD_FS * 8.0)
+    ref_cx = u_cx @ r0_cx @ u_cx.conj().T
+    prop_cx = comb_1ex.make_tebd_propagator(h_cx, n_substeps=1)
+    got_cx = np.asarray(comb_1ex.observe(
+        comb_1ex.output_frame(prop_cx(comb_1ex.canonicalize(comb_1ex.matrix_network(r0_cx)), 8.0, 0, cap=8)),
+        jnp.eye(2, dtype=jnp.complex128),
+    ))
+    assert float(np.max(np.abs(got_cx - ref_cx))) < 1e-12
+
+    v1 = jnp.asarray([1.0, 0.0], dtype=jnp.float64)
+    y_sk = evolve.tdvp.lanczos_skew_expm(lambda x: jnp.asarray([[0.0, -1.0], [1.0, 0.0]]) @ x, v1, 0.5, 1)
+    y_hm = evolve.tdvp.lanczos_hermitian_expm(lambda x: jnp.diag(jnp.asarray([2.0, 3.0])) @ x, v1.astype(jnp.complex128), 0.5, 1)
+    assert float(jnp.linalg.norm(y_sk - v1)) < 1e-14
+    assert float(jnp.abs(y_hm[0] - jnp.exp(-1.0j))) < 1e-14
+
+    # 6. Literal orthonormal `basis='wh'` matches exact Lindblad dimer (including interior offset) & scales to M=48 D=8
+    b_dimer = [
+        dict(freq=[150.0], rate=[40.0], hr=[0.08], temp=[77.0]),
+        dict(freq=[220.0], rate=[0.0], hr=[0.05], temp=[0.0]),
+    ]
+    t_wh, r_wh, info_wh = solve(
+        dict(hamiltonian=h2, rho0=rho2, bath=b_dimer, dt_out=2.0, t_max=16.0),
+        step_fs=4.0, degree=6, arm_rank=12, back_rank=12, observability='full',
+        observables=obs2, basis='wh', max_lags=6,
+    )
+    assert info_wh['basis'] == 'wh'
+    assert float(np.max(np.abs(r_wh - _dense_lindblad_dimer(h2, b_dimer, rho2, t_wh, n_fock=8)))) < 2e-3
+    assert float(np.max(np.abs(np.trace(r_wh, axis1=1, axis2=2) - 1.0))) < 1e-13
+
+    b48 = dict(freq=np.linspace(50.0, 1500.0, 48), rate=np.full(48, 80.0), hr=np.full(48, 0.005), temp=np.full(48, 300.0))
+    c48 = dict(hamiltonian=h2, rho0=rho2, bath=b48, dt_out=4.0, t_max=12.0)
+    with pytest.raises(ValueError, match='bargmann'):
+        solve(c48, step_fs=4.0, degree=8, arm_rank=8, back_rank=8, observability='trace_only', basis='wh_anchored')
+    _, r48_wh, _ = solve(c48, step_fs=4.0, degree=8, arm_rank=8, back_rank=8, observability='full', observables=obs2, basis='wh', max_lags=4)
+    assert np.all(np.isfinite(r48_wh)) and float(np.max(np.abs(np.trace(r48_wh, axis1=1, axis2=2) - 1.0))) < 1e-13

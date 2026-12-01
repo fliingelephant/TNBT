@@ -1,0 +1,9 @@
+# Track the named primary reference tables and trajectories.
+!dampf_site_density_300K.npz
+!dampf_site_density_77K.npz
+!hamiltonian_refined_table_s4.csv
+!hamiltonian_table_s1.csv
+!intramolecular_modes.csv
+!pseudomodes_300K.csv
+!pseudomodes_77K.csv
+!site_dipoles.csv

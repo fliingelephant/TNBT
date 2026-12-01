@@ -1,0 +1,6 @@
+scalar_parameter	operator_mode	Wilson_mode	electronic_state	literal_gamma_eV	Sala_table5_gamma_eV
+gamma2_8_8	8	5	S1	0.014	-0.014
+gamma5_8_8	8	5	S4	0.009	-0.009
+gamma4_14_14	14	18a	S3	-0.005	0.005
+gamma4_18_18	18	19a	S3	-0.002	0.002
+gamma5_22_22	22	13	S4	0.003	0.004

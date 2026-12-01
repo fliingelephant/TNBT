@@ -1,0 +1,13 @@
+initial	final	operator_parameter	positive_scalar_au	dipole_D2h_derived	axis_in_paper_irrep_convention	light_interaction
+S0	S1	d01	0.25	B3u	x	pump
+S0	S3	d03	0.82	B2u	y	pump
+S0	X2	d0x2	0.10	B3u	x	probe_bleach
+S1	X1	d1x1	0.06	B1u	z	probe
+S2	X3	d2x3	0.06	B1u	z	probe
+S3	X3	d3x3	0.03	B3u	x	probe
+S4	X2	d4x2	0.04	B1u	z	probe
+S6	X1	d6x1	0.02	B3u	x	RIXS
+S7	X4	d7x4	0.04	B1u	z	RIXS
+S12	X3	d12x3	0.05	B3u	x	RIXS
+S16	X1	d16x1	0.04	B3u	x	RIXS
+S18	X1	d18x1	0.04	B2u	y	RIXS

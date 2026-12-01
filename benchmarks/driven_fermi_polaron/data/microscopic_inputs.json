@@ -1,0 +1,155 @@
+{
+  "ids": {
+    "target": "10.1038/s41567-025-02799-8",
+    "target_data": "10.6084/m9.figshare.25041986.v1",
+    "elastic": "10.1103/PhysRevLett.110.135301",
+    "asymptotic_threebody": "10.1103/PhysRevA.90.043636",
+    "finite_field_atom_dimer": "10.1103/PhysRevLett.105.023201",
+    "finite_field_trimer": "10.1103/PhysRevLett.106.143201",
+    "same_field_loss": "10.1038/s41467-025-65183-3",
+    "van_der_Waals_range_approximation": "10.1103/PhysRevA.59.1998"
+  },
+  "author_units": {
+    "impurity_up": 1,
+    "impurity_down": 2,
+    "majority_bath": 3,
+    "T_over_TF": 0.25,
+    "uncertainty_T_over_TF": 0.02,
+    "x_Nimp_over_NB": 0.17,
+    "uncertainty_x": 0.02,
+    "typical_NB": 500000,
+    "EF_over_h_Hz_approx": 6000,
+    "Omega0_over_2pi_Hz_approx": 8000,
+    "published_hbar_over_EF_us_approx": 25,
+    "R_box_um": 63,
+    "L_box_um": 121,
+    "R_box_uncertainty_um": 1,
+    "L_box_uncertainty_um": 1,
+    "full_equilibration_hold_ms": 400,
+    "central_field_G": 689.68,
+    "pole_model_uncertainty_G": 0.08
+  },
+  "elastic_at_13_resonance": {
+    "a12_a0": 1416.796,
+    "inverse_a13_per_a0": 0,
+    "a23_a0": 1169.96,
+    "derivation": "12 and 23 linearly interpolated from the two finite bracketing Heidelberg table entries at 689 and 690 G; impose 1/a13=0 at its independently measured pole."
+  },
+  "derived_scales": {
+    "Li6_mass_u": 6.0151228874,
+    "kF_per_um": 2.6723250182128346,
+    "nB_per_cm3": 322267742518.1134,
+    "typical_Nimp_from_central_x_and_NB": 85000,
+    "kF_a12": 0.20035386859318863,
+    "kF_a23": 0.1654479629384096,
+    "kF_rvdW": 0.004420581320262816,
+    "T_over_TF_imp": 0.8146556259933035,
+    "hbar_over_EF_us_at_6kHz": 26.525823848649225,
+    "Omega0_hbar_over_EF_from_8kHz_and_6kHz": 1.3333333333333333,
+    "alternative_Omega0_hbar_over_EF_from_8kHz_and_25us": 1.2566370614359172,
+    "EF_over_h_Hz_from_typical_NB_and_box": 6112.832102178936
+  },
+  "fewbody_primary_inputs": {
+    "kappa_star_per_a0": 0.00678,
+    "kappa_star_uncertainty_per_a0": 6e-05,
+    "rvdW_a0": 31.26,
+    "dimer_E12_over_h_kHz_at_nominal_690_approx": 320,
+    "dimer_E23_over_h_kHz_at_nominal_690_approx": 470,
+    "E123_over_h_kHz_at_690_from_figure": 473.5,
+    "published_plotted_E123_uncertainty_kHz": 4.9,
+    "L3_at_690_cm6_per_s_in_measured_undriven_gas": 1.1e-21,
+    "L3_uncertainty": 2e-22
+  },
+  "physical_range_sensitivity_model": {
+    "form": "Yamaguchi f(p)=b^2/(p^2+b^2), p in inverse a0. b12,b23 independently matched to dimer energies and real off-resonance 690-G a12,a23; b13 from broad single-channel van der Waals approximation, not a measurement.",
+    "b12_per_a0": 0.028044230763492828,
+    "b23_per_a0": 0.03201181319062858,
+    "b13_per_a0": 0.03440418408009537,
+    "r_effective_13_a0_approx": 87.19869632762655,
+    "r_effective_12_a0_yamaguchi_at_690": 103.40001393431713,
+    "r_effective_23_a0_yamaguchi_at_690": 90.39903379216038,
+    "orientation_13_resonance": {
+      "kF_re13": 0.012331059761266017
+    }
+  },
+  "data_availability": {
+    "fig1c": {
+      "unique_absolute_detunings": 20,
+      "nominal_EF_t_over_hbar": [
+        3,
+        16,
+        198
+      ],
+      "primary_rows": 40,
+      "conditional_long_delay_rows": 20,
+      "native_M_errors": "not tabulated",
+      "shot_counts": "not tabulated"
+    },
+    "fig1b": {
+      "relative_detunings": [
+        -0.3,
+        1,
+        2.4
+      ],
+      "native_time_rows": 95,
+      "native_count_bins": 24,
+      "calibrated_absolute_detunings": "not documented for each trace",
+      "raw_repetitions": "not archived"
+    },
+    "image_realizations": 14,
+    "image_realizations_scope": "representative optical-density image only",
+    "native_archive_md5": "e531e199a1bc2db12f328f81d64538b2",
+    "source_tables": "https://ultracold.physi.uni-heidelberg.de/files/scatteringlengths.txt"
+  },
+  "hamiltonian_and_readout_conventions": {
+    "state_order_in_increasing_laboratory_energy": [
+      1,
+      2,
+      3
+    ],
+    "state1": "impurity up",
+    "state2": "impurity down",
+    "state3": "bath",
+    "detuning_in_rotating_H": "+hbar Delta N2, equivalently -hbar Delta N1 at fixed impurity number",
+    "physical_positive_RF_mapping": "Delta=omega12_bare-omega_rf, where omega12_bare=(E2-E1)/hbar>0",
+    "data_detuning": "x_hbar_Delta_over_EF in Fig. 1c CSV; do not apply a sign inversion or resonance shift",
+    "RF_coupling": "hbar Omega0/2 times integral of psi1_dagger psi2 plus adjoint",
+    "M": "(N1-N2)/(N1+N2); initial M=-1",
+    "nominal_early_EFt_over_hbar": [
+      3,
+      16
+    ],
+    "late_EFt_over_hbar": 198,
+    "metastable_preparation": "Fixed N2=Nimp, N1=0, N3=NB and T. Project out the 23 dimer in the preparation only; compare to continuation from the weakly interacting atomic gas at 583 G."
+  },
+  "regulator_checks": {
+    "zero_range_initial_cutoff_sweep_over_kF": [
+      32,
+      64,
+      128
+    ],
+    "zero_range_vacuum_calibration_branch_index_n_example": 1,
+    "no_fixed_truncation": "retune pair and triple coefficients at every cutoff; require convergence and the finite-field vacuum comparisons",
+    "finite_field_three_body_form": "exp[-(p^2+3 q^2/4)/Lambda3^2] in equal-mass Jacobi wavevectors",
+    "finite_field_baseline_Lambda3_per_a0": 0.03198976327575176,
+    "finite_field_Lambda3_sensitivity_factors": [
+      0.5,
+      1.0,
+      2.0
+    ],
+    "finite_field_input_B_G": 690.0,
+    "finite_field_E123_positive_binding_magnitude_kHz": 473.5,
+    "nominal_target_B_G": 689.68,
+    "dynamic_loss": "early primary unitary gas; use independent 690-G L3 only as a sensitivity. Do not count eta_star and L3 twice."
+  },
+  "independent_RF_calibration": {
+    "source": "Vivanco SI section IV, Fig. S11 and text. Control is at a different drive from Fig. 1.",
+    "no_bath_Rabi_over_2pi_kHz": 12.3,
+    "no_bath_Rabi_error_kHz": 0.01,
+    "no_bath_envelope_Gamma_over_2pi_kHz": 0.03,
+    "no_bath_Gamma_error_kHz": 0.01,
+    "envelope_convention": "exp(-Gamma*t/2)",
+    "with_bath_Rabi_over_2pi_kHz": 10.46,
+    "with_bath_Rabi_error_kHz": 0.07
+  }
+}

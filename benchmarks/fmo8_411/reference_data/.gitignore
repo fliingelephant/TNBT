@@ -1,0 +1,10 @@
+# Track the named primary reference tables and trajectories.
+!channel_checks_clean.csv
+!channel_checks_disorder100.csv
+!choi_clean_300K.npz
+!choi_disorder100_300K.npz
+!hamiltonian_moix.csv
+!lee_coker_subunit_A_intramolecular_modes.csv
+!lee_coker_subunit_A_spectral_densities.csv
+!static_disorder_short_time_check.csv
+!thermofield_modes_300K.csv

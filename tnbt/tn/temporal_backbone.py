@@ -2,74 +2,7 @@
 import jax
 import jax.numpy as jnp
 
-from tnbt.tn import collective_channel, comb_1ex, comb_pauli
-
-
-@jax.jit
-def unitary_factors(unitary):
-    """Resolve an exact one-excitation unitary into phases and adjacent Givens rotations."""
-    angles = []
-    for col in range(unitary.shape[0] - 1):
-        for row in range(unitary.shape[0] - 1, col, -1):
-            a, b = unitary[row - 1, col], unitary[row, col]
-            length = jnp.hypot(jnp.abs(a), jnp.abs(b))
-            scale = jnp.where(length == 0, 1., length)
-            phase = jnp.where(a == 0, 1., a / jnp.where(a == 0, 1., jnp.abs(a)))
-            c = jnp.where(length == 0, 1., jnp.abs(a) / scale)
-            s = phase * b.conj() / scale
-            first, second = unitary[row - 1], unitary[row]
-            unitary = unitary.at[row - 1].set(c * first + s * second)
-            unitary = unitary.at[row].set(-s.conj() * first + c * second)
-            theta = jnp.arctan2(jnp.abs(s), c)
-            angles.append(-1j * s * theta / jnp.where(s == 0, 1., jnp.abs(s)))
-    return jnp.diag(unitary), tuple(angles)
-
-
-def rotate_exciton(roots, factors, cap, exact, *, adjoint, back_bundle=None, arm_transfers=None):
-    """Apply the electronic channel with a right-isometric cut after every Givens gate."""
-    n = len(roots)
-    phases, angles = factors
-    pairs = [(row - 1, angle) for row, angle in zip(
-        (r for col in range(n - 1) for r in range(n - 1, col, -1)), angles, strict=True)]
-    if adjoint:
-        pairs = [(s, -angle) for s, angle in pairs]
-    else:
-        roots = [comb_1ex._apply_onsite_phase(root, phase) for root, phase in zip(roots, phases)]
-        pairs.reverse()
-    roots = list(roots)
-    if back_bundle is not None:
-        bases, heads = back_bundle
-        # Both orders begin at the last bond. A change at site j retains
-        # every suffix starting to its right, including the empty boundary.
-        suffix = [None] * n + [{3: jnp.ones((1, 1), dtype=roots[-1][0, 3].dtype)}]
-    center = 0
-    for index, (s, angle) in enumerate(pairs):
-        while center < s:
-            roots[center:center + 2] = comb_1ex.shift_right(
-                *roots[center:center + 2], exact=exact, prefix_sites=center + 1)
-            center += 1
-        while center > s + 1:
-            roots[center - 1:center + 1] = comb_1ex.shift_left(
-                *roots[center - 1:center + 1], exact=exact, suffix_sites=n - center)
-            if back_bundle is not None:
-                reading, _ = comb_1ex.backbone_step_prep(
-                    bases[center], heads[center], arm_transfers[center], suffix[center + 1])
-                suffix[center] = comb_1ex.backbone_carry(reading, roots[center])
-            center -= 1
-        weights = None
-        if back_bundle is not None:
-            reading, weights = comb_1ex.backbone_step_prep(
-                bases[s + 1], heads[s + 1], arm_transfers[s + 1], suffix[s + 2])
-        roots[s:s + 2] = comb_1ex._pair_gate_swap(
-            *roots[s:s + 2], angle, cap, exact, False, s + 1, n - s - 1, swap=False, right_weights=weights)
-        if back_bundle is not None and index + 1 < len(pairs) and pairs[index + 1][0] < s:
-            suffix[s + 1] = comb_1ex.backbone_carry(reading, roots[s + 1])
-        center = s
-    for s in range(center, 0, -1):
-        roots[s - 1:s + 1] = comb_1ex.shift_left(*roots[s - 1:s + 1], exact=exact, suffix_sites=n - s)
-    if adjoint:
-        roots = [comb_1ex._apply_onsite_phase(root, phase.conj()) for root, phase in zip(roots, phases)]
-    return roots
+from tnbt.tn import collective_channel, comb_pauli
 
 
 @jax.jit

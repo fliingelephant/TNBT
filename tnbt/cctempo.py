@@ -13,7 +13,7 @@ import numpy as np
 
 from tnbt.observability import exact_constraint, quadrature
 from tnbt.solve import spectral_maps
-from tnbt.tn import comb, comb_1ex, comb_pauli, temporal, temporal_backbone
+from tnbt.tn import comb, comb_1ex, comb_pauli, exciton_channel, temporal, temporal_backbone
 
 
 @dataclass(frozen=True)
@@ -79,7 +79,7 @@ class CCTEMPO:
             self.n = len(h)
             half, full = spectral_maps(h, jnp.asarray([step_fs / 2, step_fs]))
             self.half = half
-            self.electronic = (temporal_backbone.unitary_factors(half), temporal_backbone.unitary_factors(full))
+            self.electronic, self.adjoint = zip(*(exciton_channel.prepare(u) for u in (half, full)))
             self.initial = comb_1ex.matrix_network(rho)
         elif isinstance(system, Superradiance):
             from tnbt.tn import collective_channel
@@ -105,12 +105,9 @@ class CCTEMPO:
 
     def _electronic(self, roots, half, adjoint, rank, exact, back_bundle=None, transfers=None):
         index = 0 if half else 1
-        if self.single:
-            return temporal_backbone.rotate_exciton(roots, self.electronic[index], rank, exact,
-                                                    adjoint=adjoint, back_bundle=back_bundle, arm_transfers=transfers)
         channel = self.adjoint if adjoint else self.electronic
-        return temporal_backbone.apply_pauli(roots, channel[index], rank, exact,
-                                             back_bundle=back_bundle, arm_transfers=transfers)
+        apply = exciton_channel.apply if self.single else temporal_backbone.apply_pauli
+        return apply(roots, channel[index], rank, exact, back_bundle=back_bundle, arm_transfers=transfers)
 
     def _bath(self, roots, teeth, maps, arm_cap, back_cap, exact, adjoint, guide, remaining=None):
         if not self.has_bath:

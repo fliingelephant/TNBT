@@ -8,7 +8,7 @@ from scipy.linalg import expm
 
 from tnbt import bath
 from tnbt.cctempo import CCTEMPO, SingleExcitation, Superradiance
-from tnbt.tn import temporal
+from tnbt.tn import comb_1ex, temporal
 
 
 @pytest.mark.parametrize('manybody', [False, True])
@@ -87,3 +87,52 @@ def test_full_memory_and_scoring_grid_are_independent():
     ts, rho = experiment.evolve(arm_rank=2, back_rank=2, dt_out_fs=8.)
     np.testing.assert_array_equal(ts, [0., 8., 16., 24.])
     np.testing.assert_allclose(rho, 1., atol=1e-12)
+
+
+def test_near_identity_electronic_step_at_saturated_rank():
+    """A vanishing electronic step preserves a rank-capped, history-entangled state."""
+    rng = np.random.default_rng(778)
+    n, dt = 5, 1e-9
+    x = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+    h = x + x.conj().T
+    z = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+    rho = z @ z.conj().T
+    rho /= np.trace(rho)
+    roots = comb_1ex.matrix_network(rho)
+    for site in roots:
+        for (left, right), tensor in tuple(site.items()):
+            partner = comb_1ex.SWAP[left], comb_1ex.SWAP[right]
+            if (left, right) > partner:
+                continue
+            history = rng.normal(size=3)
+            history[0] = 1.
+            if (left, right) != partner:
+                history = history + 1j * np.r_[0., rng.normal(size=2)]
+            site[left, right] = tensor * history[None, :, None]
+            site[partner] = site[left, right].conj()
+    roots = comb_1ex.canonicalize(roots, cap=2, exact='e0')
+    before = comb_1ex.contract_matrix(comb_1ex.output_frame(roots))
+    system = SingleExcitation(h / bath.CM_TO_RAD_FS, rho)
+    experiment = CCTEMPO(system, None, step_fs=dt, t_max_fs=dt)
+    roots = experiment._electronic(roots, False, False, 2, 'e0')
+    computed = comb_1ex.contract_matrix(comb_1ex.output_frame(roots))
+    u = expm(-1j * dt * h)
+    np.testing.assert_allclose(computed, u @ before @ u.conj().T, atol=2e-9, rtol=0)
+
+
+def test_full_electronic_channel_and_adjoint_for_complex_hamiltonian():
+    n = 4
+    grid = np.arange(1, n*n+1).reshape(n, n)
+    x = np.sin(grid**2/8) + 1j*np.cos(grid/3)
+    h = x + x.conj().T
+    rho = x @ x.conj().T
+    rho /= np.trace(rho)
+    dt = .31
+    experiment = CCTEMPO(SingleExcitation(h / bath.CM_TO_RAD_FS, rho), None,
+                         step_fs=dt, t_max_fs=dt)
+    roots = comb_1ex.canonicalize(comb_1ex.matrix_network(rho), exact=None)
+    u = expm(-1j * dt * h)
+    for adjoint, target in ((False, u @ rho @ u.conj().T), (True, u.conj().T @ rho @ u)):
+        out = experiment._electronic(roots, False, adjoint, 32, None)
+        np.testing.assert_allclose(comb_1ex.contract_matrix(comb_1ex.output_frame(out)),
+                                   target, atol=2e-13, rtol=0)

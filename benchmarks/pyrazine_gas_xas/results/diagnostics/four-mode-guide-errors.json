@@ -1,0 +1,1033 @@
+{
+  "angle": {
+    "separate-exact": {
+      "parallel": {
+        "normalized_rms": 2.384182824522321e-12,
+        "raw_all_delays": 4.72563370551712e-13,
+        "raw_scored": 1.1698855650505119e-11,
+        "raw_training_60_120": 3.688334013498118e-11,
+        "raw_other_scored": 1.04506744699088e-11
+      },
+      "perpendicular": {
+        "normalized_rms": 2.13780350754373e-12,
+        "raw_all_delays": 4.76786625475016e-13,
+        "raw_scored": 1.0475989594463705e-11,
+        "raw_training_60_120": 1.5952029106219722e-11,
+        "raw_other_scored": 9.721278300709412e-12
+      },
+      "magic": {
+        "normalized_rms": 2.215104543362477e-12,
+        "raw_all_delays": 4.759079961904423e-13,
+        "raw_scored": 1.0856736604226216e-11,
+        "raw_training_60_120": 1.7974745029941534e-11,
+        "raw_other_scored": 9.99494831599081e-12
+      }
+    },
+    "svd4": {
+      "parallel": {
+        "normalized_rms": 0.001159254765803784,
+        "raw_all_delays": 0.00040313983517706103,
+        "raw_scored": 0.005857495727627097,
+        "raw_training_60_120": 0.009922296193595569,
+        "raw_other_scored": 0.00573244354218732,
+        "scored_error_after_zero_lag_scaling": 0.7678802032003473,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.00983771244255484,
+            "signed_projection": -0.004510782890807804
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 0.9284734327525913,
+            "signed_projection": 0.8568514447679063
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.0006604250821036725,
+            "signed_projection": 6.580301938279689e-05
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.21878665290315055,
+            "signed_projection": -0.14018059409684805
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.07750512944090837,
+            "signed_projection": 0.035086923312053125
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.3055234811546285,
+            "signed_projection": 0.05788661871073598
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.21879354159726166,
+            "signed_projection": 0.038068616499139535
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 0.38859794475350545,
+            "signed_projection": 0.15673197067843828
+          }
+        }
+      },
+      "perpendicular": {
+        "normalized_rms": 0.00044048409998530963,
+        "raw_all_delays": 0.00036889689443915757,
+        "raw_scored": 0.002158034949922864,
+        "raw_training_60_120": 0.0024668299030030597,
+        "raw_other_scored": 0.002122897261654019,
+        "scored_error_after_zero_lag_scaling": 1.5152282886621555,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.003956187551936268,
+            "signed_projection": -0.0007347824876418089
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 0.3733810129548175,
+            "signed_projection": 0.13807696142749185
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.00159352014244879,
+            "signed_projection": 0.0003122297943071056
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.5279038421581228,
+            "signed_projection": -0.03441905138083389
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.18700983389937398,
+            "signed_projection": 0.03402268465433277
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.7371885690049361,
+            "signed_projection": 0.03105519665340809
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.527920463684347,
+            "signed_projection": 0.22938083842181634
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 0.9376364845296804,
+            "signed_projection": 0.6023059229171198
+          }
+        }
+      },
+      "magic": {
+        "normalized_rms": 0.0005382395040976154,
+        "raw_all_delays": 0.0003712753954229156,
+        "raw_scored": 0.0026623171618970327,
+        "raw_training_60_120": 0.003042047502873018,
+        "raw_other_scored": 0.0026264543732912016,
+        "scored_error_after_zero_lag_scaling": 1.326156481924755,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.006657227341012895,
+            "signed_projection": -0.0020716182648473132
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 0.6283024390088225,
+            "signed_projection": 0.3918183774970914
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.0013407384914768243,
+            "signed_projection": 0.00023106208364737603
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.44416194193331127,
+            "signed_projection": -0.1350393158235834
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.15734428195446284,
+            "signed_projection": 0.048188977662234504
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.6202476288895733,
+            "signed_projection": 0.065301597053692
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.44417592677065465,
+            "signed_projection": 0.161282223719357
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 0.7888982965035576,
+            "signed_projection": 0.47028869607240864
+          }
+        }
+      }
+    },
+    "bt4": {
+      "parallel": {
+        "normalized_rms": 0.024727072679991764,
+        "raw_all_delays": 0.004596345207881908,
+        "raw_scored": 0.12097971389753322,
+        "raw_training_60_120": 0.36020745442347035,
+        "raw_other_scored": 0.1097040945600646,
+        "scored_error_after_zero_lag_scaling": 0.2765536125671476,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.12629831876585562,
+            "signed_projection": -0.10938707917948937
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 1.5978676016863431,
+            "signed_projection": 1.5843303483200009
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.007131072926204843,
+            "signed_projection": 0.00017908437828098855
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.08736116952235211,
+            "signed_projection": 0.03369846502235974
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.07576255270872119,
+            "signed_projection": 0.06342751525112345
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.014585389901774113,
+            "signed_projection": 0.005251282278261897
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.0005921033219342557,
+            "signed_projection": -5.193368190128187e-06
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 0.6026665429217315,
+            "signed_projection": -0.5774944227023479
+          }
+        }
+      },
+      "perpendicular": {
+        "normalized_rms": 0.005815684684026614,
+        "raw_all_delays": 0.0032863658618170685,
+        "raw_scored": 0.02906317601304655,
+        "raw_training_60_120": 0.023812420170987322,
+        "raw_other_scored": 0.029561986229791743,
+        "scored_error_after_zero_lag_scaling": 0.9962898779376419,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.07789261641626471,
+            "signed_projection": 0.06625328356314615
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 0.9854611636824032,
+            "signed_projection": -0.8937215805425248
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.02638790128823713,
+            "signed_projection": 0.0015585053843681295
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.3232722399050891,
+            "signed_projection": -0.009452771424197126
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.28035258970301674,
+            "signed_projection": -0.2478276426863395
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.0539719384391849,
+            "signed_projection": -0.016404246320931994
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.002191025694636069,
+            "signed_projection": 8.924657213304483e-05
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 2.230113954647973,
+            "signed_projection": 2.0995052054543457
+          }
+        }
+      },
+      "magic": {
+        "normalized_rms": 0.001953815673186791,
+        "raw_all_delays": 0.002972347382880073,
+        "raw_scored": 0.012932159968503833,
+        "raw_training_60_120": 0.016086035194027418,
+        "raw_other_scored": 0.012618521956766009,
+        "scored_error_after_zero_lag_scaling": 2.266910163791396,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.363401009892257,
+            "signed_projection": 0.033460559591717634
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 4.597580599654961,
+            "signed_projection": 0.0888723732625754
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.06155519238072616,
+            "signed_projection": 0.00945324859623476
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.7540988084405326,
+            "signed_projection": 0.46103048055817286
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.6539799207637881,
+            "signed_projection": -0.13363804451420366
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.1259006170098752,
+            "signed_projection": 0.0068443836461322015
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.005111016850914081,
+            "signed_projection": 0.00031111664213470306
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 5.202198235086272,
+            "signed_projection": 0.5336658822172363
+          }
+        }
+      }
+    },
+    "bt4-valence": {
+      "parallel": {
+        "normalized_rms": 0.024667864556863567,
+        "raw_all_delays": 0.0045959855236302385,
+        "raw_scored": 0.12071436577922785,
+        "raw_training_60_120": 0.3591217714925663,
+        "raw_other_scored": 0.10948539997458365,
+        "scored_error_after_zero_lag_scaling": 0.2806271098614081,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.12456599326040757,
+            "signed_projection": -0.10757677272516433
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 1.600615922937829,
+            "signed_projection": 1.5862523862859221
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.0067063580203546875,
+            "signed_projection": 0.0001672524033650106
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.08719761575701969,
+            "signed_projection": 0.03147332145559821
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.07596185313638044,
+            "signed_projection": 0.0634719167653887
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.014780585920768132,
+            "signed_projection": 0.005670219945688863
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.0005866918799178176,
+            "signed_projection": -1.0621144066896317e-05
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 0.605948212598085,
+            "signed_projection": -0.5794477029867318
+          }
+        }
+      },
+      "perpendicular": {
+        "normalized_rms": 0.005915881675884986,
+        "raw_all_delays": 0.0032946745965753157,
+        "raw_scored": 0.029546328976415386,
+        "raw_training_60_120": 0.024596059084902862,
+        "raw_other_scored": 0.030020249943696793,
+        "scored_error_after_zero_lag_scaling": 0.9865928965959476,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.07540222559887841,
+            "signed_projection": 0.06438046104301254
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 0.9688840409774636,
+            "signed_projection": -0.8770405017155876
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.02435693597403474,
+            "signed_projection": 0.0014229836154898237
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.3166945065616828,
+            "signed_projection": 0.00021648659768716457
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.27588714883641047,
+            "signed_projection": -0.24380131868042765
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.05368186187468538,
+            "signed_projection": -0.016987299930969545
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.002130816236215285,
+            "signed_projection": 0.0001064105534419693
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 2.200753639014901,
+            "signed_projection": 2.071702778517354
+          }
+        }
+      },
+      "magic": {
+        "normalized_rms": 0.002027402123107659,
+        "raw_all_delays": 0.0029799149036893536,
+        "raw_scored": 0.013275450422009134,
+        "raw_training_60_120": 0.01549448359788909,
+        "raw_other_scored": 0.013063211399046292,
+        "scored_error_after_zero_lag_scaling": 2.224969530293997,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.3483824448614852,
+            "signed_projection": 0.044866841136048365
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 4.476554747583274,
+            "signed_projection": -0.044473717007594324
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.056268424682249074,
+            "signed_projection": 0.008430212750219542
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.7316150524328945,
+            "signed_projection": 0.4440516961980127
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.637343517741755,
+            "signed_projection": -0.1472525568051615
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.12401370208956823,
+            "signed_projection": 0.007306837522045414
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.004922526915003097,
+            "signed_projection": 0.0003047769135924156
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 5.084093521168071,
+            "signed_projection": 0.6867659092928373
+          }
+        }
+      }
+    },
+    "bt4-core": {
+      "parallel": {
+        "normalized_rms": 0.0011572545302302281,
+        "raw_all_delays": 0.0003836864610596559,
+        "raw_scored": 0.005847714984464965,
+        "raw_training_60_120": 0.010297840321034856,
+        "raw_other_scored": 0.005707210553360367,
+        "scored_error_after_zero_lag_scaling": 0.7634770513546115,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.009389643046645243,
+            "signed_projection": -0.004352033981302369
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 0.930015517948226,
+            "signed_projection": 0.8597667511091596
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.0006625976128977194,
+            "signed_projection": 6.619580413585282e-05
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.21916724819597164,
+            "signed_projection": -0.14098473300044403
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.07291314800149884,
+            "signed_projection": 0.032308408056396454
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.3054085774607213,
+            "signed_projection": 0.05819088973218065
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.22056937604979185,
+            "signed_projection": 0.039281577202682466
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 0.3813217835313151,
+            "signed_projection": 0.15572294507719162
+          }
+        }
+      },
+      "perpendicular": {
+        "normalized_rms": 0.0004360380172191113,
+        "raw_all_delays": 0.0003466105174897456,
+        "raw_scored": 0.002136198524812053,
+        "raw_training_60_120": 0.0024406359504465388,
+        "raw_other_scored": 0.0021015672407128923,
+        "scored_error_after_zero_lag_scaling": 1.5147992069897667,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.0038082277248155812,
+            "signed_projection": -0.0007282171070038503
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 0.3771933461543619,
+            "signed_projection": 0.14081960234665203
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.001612408003562131,
+            "signed_projection": 0.0003212840827824312
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.533335795709277,
+            "signed_projection": -0.03489562207733429
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.17743158308159304,
+            "signed_projection": 0.03243767410094617
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.7432010394673836,
+            "signed_projection": 0.03735253205612504
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.5367478245628523,
+            "signed_projection": 0.24077959524342898
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 0.9279331584211251,
+            "signed_projection": 0.5839131513544037
+          }
+        }
+      },
+      "magic": {
+        "normalized_rms": 0.0005341418759455525,
+        "raw_all_delays": 0.0003493115635560557,
+        "raw_scored": 0.002643193595547434,
+        "raw_training_60_120": 0.003078176226812116,
+        "raw_other_scored": 0.002601645024700196,
+        "scored_error_after_zero_lag_scaling": 1.3227558110065212,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.006389301493882354,
+            "signed_projection": -0.0020290114005028295
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 0.6328408341660442,
+            "signed_projection": 0.39741488572149675
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.0013526188046443948,
+            "signed_projection": 0.00023604675832244364
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.4474053867709865,
+            "signed_projection": -0.13714959135368882
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.1488440241451203,
+            "signed_projection": 0.04518921543231211
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.6234573999843758,
+            "signed_projection": 0.06952800071182434
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.4502676737226385,
+            "signed_projection": 0.16829281097855942
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 0.7784257066205487,
+            "signed_projection": 0.4585176431516763
+          }
+        }
+      }
+    },
+    "bt4-half": {
+      "parallel": {
+        "normalized_rms": 0.10235921784613616,
+        "raw_all_delays": 0.023366764103626265,
+        "raw_scored": 0.6073921142278811,
+        "raw_training_60_120": 1.7275959648988444,
+        "raw_other_scored": 0.5566162198912372,
+        "scored_error_after_zero_lag_scaling": 0.36804661250283677,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.03517580929752924,
+            "signed_projection": -0.029536753747460207
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 0.22804216741782352,
+            "signed_projection": 0.22520628074707158
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.017911396817512148,
+            "signed_projection": 0.000204369576412715
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.022388406856136384,
+            "signed_projection": 0.019816117598295893
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.17025026060551746,
+            "signed_projection": -0.14318789890139794
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.8390001828661615,
+            "signed_projection": 0.8301804124620271
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.05849319344517848,
+            "signed_projection": 0.0011633019282141226
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 0.13997550705349862,
+            "signed_projection": 0.09615417033683672
+          }
+        }
+      },
+      "perpendicular": {
+        "normalized_rms": 0.09351653334129445,
+        "raw_all_delays": 0.02081955557890549,
+        "raw_scored": 0.4520967768930107,
+        "raw_training_60_120": 0.6283809443137445,
+        "raw_other_scored": 0.42933626125051116,
+        "scored_error_after_zero_lag_scaling": 0.43906576763923383,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.007001822194908211,
+            "signed_projection": -0.005871451550579097
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 0.04539229490629642,
+            "signed_projection": 0.04463160552761731
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.021391817550160622,
+            "signed_projection": 0.00039435065874555183
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.026738769710968686,
+            "signed_projection": 0.023583969786958925
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.20333213259949362,
+            "signed_projection": -0.17082733838718994
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 1.0020289885419011,
+            "signed_projection": 0.9897838622343491
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.06985919271701495,
+            "signed_projection": 0.00226101209043395
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 0.16717459497363588,
+            "signed_projection": 0.1160439896396641
+          }
+        }
+      },
+      "magic": {
+        "normalized_rms": 0.0988566224308737,
+        "raw_all_delays": 0.021317312969003927,
+        "raw_scored": 0.4874660582682379,
+        "raw_training_60_120": 0.7346548739495322,
+        "raw_other_scored": 0.4595335800353726,
+        "scored_error_after_zero_lag_scaling": 0.42274779501102633,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.013480808552483854,
+            "signed_projection": -0.011308831853739631
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 0.08739508378756997,
+            "signed_projection": 0.0860238969082917
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.02059313911120818,
+            "signed_projection": 0.00034639260614631093
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.025740459081112693,
+            "signed_projection": 0.022723472957206083
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.19574058551039575,
+            "signed_projection": -0.16450257369595803
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.9646175368745915,
+            "signed_projection": 0.9532808536841434
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.06725095099772802,
+            "signed_projection": 0.001983809704772905
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 0.1609330147884567,
+            "signed_projection": 0.11145297968913732
+          }
+        }
+      }
+    },
+    "bt4-quarter": {
+      "parallel": {
+        "normalized_rms": 0.05908530024195966,
+        "raw_all_delays": 0.014527759278437398,
+        "raw_scored": 0.29546687519822645,
+        "raw_training_60_120": 0.8329127330241003,
+        "raw_other_scored": 0.2712885505219897,
+        "scored_error_after_zero_lag_scaling": 0.23930403525196065,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.12545028517357315,
+            "signed_projection": -0.10278601440879331
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 0.9248763320165496,
+            "signed_projection": 0.9094232158180591
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.0584529600586247,
+            "signed_projection": -0.004149691561958704
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.05072703469633031,
+            "signed_projection": 0.03886055933336148
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.272206544899887,
+            "signed_projection": -0.224921085082363
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.25525013906112254,
+            "signed_projection": 0.22776985957616283
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.0065636031160390615,
+            "signed_projection": 0.00018586630758446183
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 0.20984851471729885,
+            "signed_projection": 0.15561729001794702
+          }
+        }
+      },
+      "perpendicular": {
+        "normalized_rms": 0.017631366042864444,
+        "raw_all_delays": 0.012407408736986494,
+        "raw_scored": 0.08934699351263059,
+        "raw_training_60_120": 0.12136298796519332,
+        "raw_other_scored": 0.0852779903981323,
+        "scored_error_after_zero_lag_scaling": 0.6580986129151571,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.06146526387143466,
+            "signed_projection": -0.04176028475713168
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 0.453149769386233,
+            "signed_projection": 0.40833961995741114
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.17183667342479578,
+            "signed_projection": -0.012760840864590164
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.14912443931289743,
+            "signed_projection": 0.12334385805096618
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.8002172535512555,
+            "signed_projection": -0.5571388979752766
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.7503697801358497,
+            "signed_projection": 0.5762432859546265
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.019295305558685045,
+            "signed_projection": -0.0009797180896255094
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 0.6169006780150964,
+            "signed_projection": 0.5047129777236202
+          }
+        }
+      },
+      "magic": {
+        "normalized_rms": 0.02553423218909161,
+        "raw_all_delays": 0.012569573389826453,
+        "raw_scored": 0.12757115910683742,
+        "raw_training_60_120": 0.18969270985603362,
+        "raw_other_scored": 0.12061776589358016,
+        "scored_error_after_zero_lag_scaling": 0.4830570050458454,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.08936655693115744,
+            "signed_projection": -0.06660755322419995
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 0.6588507412723554,
+            "signed_projection": 0.622181195641533
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.12491975866725653,
+            "signed_projection": -0.009185591734537962
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.10840869180646635,
+            "signed_projection": 0.08764477627685834
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.5817323171048605,
+            "signed_projection": -0.44100204811069266
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.5454948002516833,
+            "signed_projection": 0.4516812948731587
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.014027069226621195,
+            "signed_projection": -0.0002444336263731884
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 0.4484670372360264,
+            "signed_projection": 0.35553235990425375
+          }
+        }
+      }
+    }
+  },
+  "lag_quadrature": {
+    "0.5": {
+      "parallel": {
+        "postbaseline_relative_l2": 0.08616334157231637,
+        "normalized_rms": 0.016950400660441643,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.08856032141253344,
+            "signed_projection": 0.07178752580302752
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 0.005202445621178226,
+            "signed_projection": -0.003913694270850602
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.0008862802119153488,
+            "signed_projection": -0.0008656279972634396
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 0.00018262771454736665,
+            "signed_projection": -0.00013961968125154563
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 1.050791519582416,
+            "signed_projection": 1.0500888181173875
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.058027290859216554,
+            "signed_projection": -0.057280751755656036
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.008148860082105856,
+            "signed_projection": -0.007882938326397547
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 0.0560306887631335,
+            "signed_projection": -0.05179371188899579
+          }
+        }
+      },
+      "perpendicular": {
+        "postbaseline_relative_l2": 0.0723293054835258,
+        "normalized_rms": 0.01473897536576925
+      },
+      "magic": {
+        "postbaseline_relative_l2": 0.07595030008679565,
+        "normalized_rms": 0.015429106435098112
+      }
+    },
+    "1.0": {
+      "parallel": {
+        "postbaseline_relative_l2": 2.371316900881168,
+        "normalized_rms": 0.2364640423185761,
+        "error_by_component": {
+          "x/x/C1 bleach": {
+            "error_norm_over_total": 0.13732130688833386,
+            "signed_projection": 0.12833318731047924
+          },
+          "x/x/C2 S3": {
+            "error_norm_over_total": 0.0010516187118855436,
+            "signed_projection": -0.0007783441417946478
+          },
+          "x/z/C1 S1+S4": {
+            "error_norm_over_total": 0.0002643088951599422,
+            "signed_projection": -0.00016369396972675286
+          },
+          "x/z/C2 S2": {
+            "error_norm_over_total": 3.785540772317598e-05,
+            "signed_projection": -2.8587962326932763e-05
+          },
+          "y/x/C1 bleach": {
+            "error_norm_over_total": 0.8969028612370826,
+            "signed_projection": 0.8953786777952959
+          },
+          "y/x/C2 S3": {
+            "error_norm_over_total": 0.012048545559230787,
+            "signed_projection": -0.01048275766498254
+          },
+          "y/z/C1 S1+S4": {
+            "error_norm_over_total": 0.002270296755256862,
+            "signed_projection": -0.001418597996255013
+          },
+          "y/z/C2 S2": {
+            "error_norm_over_total": 0.01230434647240474,
+            "signed_projection": -0.010839883370689774
+          }
+        }
+      },
+      "perpendicular": {
+        "postbaseline_relative_l2": 1.8858460468257268,
+        "normalized_rms": 0.21240326489180844
+      },
+      "magic": {
+        "postbaseline_relative_l2": 2.0032347479123107,
+        "normalized_rms": 0.21827507800240792
+      }
+    }
+  },
+  "branches_90fs": {
+    "separate-exact": {
+      "x/x/C1 bleach": {
+        "zero_lag_ratio": 0.9999999999976907,
+        "band1_ratio": 1.000000000011982
+      },
+      "x/x/C2 S3": {
+        "zero_lag_ratio": 0.9999999999996089,
+        "band1_ratio": 1.0000000000000955
+      },
+      "y/z/C2 S2": {
+        "zero_lag_ratio": 0.9999999999989047,
+        "band1_ratio": 0.9999999999986778
+      },
+      "y/x/C1 bleach": {
+        "zero_lag_ratio": 0.9999999999702165,
+        "band1_ratio": 0.9999999998660759
+      }
+    },
+    "svd4": {
+      "x/x/C1 bleach": {
+        "zero_lag_ratio": 0.9971881548365362,
+        "band1_ratio": 0.9972594402136484
+      },
+      "x/x/C2 S3": {
+        "zero_lag_ratio": 0.9876907675838514,
+        "band1_ratio": 0.9835121895755772
+      },
+      "y/z/C2 S2": {
+        "zero_lag_ratio": 0.9995741573237233,
+        "band1_ratio": 0.9963639557386792
+      },
+      "y/x/C1 bleach": {
+        "zero_lag_ratio": 1.0107821482747046,
+        "band1_ratio": 1.0100694918968638
+      }
+    },
+    "bt4": {
+      "x/x/C1 bleach": {
+        "zero_lag_ratio": 1.6728903164689857,
+        "band1_ratio": 1.7059899185770881
+      },
+      "x/x/C2 S3": {
+        "zero_lag_ratio": 1.3360920077835088,
+        "band1_ratio": 1.3448976352908457
+      },
+      "y/z/C2 S2": {
+        "zero_lag_ratio": 0.7614480202144664,
+        "band1_ratio": 0.7633485932584649
+      },
+      "y/x/C1 bleach": {
+        "zero_lag_ratio": 0.8140984509743759,
+        "band1_ratio": 0.814246428551339
+      }
+    },
+    "bt4-valence": {
+      "x/x/C1 bleach": {
+        "zero_lag_ratio": 1.6728903164689857,
+        "band1_ratio": 1.6904097568894372
+      },
+      "x/x/C2 S3": {
+        "zero_lag_ratio": 1.3360920077835088,
+        "band1_ratio": 1.344820817881804
+      },
+      "y/z/C2 S2": {
+        "zero_lag_ratio": 0.7614480202144664,
+        "band1_ratio": 0.7635907505654914
+      },
+      "y/x/C1 bleach": {
+        "zero_lag_ratio": 0.8140984509743759,
+        "band1_ratio": 0.8139684690567434
+      }
+    },
+    "bt4-core": {
+      "x/x/C1 bleach": {
+        "zero_lag_ratio": 0.9971881548365362,
+        "band1_ratio": 0.99725954896792
+      },
+      "x/x/C2 S3": {
+        "zero_lag_ratio": 0.9876907675838514,
+        "band1_ratio": 0.9835130720198856
+      },
+      "y/z/C2 S2": {
+        "zero_lag_ratio": 0.9995741573237233,
+        "band1_ratio": 0.9964306054987836
+      },
+      "y/x/C1 bleach": {
+        "zero_lag_ratio": 1.0107821482747046,
+        "band1_ratio": 1.009228288303088
+      }
+    },
+    "bt4-half": {
+      "x/x/C1 bleach": {
+        "zero_lag_ratio": 1.9721453987829405,
+        "band1_ratio": 1.975320355292915
+      },
+      "x/x/C2 S3": {
+        "zero_lag_ratio": 1.2144867659615377,
+        "band1_ratio": 1.2098066238993443
+      },
+      "y/z/C2 S2": {
+        "zero_lag_ratio": 1.0791682575213652,
+        "band1_ratio": 0.932908696070264
+      },
+      "y/x/C1 bleach": {
+        "zero_lag_ratio": 3.2526796283722526,
+        "band1_ratio": 3.2425007874233125
+      }
+    },
+    "bt4-quarter": {
+      "x/x/C1 bleach": {
+        "zero_lag_ratio": 2.7450509871403352,
+        "band1_ratio": 2.7347625691314112
+      },
+      "x/x/C2 S3": {
+        "zero_lag_ratio": 1.4709464876582217,
+        "band1_ratio": 1.4690136438572663
+      },
+      "y/z/C2 S2": {
+        "zero_lag_ratio": 1.055788366840772,
+        "band1_ratio": 1.0695229318320654
+      },
+      "y/x/C1 bleach": {
+        "zero_lag_ratio": 2.7941634764514243,
+        "band1_ratio": 2.7939992487796035
+      }
+    }
+  },
+  "seconds": {
+    "guides4": 439.5335269458592,
+    "guides4-half": 439.06148496083915,
+    "guides4-quarter": 651.7859299406409,
+    "separate-exact": 1370.5971131175756,
+    "svd4": 351.1915275491774,
+    "bt4": 308.5979211051017,
+    "bt4-valence": 354.66377175040543,
+    "bt4-core": 297.61551814712584,
+    "bt4-half": 331.8286264780909,
+    "bt4-quarter": 281.85550281219184
+  }
+}

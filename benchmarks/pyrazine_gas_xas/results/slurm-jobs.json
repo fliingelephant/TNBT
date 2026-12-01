@@ -71,7 +71,9 @@
     "guide_branch_and_grid_controls": 14247102,
     "guide_branch_and_grid_scores": 14247103,
     "primary64_matched_step": 14247104,
-    "primary64_matched_scores": 14247105
+    "primary64_matched_scores": 14247105,
+    "valence_pilot_vs_guide_rank": 14247355,
+    "valence_pilot_vs_guide_rank_scores": 14247356
   },
   "array_order": {
     "bands8": [
@@ -109,6 +111,12 @@
     "primary64_matched_step": [
       "primary/y",
       "primary/x"
+    ],
+    "valence_pilot_vs_guide_rank": [
+      "y quarter valence-only, then pilot 3 guide 12",
+      "x quarter valence-only, then pilot 3 guide 12",
+      "y pilot 36 guide 4",
+      "x pilot 36 guide 4"
     ]
   },
   "rejected_jobs": [
@@ -173,6 +181,10 @@
       "guide_branch_and_grid_scores": 14247103,
       "primary64_matched_step": 14247104,
       "primary64_matched_scores": 14247105
+    },
+    "valence_guide_ranks": {
+      "valence_pilot_vs_guide_rank": 14247355,
+      "valence_pilot_vs_guide_rank_scores": 14247356
     }
   },
   "on_completion": [
@@ -241,6 +253,62 @@
       "lag_fs": 25,
       "checkpoint_steps": 24,
       "output": ".runs/v2/primary-svd64"
+    },
+    "completed_error_analysis": {
+      "component_scores": 14247224,
+      "dense_cut_replay": 14247335,
+      "per_bond_pump_budget": 14247350
+    },
+    "pilot_guide_ranks": {
+      "compute": 14247355,
+      "score_after_success": 14247356,
+      "input": ".runs/guide-ranks.json",
+      "score_input": ".runs/guide-rank-scores.json",
+      "modes": [
+        7,
+        5,
+        10,
+        24
+      ],
+      "dimensions": [
+        3,
+        2,
+        2,
+        3
+      ],
+      "temperature_K": 324.15,
+      "cut": "valence only",
+      "production_rank": 4,
+      "production_dt_fs": 0.25,
+      "pilot_dt_fs": 0.25,
+      "detector_spacing_fs": 0.25,
+      "lag_fs": 25,
+      "pairs": [
+        [
+          3,
+          4
+        ],
+        [
+          3,
+          12
+        ],
+        [
+          36,
+          4
+        ]
+      ],
+      "delays_fs": [
+        -10,
+        60,
+        120
+      ],
+      "adjoint_snapshots": 4,
+      "outputs": [
+        "bt4-quarter-valence",
+        "bt4-p3g12",
+        "bt4-p36g4"
+      ],
+      "next": "Compare the two one-factor interventions against the quarter-fs valence-only baseline. Use the dense-verified untruncated reference, raw two-band error, normalized RMS, held-out delays, order-two trace and training cost."
     }
   }
 }

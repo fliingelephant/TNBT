@@ -145,7 +145,8 @@ def reduced(path):
         errors["parallel"]["error_by_component"] = error_components(coarse - exact, 0.)
         result["lag_quadrature"][str(spacing)] = errors
 
-    methods = ("separate-exact", "svd4", "bt4", "bt4-valence", "bt4-core", "bt4-half", "bt4-quarter")
+    methods = ("separate-exact", "svd4", "bt4", "bt4-valence", "bt4-core", "bt4-half", "bt4-quarter",
+               "bt4-quarter-valence", "bt4-p3g12", "bt4-p36g4")
     for method in methods:
         folder = path / method
         if method not in methods[:3] and len(list(folder.glob("probe-*-t*.npz"))) != 8 * len(DELAYS):
@@ -178,7 +179,7 @@ def reduced(path):
                                    band1_ratio=float(got[index][1] / exact[index][1]))
         result["branches_90fs"][method] = branches
 
-    for tag in ("guides4", "guides4-half", "guides4-quarter", *result["angle"]):
+    for tag in ("guides4", "guides4-half", "guides4-quarter", "guides-p3g12", "guides-p36g4", *result["angle"]):
         files = list((path / tag).glob("*-cost.npz"))
         if files:
             elapsed = 0.

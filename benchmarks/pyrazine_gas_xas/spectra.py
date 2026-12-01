@@ -445,7 +445,8 @@ def main():
     arg.add_argument('--static-dir', type=Path)
     arg.add_argument('--pump-dir', type=Path)
     arg.add_argument('--guide-dir', type=Path)
-    arg.add_argument('--observability', choices=('none','full'), default='none')
+    arg.add_argument('--observability', choices=('none','valence','core','full'), default='none',
+                     help='Apply trained cuts on the selected side of the probe correlation.')
     arg.add_argument('--pilot-rank', type=int, default=8)
     arg.add_argument('--guide-rank', type=int, default=8)
     arg.add_argument('--pilot-samples', type=int, default=6)
@@ -524,13 +525,19 @@ def main():
             print(f'guides {args.pump_axis} {elapsed:.3f} s', flush=True)
         return
     vguide, cguides, guidekey = guide_read(args, guide_context)
+    if args.observability in ('valence','core'):
+        declaration['observability'] = args.observability
+        if args.observability == 'valence':
+            cguides = {}
+        else:
+            vguide = None
     key = fingerprint(dict(declaration, training=guidekey))
     if args.stage == 'pump':
         prepare_pump(args, pump, initial, indices, key, vguide)
     else:
-        if vguide is not None:
-            if any(n not in cguides.get(k, {}) for k,g in groups.items() for n in g):
-                raise ValueError('A selected core component has no trained detector guide.')
+        if args.observability in ('full','core') and any(
+                n not in cguides.get(k, {}) for k,g in groups.items() for n in g):
+            raise ValueError('A selected core component has no trained detector guide.')
         run_probe(args, pump, initial, groups, indices, key, vguide, cguides, load_shift(args, model), data)
 
 

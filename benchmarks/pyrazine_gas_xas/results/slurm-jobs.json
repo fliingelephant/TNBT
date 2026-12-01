@@ -67,7 +67,11 @@
     "small_exact_score": 14245077,
     "small_ablation_scores": 14245078,
     "two_site_population": 14245079,
-    "physical_scores": 14245093
+    "physical_scores": 14245093,
+    "guide_branch_and_grid_controls": 14247102,
+    "guide_branch_and_grid_scores": 14247103,
+    "primary64_matched_step": 14247104,
+    "primary64_matched_scores": 14247105
   },
   "array_order": {
     "bands8": [
@@ -95,6 +99,16 @@
       "literal/x",
       "sala/y",
       "sala/x"
+    ],
+    "guide_branch_and_grid_controls": [
+      "y frozen valence-only, core-only",
+      "x frozen valence-only, core-only",
+      "y guide step/lag 0.5/0.5 then 0.25/0.25 fs",
+      "x guide step/lag 0.5/0.5 then 0.25/0.25 fs"
+    ],
+    "primary64_matched_step": [
+      "primary/y",
+      "primary/x"
     ]
   },
   "rejected_jobs": [
@@ -153,6 +167,12 @@
       "temperature_pulse_timing": 14245029,
       "valence_UV": 14245030,
       "sensitivity_scores": 14245093
+    },
+    "marker_and_guide_diagnosis": {
+      "guide_branch_and_grid_controls": 14247102,
+      "guide_branch_and_grid_scores": 14247103,
+      "primary64_matched_step": 14247104,
+      "primary64_matched_scores": 14247105
     }
   },
   "on_completion": [
@@ -160,5 +180,67 @@
     "Collect the corrected optical outputs under .runs/v2 and the assembled results under benchmarks/pyrazine_gas_xas/results/traces on HPC2. Preserve pre-fix outputs as diagnostics only.",
     "Evaluate raw two-band relative L2 and normalized RMS/maximum changes. Use the explicit thermal oracle and held-out delays to compare state SVD and BT, including guide costs.",
     "If the numerical change targets are missed, refine the relevant rank, pilot budget, timestep or nuclear basis. Finish the physical sensitivity comparison and publication report from verified results."
-  ]
+  ],
+  "diagnosis_followup": {
+    "four_mode_manifest": ".runs/guide-diagnosis.json",
+    "four_mode_scores": ".runs/guide-diagnosis-scores.json",
+    "primary64_manifest": ".runs/v2-high64.json",
+    "primary64_scores": ".runs/high64-scores.json",
+    "guide_score_reference": "results/reference/mps-exact",
+    "primary64_score_reference": "results/traces/primary-svd32",
+    "completed_diagnostic_job": 14247093,
+    "after_scores": "Repeat the marker and guide decomposition. Check peak separation and the order-two trace at rank 64. Compare the two branches and detector refits to the dense four-mode data before interpreting full-model BT.",
+    "guide_protocol": {
+      "modes": [
+        7,
+        5,
+        10,
+        24
+      ],
+      "dimensions": [
+        3,
+        2,
+        2,
+        3
+      ],
+      "variant": "primary",
+      "production_rank": 4,
+      "production_dt_fs": 0.25,
+      "pilot_rank": 3,
+      "guide_rank": 4,
+      "pilot_delays_fs": [
+        -10,
+        60,
+        120
+      ],
+      "adjoint_snapshots": 4,
+      "detector_window_fs": 25,
+      "fits": {
+        "original": {
+          "pilot_dt_fs": 0.5,
+          "detector_samples": 26
+        },
+        "half": {
+          "pilot_dt_fs": 0.5,
+          "detector_samples": 51
+        },
+        "quarter": {
+          "pilot_dt_fs": 0.25,
+          "detector_samples": 101
+        }
+      }
+    },
+    "rank64_protocol": {
+      "basis": "primary native 24-mode tree",
+      "temperature_K": 324.15,
+      "rank": 64,
+      "dt_fs": 0.25,
+      "expansion": 4,
+      "krylov": 8,
+      "static_dir": ".runs/primary-r32",
+      "lag_fs": 25,
+      "checkpoint_steps": 24,
+      "output": ".runs/v2/primary-svd64"
+    }
+  }
 }

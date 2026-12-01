@@ -9,6 +9,7 @@ oscillator exponential acts on each index separately. Energies are meV.
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
+import logging
 from time import perf_counter
 
 import numpy as np
@@ -154,7 +155,13 @@ def _cut(matrix, cap, weight=None, audit=None, exact=None):
         small, basis = _row_qr(matrix)
     else:
         small, basis = matrix, None
-    u, s, vh = svd(small, full_matrices=False, check_finite=False, lapack_driver='gesdd')
+    try:
+        u, s, vh = svd(small, full_matrices=False, check_finite=False, lapack_driver='gesdd')
+    except np.linalg.LinAlgError:
+        # Retry the same panel with QR iteration when divide-and-conquer fails.
+        u, s, vh = svd(small, full_matrices=False, check_finite=True, lapack_driver='gesvd')
+        logging.getLogger(__name__).warning('gesvd recovered a %s SVD of shape %s after gesdd failed.',
+                                            small.dtype, small.shape)
     count = max(1, min(cap, np.count_nonzero(s > s[0] * max(matrix.shape) * np.finfo(float).eps)))
     right = vh[:count] if basis is None else vh[:count] @ basis
     if audit is not None:

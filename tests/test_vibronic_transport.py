@@ -6,7 +6,34 @@ from scipy.special import logsumexp
 
 from benchmarks.rubrene.equilibrium import HARTREE_MEV, li_case, transport_observables
 from benchmarks.rubrene.exact import lehmann
+from tnbt import transport
 from tnbt.transport import VibronicChain, equilibrium_current
+
+
+def test_cut_retries_the_same_panel_after_gesdd_nonconvergence(monkeypatch):
+    rng = np.random.default_rng(73)
+    matrix = rng.normal(size=(6, 19)) + 1j * rng.normal(size=(6, 19))
+    u, s, vh = np.linalg.svd(matrix, full_matrices=False)
+    original_svd = transport.svd
+    calls = []
+
+    def fail_divide_and_conquer(panel, **options):
+        calls.append((panel, options['lapack_driver']))
+        if options['lapack_driver'] == 'gesdd':
+            raise np.linalg.LinAlgError('SVD did not converge')
+        return original_svd(panel, **options)
+
+    monkeypatch.setattr(transport, 'svd', fail_divide_and_conquer)
+    audit = [0, 0., 0]
+    left, right = transport._cut(matrix, 3, audit=audit)
+    assert [driver for _, driver in calls] == ['gesdd', 'gesvd']
+    assert calls[0][0] is calls[1][0]
+    assert left.dtype == right.dtype == np.complex128
+    np.testing.assert_allclose(left @ right, (u[:, :3] * s[:3]) @ vh[:3], atol=2e-13, rtol=0.)
+    np.testing.assert_allclose(right @ right.conj().T, np.eye(3), atol=1e-14)
+    np.testing.assert_allclose(audit, [1, np.sum(s[3:]**2) / np.sum(s**2), 0], atol=1e-14)
+    with pytest.raises(ValueError, match='infs or NaNs'):
+        transport._cut(np.full((4, 4), np.nan), 2)
 
 
 @pytest.mark.parametrize(

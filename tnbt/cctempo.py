@@ -140,7 +140,8 @@ class CCTEMPO:
             return exciton_channel.apply(roots, channel[0 if half else 1], rank, exact,
                                          back_bundle=back_bundle, arm_transfers=transfers)
         if not half:
-            roots = temporal_backbone.apply_pauli(roots, channel, rank, exact)
+            first_cap = 2 * rank if back_bundle is not None else rank
+            roots = temporal_backbone.apply_pauli(roots, channel, first_cap, exact)
         return temporal_backbone.apply_pauli(roots, channel, rank, exact,
                                              back_bundle=back_bundle, arm_transfers=transfers)
 

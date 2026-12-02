@@ -109,34 +109,49 @@ class OpticalPreparation:
         self.material = material
         self.stride = stride
 
-    def result(self, name, compute=None):
-        file = None
+    def load(self, name, *, stage_host=False):
+        if self.directory is None:
+            return None
+        stored = OpticalCheckpoint(self.directory / f'{name}.npz', self.key).load(
+            array=np.asarray if stage_host else self.material.restore_array)
+        return None if stored is None else stored['result']
+
+    def save(self, name, value):
         if self.directory is not None:
-            file = OpticalCheckpoint(self.directory / f'{name}.npz', self.key)
-            stored = file.load(array=self.material.restore_array)
-            if stored is not None:
-                return stored['result']
+            OpticalCheckpoint(self.directory / f'{name}.npz', self.key).save(dict(result=value))
+
+    def result(self, name, compute=None, *, stage_host=False):
+        stored = self.load(name, stage_host=stage_host)
+        if stored is not None:
+            return stored
         if compute is None:
             raise FileNotFoundError(f'Missing prepared optical result {name}.')
         value = compute()
-        if file is not None:
-            file.save(dict(result=value))
+        self.save(name, value)
         return value
 
-    def evolve(self, name, seed, steps, ranks, **options):
+    def evolve(self, name, seed, steps, ranks, *, stage_host=False, **options):
         """Persist requested closed frames once and the latest open integrator cursor."""
+        def _host(tree):
+            import jax
+            return jax.tree.map(lambda x: np.asarray(x) if isinstance(x, jax.Array) else x, tree)
+
         if self.directory is None:
+            if stage_host:
+                return {t: _host(state) for t, state, _ in self.material.stream(
+                    seed, steps, ranks, **options)}
             return self.material.evolve(seed, steps, ranks, **options)
         requested = frozenset(steps)
         end = max(requested)
         directory = self.directory / name
         head = OpticalCheckpoint(directory / 'cursor.npz', self.key)
         restore = self.material.restore_array
+        frame_restore = np.asarray if stage_host else restore
         progress = head.load(array=restore)
         blocks = progress['blocks'] if progress else 0
         frames = {}
         for i in range(blocks):
-            frames.update(OpticalCheckpoint(directory / f'frames-{i}.npz', self.key).load(array=restore))
+            frames.update(OpticalCheckpoint(directory / f'frames-{i}.npz', self.key).load(array=frame_restore))
         if progress and progress['done']:
             return frames
 
@@ -148,7 +163,8 @@ class OpticalPreparation:
         for t, state, cursor in self.material.stream(seed, sorted(requested | boundaries), ranks,
                                                      resume=cursor, **options):
             if t in requested:
-                frames[t] = pending[t] = state
+                saved = _host(state) if stage_host else state
+                frames[t] = pending[t] = saved
             if t in boundaries:
                 if pending:
                     OpticalCheckpoint(directory / f'frames-{blocks}.npz', self.key).save(pending)

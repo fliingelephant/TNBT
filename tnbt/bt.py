@@ -9,10 +9,11 @@ import math
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 from jax.experimental.buffer_callback import buffer_callback
 
-from tnbt import basis
+from tnbt import _gpu_ffi, basis
 
 _OVERSAMPLE = 8
 
@@ -47,25 +48,21 @@ def _component_size(x):
     return jnp.maximum(jnp.abs(x.real), jnp.abs(x.imag)) if jnp.iscomplexobj(x) else jnp.abs(x)
 
 
-def _householder_qr(matrix, q_columns=None):
-    """Pure-JAX reduced Householder QR (real/complex, any shape, GPU/vmap-native)."""
+def _householder_qr(matrix, q_columns=None, *, need_q=True):
+    """Pure-JAX scale-safe reduced Householder QR (WY accumulation, zero lax.cond on GPU)."""
     m, n = matrix.shape
     k = min(m, n)
     width = k if q_columns is None else q_columns
     if k == 0:
+        if not need_q:
+            return jnp.zeros((0, n), dtype=matrix.dtype)
         return jnp.eye(m, width, dtype=matrix.dtype), jnp.zeros((0, n), dtype=matrix.dtype)
     rows = jnp.arange(m)
-
-    # A unitary update bounds each column by its original 2-norm. All lanes
-    # share the fast branch whenever the inputs have ordinary magnitudes.
     headroom = 2. ** math.ceil(math.log2(4 * m))
     finfo = jnp.finfo(matrix.dtype)
     limit = finfo.max / headroom
-    magnitude = _component_size(matrix)
-    ordinary = _all_lanes(jnp.all((magnitude <= limit)
-                                 & ((magnitude == 0) | (magnitude >= finfo.tiny * headroom))))
 
-    def eliminate(r, j, *, guard):
+    def eliminate(r, j):
         col = jnp.where(rows >= j, r[:, j], 0.)
         peak = jnp.max(_component_size(col))
         scaled_col = col / jnp.where(peak > 0, peak, 1)
@@ -76,56 +73,62 @@ def _householder_qr(matrix, q_columns=None):
         phase = jnp.where(modulus > 0, alpha / jnp.where(modulus > 0, modulus, 1), 1)
         v = direction.at[j].add(phase)
         # Leave a triangular column in its original phase.
-        v = jnp.where(jnp.any((rows > j) & (col != 0)), v, 0)
+        active_col = jnp.any((rows > j) & (col != 0))
+        v = jnp.where(active_col, v, 0)
         # Unit leading entry and LAPACK's tau avoid a rounded sqrt(2) in an
         # exact coordinate interchange. Half updates keep 2 P A representable.
         tau = 1 + modulus
         v /= tau
         half = .5 * tau
 
-        if guard:
-            active = jnp.where(v[:, None] != 0, r, 0)
-            amplitude = _component_size(active)
-            largest_term = jnp.max(jnp.abs(v)[:, None] * amplitude, axis=0)
-            small = jnp.max(amplitude, axis=0) < finfo.tiny * headroom
-            scale = jnp.where(small, finfo.tiny, jnp.where(largest_term > limit, headroom, 1.)).astype(r.real.dtype)
-            scaled = active / scale
-            projection = jnp.outer(v, half * (v.conj() @ scaled))
-            # Round a tiny update in raised units. For large inputs, restore
-            # only the projection, preserving the original small entries of R.
-            change = projection * scale
-            updated = jnp.where(small, ((scaled - projection) - projection) * scale, (r - change) - change)
-        else:
-            projection = jnp.outer(v, half * (v.conj() @ r))
-            updated = (r - projection) - projection
-        return jnp.where(v[:, None] == 0, r, updated), (v, tau)
+        active = jnp.where(v[:, None] != 0, r, 0)
+        amplitude = _component_size(active)
+        largest_term = jnp.max(jnp.abs(v)[:, None] * amplitude, axis=0)
+        small = jnp.max(amplitude, axis=0) < finfo.tiny * headroom
+        scale = jnp.where(small, finfo.tiny, jnp.where(largest_term > limit, headroom, 1.)).astype(r.real.dtype)
+        scaled = active / scale
+        projection = jnp.outer(v, half * (v.conj() @ scaled))
+        # Round a tiny update in raised units. For large inputs, restore
+        # only the projection, preserving the original small entries of R.
+        change = projection * scale
+        updated = jnp.where(small, ((scaled - projection) - projection) * scale, (r - change) - change)
+        return jnp.where(v[:, None] == 0, r, updated), (v, jnp.where(active_col, tau, 0.))
 
-    def reduce(guard):
-        return lax.scan(partial(eliminate, guard=guard), matrix, jnp.arange(k))
-
-    r, reflectors = lax.cond(ordinary, lambda _: reduce(False), lambda _: reduce(True), None)
-
-    def accumulate(q, reflector):
-        v, tau = reflector
-        return q - jnp.outer(v, tau * (v.conj() @ q)), None
-
-    q, _ = lax.scan(accumulate, jnp.eye(m, width, dtype=matrix.dtype), reflectors, reverse=True)
-    return q, jnp.triu(r[:k, :])
+    unroll = k if (jax.default_backend() == 'gpu' and k <= 8) else 1
+    r, (vs, taus) = lax.scan(eliminate, matrix, jnp.arange(k), unroll=unroll)
+    r_out = jnp.triu(r[:k, :])
+    if not need_q:
+        return r_out
+    # Schreiber-Van Loan WY accumulation: Q = I - V T V^H with (I + diag(tau) U) T = diag(tau).
+    v_mat = vs.T
+    hi = lax.Precision.HIGHEST
+    gram = jnp.matmul(v_mat.conj().T, v_mat, precision=hi)
+    a_tri = jnp.eye(k, dtype=matrix.dtype) + taus[:, None] * jnp.triu(gram, k=1)
+    t_mat = lax.linalg.triangular_solve(a_tri, jnp.diag(taus).astype(matrix.dtype), left_side=True, lower=False)
+    tv = jnp.matmul(t_mat, v_mat[:width, :].conj().T, precision=hi)
+    q = jnp.eye(m, width, dtype=matrix.dtype) - jnp.matmul(v_mat, tv, precision=hi)
+    return q, r_out
 
 
 def qr(matrix):
-    """Reduced QR: LAPACK on CPU, scale-safe Householder on GPU."""
+    """Reduced QR: LAPACK on CPU, scale-safe CUDA FFI or WY Householder on GPU."""
     if jax.default_backend() == 'cpu':
         return jnp.linalg.qr(matrix, mode='reduced')
+    m, n = matrix.shape
+    if matrix.dtype == jnp.complex128 and 1 <= n <= 8 and n <= m <= 256 and _gpu_ffi.available():
+        return _gpu_ffi.hh_qr(matrix)
     return _householder_qr(matrix)
 
 
 def qr_r(matrix):
-    """Triangular QR factor without forming the orthogonal factor."""
+    """Upper-triangular R factor only, skipping Q accumulation."""
     if jax.default_backend() == 'cpu':
         raw, _ = jnp.linalg.qr(matrix, mode='raw')
         return jnp.triu(raw.T[:min(matrix.shape)])
-    return _householder_qr(matrix, 0)[1]
+    m, n = matrix.shape
+    if matrix.dtype == jnp.complex128 and 1 <= n <= 8 and n <= m <= 256 and _gpu_ffi.available():
+        return _gpu_ffi.hh_qr_r(matrix)
+    return _householder_qr(matrix, need_q=False)
 
 
 def svd_right(matrix, cap=math.inf):
@@ -156,7 +159,13 @@ def svd_right(matrix, cap=math.inf):
 
 def leading_left(matrix, cap=math.inf):
     """Dominant orthonormal left singular vectors and their singular values."""
-    rows, values = _thin_right_svd(matrix.conj().T, min(cap, *matrix.shape))
+    m, n = matrix.shape
+    rank = min(cap, m, n)
+    if (jax.default_backend() == 'gpu' and matrix.dtype == jnp.complex128
+            and 0 < m <= 32 and 0 < n <= 32 and _gpu_ffi.available()):
+        u, s = _gpu_ffi.svd_left(matrix)
+        return u[:, :rank], s[:rank]
+    rows, values = _thin_right_svd(matrix.conj().T, rank)
     return rows.conj().T, values
 
 
@@ -280,6 +289,11 @@ class TraceFrame(NamedTuple):
         if stride == 1:
             return phase * (rows - change)
         return phase * rows.at[:, ::stride].add(-change)
+
+    def apply_left(self, cols, *, inverse=False):
+        phase = self.phase if inverse else self.phase.conj()
+        change = jnp.outer(self.beta * self.vector, self.vector.conj() @ cols)
+        return phase * (cols - change)
 
 
 def _supported_split(matrix, cap, weight, threshold, *, measured_state=None, column_scale=None, extent=None,
@@ -590,12 +604,11 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
             # has already been kept. Only the (rows-1) x (columns-1) block
             # enters the free cut, including its rank and weight tests.
             row_frame = TraceFrame.from_unit(u0)
-            residual = row_frame.apply(tail.conj().T).conj().T[1:]
+            residual = row_frame.apply_left(tail)[1:]
             column_scale = (unit_norm(tail.T)[1]
                             if active and w_sub is not None and k_sub >= min(residual.shape) else None)
             small_left, v_sub = residual_split(residual, k_sub, w_sub, column_scale)
-            l_sub = row_frame.apply(jnp.pad(small_left.conj().T, ((0, 0), (1, 0))),
-                                    inverse=True).conj().T
+            l_sub = row_frame.apply_left(jnp.pad(small_left, ((1, 0), (0, 0))), inverse=True)
         r0_tail = v0_tail - v_sub.conj().T @ (v_sub @ v0_tail)
         r0_tail = r0_tail - v_sub.conj().T @ (v_sub @ r0_tail)
         r0 = jnp.concatenate((m0_n[None].astype(dtype), r0_tail))
@@ -616,17 +629,20 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
         return l_u, q_u, jnp.asarray(0.0, dtype=real_dtype)
 
     if jax.default_backend() == 'gpu':
-        # Dispatch each factorization once for a batch that contains its
-        # support class. The lane mask also covers nested disorder batches.
-        zeros = (jnp.zeros((rows, k_out), dtype), jnp.zeros((k_out, columns), dtype),
-                 jnp.zeros((), real_dtype))
-        def active_cut(mask, factor):
-            return lax.cond(_all_lanes(~mask), lambda _: zeros, factor, None)
-        measured = active_cut(has_m0, _with_m0)
-        dark = active_cut(has_t & ~has_m0, _without_m0)
-        free = active_cut(~has_t, _unconstrained)
-        left, basis, tau = jax.tree.map(
-            lambda m, d, f: jnp.where(has_m0, m, jnp.where(has_t, d, f)), measured, dark, free)
+        # Fast path when every lane has a supported trace image (98%+ of modes):
+        # 1 predicate sync instead of 3, with exact mixed-lane fallback.
+        def _mixed(_):
+            zeros = (jnp.zeros((rows, k_out), dtype), jnp.zeros((k_out, columns), dtype),
+                     jnp.zeros((), real_dtype))
+            def active_cut(mask, factor):
+                return lax.cond(_all_lanes(~mask), lambda _: zeros, factor, None)
+            measured = active_cut(has_m0, _with_m0)
+            dark = active_cut(has_t & ~has_m0, _without_m0)
+            free = active_cut(~has_t, _unconstrained)
+            return jax.tree.map(
+                lambda m, d, f: jnp.where(has_m0, m, jnp.where(has_t, d, f)), measured, dark, free)
+
+        left, basis, tau = lax.cond(_all_lanes(has_m0), _with_m0, _mixed, None)
     else:
         left, basis, tau = lax.cond(
             has_t, lambda _: lax.cond(has_m0, _with_m0, _without_m0, None), _unconstrained, None)
@@ -720,11 +736,15 @@ def _thin_right_svd(x_mat, rank):
     """Exact leading `rank` right singular vectors and singular values of `x_mat` (no `X^H X`)."""
     rows, cols = x_mat.shape
     backend = jax.default_backend()
+    if rows == 0:
+        return jnp.eye(rank, cols, dtype=x_mat.dtype), jnp.zeros(rank, dtype=x_mat.real.dtype)
+    if (backend == 'gpu' and x_mat.dtype == jnp.complex128
+            and 0 < rows <= 32 and 0 < cols <= 32 and _gpu_ffi.available()):
+        v, sv = _gpu_ffi.svd_left(x_mat.conj().T)
+        return v[:, :rank].conj().T, sv[:rank]
     # CUDA batches Jacobi factorizations through 32 x 32. Keep any surplus
     # null vectors in the QR completion outside this small square problem.
     small_cuda = backend == 'gpu' and min(rows, cols) <= 32 < max(rows, cols)
-    if rows == 0:
-        return jnp.eye(rank, cols, dtype=x_mat.dtype), jnp.zeros(rank, dtype=x_mat.real.dtype)
     if rows < rank and not small_cuda:
         x_mat = jnp.pad(x_mat, ((0, rank - rows), (0, 0)))
         rows = rank
@@ -742,8 +762,13 @@ def _thin_right_svd(x_mat, rank):
         else:
             lift, r = _householder_qr(adjoint, rank) if rows < rank else qr(adjoint)
         x_mat = r.conj().T
-    _, sv, vh = lax.linalg.svd(x_mat, full_matrices=False, algorithm=alg)
-    right = vh[:rank]
+    if (backend == 'gpu' and x_mat.dtype == jnp.complex128
+            and 0 < x_mat.shape[0] <= 32 and 0 < x_mat.shape[1] <= 32 and _gpu_ffi.available()):
+        v, sv = _gpu_ffi.svd_left(x_mat.conj().T)
+        right, sv = v[:, :rank].conj().T, sv[:rank]
+    else:
+        _, sv, vh = lax.linalg.svd(x_mat, full_matrices=False, algorithm=alg)
+        right, sv = vh[:rank], sv[:rank]
     if packed is not None:
         subspace = jnp.pad(right.conj().T, ((0, cols - rows), (0, 0)))
         right = lax.linalg.ormqr(packed, taus, subspace).conj().T
@@ -752,7 +777,7 @@ def _thin_right_svd(x_mat, rank):
         if rows < rank:
             right = jnp.concatenate((right, lift[:, rows:].conj().T))
             sv = jnp.pad(sv, (0, rank - rows))
-    return right, sv[:rank]
+    return right, sv
 
 
 def _normal_probe(key, shape, dtype):
@@ -809,11 +834,12 @@ def sketch_basis(tails, left_gram, cap, *, key=None, test=None, exact=None,
 
 def pad_chain(chain, bond):
     """Stack or zero-pad a chain to (..., L, bond, d, bond)."""
-    if isinstance(chain, jnp.ndarray):
+    if isinstance(chain, (jax.Array, np.ndarray)):
         left, _, right = chain.shape[-3:]
         if left == right == bond:
             return chain
-        return jnp.pad(chain, ((0, 0),) * (chain.ndim - 3) + ((0, bond - left), (0, 0), (0, bond - right)))
+        pad = ((0, 0),) * (chain.ndim - 3) + ((0, bond - left), (0, 0), (0, bond - right))
+        return np.pad(chain, pad) if isinstance(chain, np.ndarray) else jnp.pad(chain, pad)
     return jnp.stack([
         jnp.pad(core, ((0, bond - core.shape[0]), (0, 0), (0, bond - core.shape[2])))
         for core in chain
@@ -822,7 +848,7 @@ def pad_chain(chain, bond):
 
 def _fit_chain(chains, boundary, probes, cap, exact, from_gram):
     """QR marginals toward the tip, followed by square-root cuts toward the root."""
-    packed = isinstance(chains, jax.Array)
+    packed = isinstance(chains, (jax.Array, np.ndarray))
     terms, bond = chains[0].shape[:2]
     factors = _gram_sqrt_factor(boundary) if from_gram else boundary
     factors = factors.astype(jnp.result_type(chains[0], factors))
@@ -892,7 +918,7 @@ def compress_chain(chains, grams, cap, *, seed=0, metric=None, adjoint_guide=Fal
     Supply either a positive semidefinite boundary Gram or its square-root
     factor C with G = Cᴴ C. A provided factor retains the original precision.
     """
-    packed = isinstance(chains, jax.Array)
+    packed = isinstance(chains, (jax.Array, np.ndarray))
     if adjoint_guide:
         chains = _map_chain(chains, metric, 2, True, packed)
     from_gram = left_factor is None

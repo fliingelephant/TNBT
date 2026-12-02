@@ -207,20 +207,66 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
     response = {name: {k: np.zeros(shape, dtype=material.dtype) for k in pathways} for name in channels}
     reports = []
 
-    def pilot_frames(prep, name, samples, times, axis, guide, *, adjoint=False, ground=False):
+    on_gpu = jax.default_backend() == 'gpu' and hasattr(material, 'prep')
+
+    def _nbytes(tree):
+        return sum(getattr(x, 'nbytes', 0) for x in jax.tree.leaves(tree))
+
+    def _to_host(tree):
+        if not on_gpu or tree is None:
+            return tree
+        return jax.tree.map(lambda x: np.asarray(x) if isinstance(x, jax.Array) else x, tree)
+
+    def _stage_host(samples, times_list):
+        return on_gpu and bool(samples) and times_list != [0]
+
+    def pilot_frames(prep, name, samples, times, axis, guide, *, adjoint=False, ground=False, stage_host=False):
         times = sorted(times)
+        host = stage_host and _stage_host(samples, times)
+
+        def run_batch(tag, batch):
+            batched = len(batch) > 1
+            seed = material.pack([s.state for s in batch]) if batched else batch[0].state
+            raw = prep.evolve(tag, seed, times, pilots, adjoint=adjoint, guide=guide, batched=batched,
+                              stage_host=host)
+            del seed
+            if not batched:
+                return {t: [_to_host(state) if host else state] for t, state in raw.items()}
+            out = {}
+            for t in list(raw):
+                state = raw.pop(t)
+                items = material.unpack(state, len(batch))
+                out[t] = [_to_host(x) for x in items] if host else items
+                del state, items
+            return out
+
         if times == [0]:
             frames = {0: [s.state for s in samples]}
         elif ground:
             frames = {t: prep.result(f'{name}/wait-{t}', lambda t=t: [
-                material.ground(s.state, t, adjoint=adjoint, orthogonalize=True) for s in samples]) for t in times}
-        elif len(samples) == 1:
-            frames = {t: [x] for t, x in prep.evolve(name, samples[0].state, times, pilots,
-                                                      adjoint=adjoint, guide=guide).items()}
+                _to_host(material.ground(s.state, t, adjoint=adjoint, orthogonalize=True))
+                if host else material.ground(s.state, t, adjoint=adjoint, orthogonalize=True)
+                for s in samples], stage_host=host) for t in times}
+        elif on_gpu and len(samples) > 1:
+            # Cap packed GPU batch state at ~4.5 GB so 4-draw w=24 stays single-batch
+            # while large-mode/rank runs and 6-8+ draw ensembles stay well within H100 VRAM.
+            # Strided slicing keeps every pathway/shape class represented in each chunk so
+            # packed bond layouts match the unchunked batch.
+            max_batch = max(1, int(4_500_000_000 // max(1, _nbytes(samples[0].state))))
+            if len(samples) > max_batch:
+                n_chunks = (len(samples) + max_batch - 1) // max_batch
+                frames = {t: [None] * len(samples) for t in times}
+                for idx in range(n_chunks):
+                    positions = range(idx, len(samples), n_chunks)
+                    traj = run_batch(f'{name}/chunk-{idx}', [samples[p] for p in positions])
+                    for t in times:
+                        for p, val in zip(positions, traj[t], strict=True):
+                            frames[t][p] = val
+                    del traj
+            else:
+                frames = run_batch(name, samples)
         else:
-            packed = material.pack([s.state for s in samples])
-            trajectory = prep.evolve(name, packed, times, pilots, adjoint=adjoint, guide=guide, batched=True)
-            frames = {t: material.unpack(state, len(samples)) for t, state in trajectory.items()}
+            frames = run_batch(name, samples)
         return {t: [s._replace(state=x, delays=(*s.delays[:axis], t, *s.delays[axis+1:]))
                     for s, x in zip(samples, states, strict=True)] for t, states in frames.items()}
 
@@ -233,19 +279,75 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
         if any(r.weights.shape != (len(channels), 2) or not np.isfinite(r.weights).all() for r in readouts):
             raise ValueError('Each readout needs finite (channel, rephasing/nonrephasing) weights.')
 
-        def detector(name, sector, probe, times, guide, *, samples, save_reader):
-            def collect():
-                x = material.apply(material.boundary(sector, adjoint=True), KET_UP, readouts[probe].fourth)
-                frames = prep.evolve(name, x, times, ranks, adjoint=True, guide=guide)
+        def detectors_for_sector(prefix, sector, times, guide, *, samples, save_reader):
+            frames_by_probe = [None] * len(readouts)
+            missing = []
+            for j in range(len(readouts)):
+                saved_frames = prep.load(f'{prefix}-{j}-{sector}', stage_host=on_gpu)
+                saved_reader = products.load(f'detector-{j}-{sector}', stage_host=on_gpu) if save_reader else True
+                if (saved_frames is not None or not samples) and saved_reader is not None:
+                    frames_by_probe[j] = {} if saved_frames is None else saved_frames
+                    if save_reader:
+                        readers[j, sector] = saved_reader
+                else:
+                    missing.append(j)
+            if not missing:
+                return frames_by_probe
+
+            # Resume probes with an existing per-probe cursor (e.g. 18e58d7 checkpoints)
+            # individually; batch remaining missing probes together.
+            resumed = [j for j in missing
+                       if prep.directory is not None
+                       and (prep.directory / f'{prefix}-{j}-{sector}' / 'cursor.npz').exists()]
+            batched_missing = [j for j in missing if j not in resumed]
+
+            def commit_probe(j, probe_frames):
                 if save_reader:
-                    readers[probe, sector] = products.result(f'detector-{probe}-{sector}',
-                            lambda: material.detectors([frames[t] for t in t3]))
-                return {t: frames[t] for t in samples}
-            # Keep only the detector quadrature for the following optical pulses.
-            # The durable reader bank contains the dense observation frames.
-            frames = prep.result(name, collect)
-            prep.clear(name)
-            return frames
+                    readers[j, sector] = products.result(
+                        f'detector-{j}-{sector}',
+                        lambda pf=probe_frames: _to_host(material.detectors([pf[t] for t in t3])),
+                        stage_host=on_gpu)
+                sample_frames = {t: _to_host(probe_frames[t]) if on_gpu else probe_frames[t] for t in samples}
+                prep.save(f'{prefix}-{j}-{sector}', sample_frames)
+                prep.clear(f'{prefix}-{j}-{sector}')
+                frames_by_probe[j] = sample_frames
+
+            for j in resumed:
+                seed = material.apply(material.boundary(sector, adjoint=True), KET_UP, readouts[j].fourth)
+                host_det = on_gpu and _nbytes(seed) * len(times) > 1_000_000_000
+                probe_frames = prep.evolve(f'{prefix}-{j}-{sector}', seed, times, ranks,
+                                           adjoint=True, guide=guide, stage_host=host_det)
+                commit_probe(j, probe_frames)
+                del probe_frames, seed
+
+            if batched_missing:
+                seeds = [material.apply(material.boundary(sector, adjoint=True), KET_UP, readouts[j].fourth)
+                         for j in batched_missing]
+                host_det = on_gpu and _nbytes(seeds[0]) * len(seeds) * len(times) > 1_000_000_000
+                if len(batched_missing) == 1:
+                    j = batched_missing[0]
+                    probe_frames = prep.evolve(f'{prefix}-{j}-{sector}', seeds[0], times, ranks,
+                                               adjoint=True, guide=guide, stage_host=host_det)
+                    commit_probe(j, probe_frames)
+                    del probe_frames, seeds
+                else:
+                    batch_name = f'{prefix}-{sector}'
+                    packed = material.pack(seeds)
+                    traj = prep.evolve(batch_name, packed, times, ranks, adjoint=True, guide=guide,
+                                       batched=True, stage_host=host_det)
+                    by_probe = [{t: None for t in times} for _ in batched_missing]
+                    for t in list(traj):
+                        st = traj.pop(t)
+                        items = material.unpack(st, len(batched_missing))
+                        for k, item in enumerate(items):
+                            by_probe[k][t] = item
+                        del st, items
+                    del packed, traj, seeds
+                    for k, j in enumerate(batched_missing):
+                        commit_probe(j, by_probe[k])
+                        by_probe[k] = None
+                    prep.clear(batch_name)
+            return frames_by_probe
 
         def run_pass(name, adjoint, guide):
             previous = guide or {}
@@ -259,15 +361,17 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                     segments[segment] = dict(times_fs=[[v*dt if v is not None else None for v in s.delays]
                                                       for s in samples], weights=weights, pathways=[s.path for s in samples],
                                              readouts=[s.readout for s in samples])
-                return prep.result(f'{name}/fit-{segment}', lambda: material.fit(
+                return prep.result(f'{name}/fit-{segment}', lambda: _to_host(material.fit(
                     [s.state for s in samples], weights, bundle_rank, backbone_bt=backbone_bt,
-                    adjoint_guide=not adjoint))
+                    adjoint_guide=not adjoint)), stage_host=on_gpu)
 
             info = dict(segments=segments, pilot_ranks=list(pilots), detector_ranks=list(ranks),
                         bundle_rank=bundle_rank, pooled_readouts=len(readouts))
             if not adjoint:
-                pump = prep.evolve(f'{name}/pump', pump_seed, sorted(pump_times), pilots, guide=previous.get('pump'))
-                p1 = [_Sample(pump[t], (t, None, None), w) for t, w in pump_times.items()]
+                pump_frames = prep.evolve(f'{name}/pump', pump_seed, sorted(pump_times), pilots,
+                                          guide=previous.get('pump'), stage_host=on_gpu)
+                p1 = [_Sample(pump_frames[t], (t, None, None), w) for t, w in pump_times.items()]
+                del pump_frames
                 p2, incoming = [], {s: [] for s in sectors}
                 for paths in families:
                     if not paths:
@@ -279,74 +383,156 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                     times = wait_times.keys() if ref.ground_wait else wait_times.keys() | wait_interior.keys()
                     branch = 'ground' if ref.ground_wait else 'population'
                     frames = pilot_frames(prep, f'{name}/wait-{branch}', seeds, times, 1,
-                                          previous.get('wait'), ground=ref.ground_wait)
+                                          previous.get('wait'), ground=ref.ground_wait, stage_host=True)
+                    flipped = ({t: [s._replace(state=_to_host(material.dagger(s.state))) for s in xs]
+                                for t, xs in frames.items()}
+                               if any(p.pump != ref.pump for p in paths) else None)
                     for path in paths:
-                        def oriented(s):
-                            return s._replace(state=s.state if path.pump == ref.pump else material.dagger(s.state),
-                                              path=active[path])
+                        source_frames = frames if path.pump == ref.pump else flipped
                         if not ref.ground_wait:
-                            p2.extend(oriented(s) for s in weighted(frames, wait_interior))
-                        samples = _thin([oriented(s) for s in weighted(frames, wait_times)], t2_pilot_samples)
+                            p2.extend(s._replace(path=active[path]) for s in weighted(source_frames, wait_interior))
+                        samples = _thin([s._replace(path=active[path])
+                                         for s in weighted(source_frames, wait_times)], t2_pilot_samples)
                         for j, readout in enumerate(readouts):
                             incoming[path.detector].extend(s._replace(
-                                state=material.apply(s.state, path.probe, readout.third),
+                                state=_to_host(material.apply(s.state, path.probe, readout.third)),
                                 weight=s.weight/len(readouts), readout=j) for s in samples)
+                    del frames, flipped
+                pump_fit = fit(p1, 'pump_1_0') if n1 else None
+                p1.clear()
+                wait_fit = fit(p2, 'wait_1_1') if wg[-1] else None
+                p2.clear()
                 detection = {}
-                for s, seeds in incoming.items():
+                for s in sectors:
+                    seeds = incoming.pop(s)
                     df = pilot_frames(prep, f'{name}/detection-{s}', seeds, detect_interior, 2,
-                                      previous.get('detection', {}).get(s))
-                    detection[s] = fit(weighted(df, detect_interior), f'detection_{s+1}_{s}')
-                return dict(pump=fit(p1, 'pump_1_0') if n1 else None,
-                            wait=fit(p2, 'wait_1_1') if wg[-1] else None, detection=detection, info=info)
+                                      previous.get('detection', {}).get(s), stage_host=True)
+                    del seeds
+                    det_w = weighted(df, detect_interior)
+                    del df
+                    detection[s] = fit(det_w, f'detection_{s+1}_{s}')
+                    del det_w
+                return dict(pump=pump_fit, wait=wait_fit, detection=detection, info=info)
 
             another_forward = previous and previous['info']['remaining_passes'] > 1
             det_steps = sorted(detect_times if another_forward else set(t3) | detect_times.keys())
-            det_samples, q2, pump_suffixes = {s: [] for s in sectors}, [], []
-            for j, readout in enumerate(readouts):
-                for s in sectors:
-                    frames = detector(f'{name}/detector-{j}-{s}', s, j, det_steps,
-                                      previous.get('detection', {}).get(s),
-                                      samples=detect_times, save_reader=not another_forward)
+            det_samples = {s: [] for s in sectors}
+            # Batch detectors across all readouts per sector, then immediately thin wait seeds.
+            wait_seeds = {}
+            for s in sectors:
+                frames_by_probe = detectors_for_sector(
+                    f'{name}/detector', s, det_steps, previous.get('detection', {}).get(s),
+                    samples=detect_times, save_reader=not another_forward)
+                for j, readout in enumerate(readouts):
+                    frames = frames_by_probe[j]
                     samples = [_Sample(frames[t], (None, None, t), w/len(readouts), readout=j)
                                for t, w in detect_times.items()]
                     if another_forward:
                         det_samples[s].extend(samples)
-                    del frames
-                    for paths in families:
+                    for f_idx, paths in enumerate(families):
                         for pulse in dict.fromkeys(p.probe for p in paths if p.detector == s):
-                            seeds = [x._replace(state=material.apply(x.state, pulse, readout.third, adjoint=True))
+                            seeds = [x._replace(state=_to_host(material.apply(x.state, pulse, readout.third, adjoint=True)))
                                      for x in samples]
-                            ground = paths[0].ground_wait
-                            times = wait_times.keys() if ground else wait_times.keys() | wait_interior.keys()
-                            branch = 'ground' if ground else 'population'
-                            suffix_name = f'{name}/wait-{j}-{s}-{branch}-{pulse.side}-{int(pulse.raise_excitation)}'
-                            suffix = pilot_frames(prep, suffix_name, _thin(seeds, t2_pilot_samples), times, 1,
-                                                  previous.get('wait'), adjoint=True, ground=ground)
+                            wait_seeds[j, s, f_idx, pulse] = _thin(seeds, t2_pilot_samples)
+                del frames_by_probe
+
+            # Group non-ground (1,1) adjoint wait seeds by (sector, family, pulse) across readouts
+            # so every batched trajectory shares identical initial charge/bond shapes; reuse any
+            # pre-existing per-probe 18e58d7 checkpoint cursor individually.
+            pop_groups, pop_slices, pop_single = {}, {}, {}
+            for j in range(len(readouts)):
+                for s in sectors:
+                    for f_idx, paths in enumerate(families):
+                        if paths and not paths[0].ground_wait:
+                            for pulse in dict.fromkeys(p.probe for p in paths if p.detector == s):
+                                key_w = (j, s, f_idx, pulse)
+                                legacy = f'{name}/wait-{j}-{s}-population-{pulse.side}-{int(pulse.raise_excitation)}'
+                                if prep.directory is not None and (prep.directory / legacy / 'cursor.npz').exists():
+                                    pop_single[key_w] = (legacy, wait_seeds.pop(key_w))
+                                else:
+                                    gkey = (s, f_idx, pulse)
+                                    grp = pop_groups.setdefault(gkey, [])
+                                    start_i = len(grp)
+                                    grp.extend(wait_seeds.pop(key_w))
+                                    pop_slices[key_w] = (gkey, start_i, len(grp))
+            pop_frames = {}
+            if pop_single or pop_groups:
+                pop_times = sorted(wait_times.keys() | wait_interior.keys())
+                for key_w, (legacy, seeds) in pop_single.items():
+                    pop_frames[key_w] = pilot_frames(
+                        prep, legacy, seeds, pop_times, 1, previous.get('wait'), adjoint=True, stage_host=True)
+                pop_single.clear()
+                for (s, f_idx, pulse), grp in pop_groups.items():
+                    tag = f'{name}/wait-{s}-population-{pulse.side}-{int(pulse.raise_excitation)}'
+                    pop_frames[s, f_idx, pulse] = pilot_frames(
+                        prep, tag, grp, pop_times, 1, previous.get('wait'), adjoint=True, stage_host=True)
+                pop_groups.clear()
+
+            q2, pump_suffixes = [], []
+            for j in range(len(readouts)):
+                for s in sectors:
+                    for f_idx, paths in enumerate(families):
+                        ground = paths and paths[0].ground_wait
+                        for pulse in dict.fromkeys(p.probe for p in paths if p.detector == s):
+                            key_w = (j, s, f_idx, pulse)
+                            if ground:
+                                suffix_name = f'{name}/wait-{j}-{s}-ground-{pulse.side}-{int(pulse.raise_excitation)}'
+                                suffix = pilot_frames(prep, suffix_name, wait_seeds.pop(key_w), wait_times.keys(), 1,
+                                                      previous.get('wait'), adjoint=True, ground=True, stage_host=True)
+                            elif key_w in pop_frames:
+                                suffix = pop_frames[key_w]
+                            else:
+                                gkey, lo, hi = pop_slices[key_w]
+                                suffix = {t: xs[lo:hi] for t, xs in pop_frames[gkey].items()}
                             for path in (p for p in paths if p.probe == pulse and p.detector == s):
                                 if not ground:
-                                    q2.extend(x._replace(state=x.state if path.pump == paths[0].pump else
-                                                         material.dagger(x.state, adjoint=True), path=active[path])
-                                              for x in weighted(suffix, wait_interior))
+                                    for x in weighted(suffix, wait_interior):
+                                        st = x.state if path.pump == paths[0].pump else _to_host(
+                                            material.dagger(x.state, adjoint=True))
+                                        q2.append(x._replace(state=st, path=active[path]))
                                 if n1:
                                     for x in _thin(weighted(suffix, wait_times), t2_pilot_samples):
                                         src = material.apply(x.state, path.wait, second, adjoint=True)
-                                        pump_suffixes.append(x._replace(
-                                            state=material.dagger(src, adjoint=True) if path.pump == BRA_UP else src,
-                                            path=active[path]))
+                                        st = material.dagger(src, adjoint=True) if path.pump == BRA_UP else src
+                                        pump_suffixes.append(x._replace(state=_to_host(st), path=active[path]))
+            del pop_frames, wait_seeds
             wait = fit(q2, 'wait_1_1') if wg[-1] else None
+            q2.clear()
             q1 = []
             if n1:
-                # Each probe has its own sample mass. The same opposite-pass guide
-                # acts on all of them; the positive covariance is fitted once.
+                # Batch all readouts' adjoint pump trajectories together while preserving exact
+                # per-readout sample order for the positive covariance fit; reuse any existing
+                # per-probe 18e58d7 checkpoint cursor individually.
+                ordered, pump_slices, pump_single = [], [], {}
                 for j in range(len(readouts)):
                     subset = [s for s in pump_suffixes if s.readout == j]
-                    frames = pilot_frames(prep, f'{name}/pump-{j}', subset, pump_interior, 0,
-                                          previous.get('pump'), adjoint=True)
-                    q1.extend(weighted(frames, pump_interior))
+                    if not subset:
+                        continue
+                    legacy = f'{name}/pump-{j}'
+                    if prep.directory is not None and (prep.directory / legacy / 'cursor.npz').exists():
+                        pump_single[j] = pilot_frames(prep, legacy, subset, pump_interior, 0,
+                                                      previous.get('pump'), adjoint=True, stage_host=True)
+                    else:
+                        lo = len(ordered)
+                        ordered.extend(subset)
+                        pump_slices.append((j, lo, len(ordered)))
+                pump_suffixes.clear()
+                if ordered:
+                    frames = pilot_frames(prep, f'{name}/pump', ordered, pump_interior, 0,
+                                          previous.get('pump'), adjoint=True, stage_host=True)
+                    ordered.clear()
+                    for j, lo, hi in pump_slices:
+                        pump_single[j] = {t: xs[lo:hi] for t, xs in frames.items()}
+                    del frames
+                for j in range(len(readouts)):
+                    if j in pump_single:
+                        q1.extend(weighted(pump_single.pop(j), pump_interior))
             info['detector_times_fs'] = [t*dt for t in detect_times]
             detection = {s: fit(det_samples[s], f'detection_{s+1}_{s}') for s in sectors} if another_forward else {}
-            return dict(pump=fit(q1, 'pump_1_0') if n1 else None,
-                        wait=wait, detection=detection, info=info)
+            det_samples.clear()
+            pump = fit(q1, 'pump_1_0') if n1 else None
+            q1.clear()
+            return dict(pump=pump, wait=wait, detection=detection, info=info)
 
         # Fingerprint operator data, physical model, and every choice affecting the
         # trajectories. Checkpoint cadence only decides how much work a retry repeats.
@@ -377,7 +563,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 return
 
             training = OpticalCheckpoint(directory / 'training.npz', key) if journal else None
-            saved = training.load(array=material.restore_array) if training else None
+            saved = training.load(array=np.asarray if on_gpu else material.restore_array) if training else None
             prep = OpticalPreparation(directory / 'preparation' if journal else None, key, material, checkpoint_stride)
             products = OpticalPreparation(directory / 'prepared' if journal else None, key, material, checkpoint_stride)
             readers = {}
@@ -387,19 +573,19 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 passes = count()
                 def prepare_pass(adjoint, guide):
                     name = f'pass-{next(passes)}'
-                    result = prep.result(name, lambda: run_pass(name, adjoint, guide))
+                    result = prep.result(name, lambda: run_pass(name, adjoint, guide), stage_host=on_gpu)
                     prep.clear(name)
                     return result
                 guides = build_observability(prepare_pass, observability=observability, dual_iters=dual_iters)
                 if observability != 'full':
-                    for j, s in detector_keys:
-                        detector(f'detector-{j}-{s}', s, j, t3, None, samples=(), save_reader=True)
+                    for s in sectors:
+                        detectors_for_sector('detector', s, t3, None, samples=(), save_reader=True)
             else:
                 guides, detector_keys = saved['guides'], saved['detector_keys']
             for j, s in detector_keys:
                 if (j, s) not in readers:
-                    readers[j, s] = products.result(f'detector-{j}-{s}')
-            pump = products.evolve('pump', pump_seed, t1, ranks, guide=guides.get('pump'))
+                    readers[j, s] = products.result(f'detector-{j}-{s}', stage_host=on_gpu)
+            pump = products.evolve('pump', pump_seed, t1, ranks, guide=guides.get('pump'), stage_host=on_gpu)
             if training and saved is None:
                 training.save(dict(guides=guides, detector_keys=detector_keys))
             prep.clear()
@@ -436,6 +622,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 def observe(t, states):
                     values = {}
                     population, ground = states
+                    requests = {}
                     for paths in families:
                         if not paths:
                             continue
@@ -444,10 +631,15 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                         flipped = material.dagger(current) if any(p.pump != ref.pump for p in paths) else None
                         for p in paths:
                             ket = current if p.pump == ref.pump else flipped
-                            for j, readout in enumerate(readouts):
-                                z = material.apply(ket, p.probe, readout.third)
-                                row = material.read(readers[j, p.detector], z, batched=batched)
-                                values[j, active[p]] = row[..., :len(delays), :] if batched else row[..., None, :]
+                            for j in range(len(readouts)):
+                                requests.setdefault((j, p.detector), []).append((p, ket))
+                    for (j, sector), items in requests.items():
+                        reader = jax.device_put(readers[j, sector]) if on_gpu else readers[j, sector]
+                        for p, ket in items:
+                            z = material.apply(ket, p.probe, readouts[j].third)
+                            row = material.read(reader, z, batched=batched)
+                            values[j, active[p]] = row[..., :len(delays), :] if batched else row[..., None, :]
+                        del reader
                     return values
 
                 pending, ids = {}, []

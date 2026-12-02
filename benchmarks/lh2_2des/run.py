@@ -30,12 +30,35 @@ def delay_steps(text, dt):
     return steps
 
 
+def parse_draws(text):
+    """Parse comma-separated nonnegative integer seeds and/or inclusive a-b ranges."""
+    ids = []
+    for part in text.split(','):
+        part = part.strip()
+        if '-' in part:
+            lo_s, hi_s = part.split('-', 1)
+            if not (lo_s.isdecimal() and hi_s.isdecimal()):
+                raise ValueError(f'Invalid draw range {part!r}.')
+            lo, hi = int(lo_s), int(hi_s)
+            if hi < lo:
+                raise ValueError(f'Draw range {part!r} must be nondecreasing.')
+            ids.extend(range(lo, hi + 1))
+        else:
+            if not part.isdecimal():
+                raise ValueError(f'Invalid draw seed {part!r}.')
+            ids.append(int(part))
+    if not ids or len(set(ids)) != len(ids):
+        raise ValueError('Specify distinct nonnegative integer draw seeds.')
+    return ids
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--preset', choices=['cupellini', 'legacy_50'], default='cupellini')
     p.add_argument('--mode', choices=['linear', '2des', 'bath'], default='2des')
     p.add_argument('--temp-k', type=int, choices=[293, 80], default=293)
     p.add_argument('--draw', help='Independent nonnegative integer seed, or clean for zero shifts.')
+    p.add_argument('--draws', help='Batched ensemble of draws (e.g. 0-5 or 0,1,2,3); writes per-draw NPZs.')
     bath_group = p.add_mutually_exclusive_group()
     bath_group.add_argument(
         '--bath-bins', type=int, default=128, help='Bins per Cupellini site over the entire source grid.'
@@ -102,16 +125,26 @@ def main():
         for v in (args.top_vib, args.vib_gamma, args.sigma_b850, args.sigma_b800, args.disorder_seed)
     ):
         p.error('Select --preset legacy_50 for the historical bath or disorder overrides.')
-    if args.draw is not None and args.disorder_seed is not None:
-        p.error('Specify one disorder seed.')
-    draw = args.draw if args.disorder_seed is None else str(args.disorder_seed)
-    draw = ('clean' if args.preset == 'legacy_50' else '0') if draw is None else draw
-    if draw == '-1':
-        draw = 'clean'
-    if draw != 'clean' and not draw.isdecimal():
-        p.error('--draw must be clean or a nonnegative integer.')
-    if draw != 'clean':
-        draw = str(int(draw))
+    if sum(v is not None for v in (args.draw, args.draws, args.disorder_seed)) > 1:
+        p.error('Specify at most one of --draw, --draws, or --disorder-seed.')
+    if args.draws is not None and args.mode == 'bath':
+        p.error('--draws applies to linear and 2DES propagation.')
+    draw_ids_batch = None
+    if args.draws is not None:
+        try:
+            draw_ids_batch = parse_draws(args.draws)
+        except ValueError as exc:
+            p.error(str(exc))
+        draw = str(draw_ids_batch[0])
+    else:
+        draw = args.draw if args.disorder_seed is None else str(args.disorder_seed)
+        draw = ('clean' if args.preset == 'legacy_50' else '0') if draw is None else draw
+        if draw == '-1':
+            draw = 'clean'
+        if draw != 'clean' and not draw.isdecimal():
+            p.error('--draw must be clean or a nonnegative integer.')
+        if draw != 'clean':
+            draw = str(int(draw))
     polarizations = args.polarization or ['AP' if args.pol_idx == -1 else 'MA']
     if len(set(polarizations)) != len(polarizations):
         p.error('Repeated polarization channel.')
@@ -154,10 +187,7 @@ def main():
         save_npz(args.out, times_fs=times, C_reference=exact, C_modes=approx, meta=json.dumps(meta))
         print(json.dumps(meta))
         return
-    h, mu, baths, frame, physical = models.instance(
-        args.preset,
-        args.temp_k,
-        draw,
+    instance_kw = dict(
         bins=args.bath_bins,
         compact_modes=args.compact_modes,
         top_vib=50 if args.top_vib is None else args.top_vib,
@@ -167,6 +197,15 @@ def main():
             80.0 if args.sigma_b800 is None else args.sigma_b800,
         ),
     )
+    if draw_ids_batch is None:
+        h, mu, baths, frame, physical = models.instance(args.preset, args.temp_k, draw, **instance_kw)
+        site_energy_shifts = raw_shifts = None
+    else:
+        h, mu, baths, frame, physical = models.instance(args.preset, args.temp_k, 'clean', **instance_kw)
+        order = np.asarray(physical['site_order'], dtype=int)
+        raw_shifts = [models.instance(args.preset, args.temp_k, str(d), **instance_kw)[4]['shift_cm']
+                      for d in draw_ids_batch]
+        site_energy_shifts = np.stack([np.asarray(s, dtype=h.dtype)[order] for s in raw_shifts])
     settings = dict(
         degree=args.degree,
         arm_rank=args.arm_rank,
@@ -205,10 +244,33 @@ def main():
         solver_settings=settings.copy(),
         modes_per_site=[counts[id(b)] for b in baths],
     )
+    def out_for(d, pol=None):
+        text = str(args.out)
+        base = (args.out if draw_ids_batch is None else
+                Path(text.format(draw=d)) if '{draw}' in text else
+                args.out.with_name(f'{args.out.stem}-draw{d}{args.out.suffix}'))
+        return base if pol is None else base.with_name(f'{base.stem}-{pol}{base.suffix}')
+
+    def draw_guide(i):
+        if draw_ids_batch is None or not isinstance(info, dict) or 'frames' not in info:
+            return info
+        return dict(info, frames=[info['frames'][i]])
+
     runtime = dict(checkpoint=args.checkpoint, checkpoint_stride=args.checkpoint_stride)
+    ensemble_kw = {} if site_energy_shifts is None else dict(site_energy_shifts=site_energy_shifts)
     if args.mode == 'linear':
         with measure() as cost:
-            times, corr, frame, info = spectroscopy.isotropic_linear(h, baths, mu, n1, args.dt, **settings, **runtime)
+            times, corr, frame, info = spectroscopy.isotropic_linear(
+                h, baths, mu, n1, args.dt, **settings, **ensemble_kw, **runtime)
+        if draw_ids_batch is not None:
+            for i, d in enumerate(draw_ids_batch):
+                path = out_for(d)
+                record = dict(meta, draw=str(d), bath_diag=dict(physical, shift_cm=raw_shifts[i]),
+                              **cost, guide=draw_guide(i))
+                save_npz(path, times=times, corr=corr[i], w_ref=frame, meta=json.dumps(record))
+                print(json.dumps(dict(output=str(path), preset=args.preset, draw=str(d),
+                                      ensemble_wall_s=cost['wall_s'])), flush=True)
+            return
         data = dict(times=times, corr=corr, w_ref=frame)
     else:
         if n1 % args.sample_stride or n3 % args.sample_stride:
@@ -242,24 +304,53 @@ def main():
         with measure() as cost:
             if polarization.startswith('p'):
                 direction = spectroscopy.DODECAHEDRON_POLARIZATIONS[int(polarization[1:])]
-                out = spectroscopy.solve_2des(h, baths, mu @ direction, n1, ids[-1], n3, args.dt, **settings, **runtime)
+                out = spectroscopy.solve_2des(
+                    h, baths, mu @ direction, n1, ids[-1], n3, args.dt, **settings, **ensemble_kw, **runtime)
             else:
                 names = {'MA': 'magic_angle', 'CP': 'cross', 'AP': 'parallel'}
                 selections = tuple(names[pol] for pol in polarizations)
+                draw_ids_arg = None
+                if args.orientation_seed is not None:
+                    draw_ids_arg = draw_ids_batch if draw_ids_batch is not None else [0 if draw == 'clean' else int(draw)]
                 out = spectroscopy.isotropic_2des(
                     h, baths, mu, n1, ids[-1], n3, args.dt,
                     polarization=selections if len(selections) > 1 else selections[0],
                     orientation_seed=args.orientation_seed,
-                    draw_ids=[0 if draw == 'clean' else int(draw)] if args.orientation_seed is not None else None,
-                    **settings, **runtime,
+                    draw_ids=draw_ids_arg,
+                    **settings, **ensemble_kw, **runtime,
                 )
             t1, t2, t3, paths, frame, info = out
+        if draw_ids_batch is not None:
+            for i, d in enumerate(draw_ids_batch):
+                base_rec = dict(meta, draw=str(d), bath_diag=dict(physical, shift_cm=raw_shifts[i]),
+                                **cost, guide=draw_guide(i))
+                if len(polarizations) > 1:
+                    for pol, name in zip(polarizations, selections, strict=True):
+                        path = out_for(d, pol)
+                        record = dict(base_rec, polarization=pol, pooled_polarizations=polarizations)
+                        save_npz(path, t1=t1, t2=t2, t3=t3, w_ref=frame,
+                                 **{k: v[i] for k, v in paths[name].items()}, meta=json.dumps(record))
+                        print(json.dumps(dict(output=str(path), draw=str(d), polarization=pol,
+                                              ensemble_wall_s=cost['wall_s'])), flush=True)
+                else:
+                    path = out_for(d)
+                    draw_paths = {k: v[i] for k, v in paths.items()}
+                    data = dict(t1=t1, t2=t2, t3=t3, w_ref=frame, **draw_paths)
+                    if args.preset == 'legacy_50' and not any(tile_args):
+                        w1, w3, absorptive, _, _ = spectroscopy.spectrum_2des(t1, t3, draw_paths, w_ref=frame)
+                        data.update(w1=w1, w3=w3, s_abs=absorptive)
+                        base_rec.update(pol_idx=int(polarization[1:]) if polarization.startswith('p') else None,
+                                        disorder_seed=d)
+                    save_npz(path, **data, meta=json.dumps(base_rec))
+                    print(json.dumps(dict(output=str(path), preset=args.preset, draw=str(d),
+                                          ensemble_wall_s=cost['wall_s'])), flush=True)
+            return
         if len(polarizations) > 1:
             for pol, name in zip(polarizations, selections, strict=True):
-                path = args.out.with_name(f'{args.out.stem}-{pol}{args.out.suffix}')
+                path = out_for(draw, pol)
                 record = dict(meta, **cost, guide=info, polarization=pol, pooled_polarizations=polarizations)
                 save_npz(path, t1=t1, t2=t2, t3=t3, w_ref=frame, **paths[name], meta=json.dumps(record))
-                print(json.dumps(dict(output=str(path), draw=draw, polarization=pol, joint_wall_s=cost['wall_s'])),flush=True)
+                print(json.dumps(dict(output=str(path), draw=draw, polarization=pol, joint_wall_s=cost['wall_s'])), flush=True)
             return
         data = dict(t1=t1, t2=t2, t3=t3, w_ref=frame, **paths)
         if args.preset == 'legacy_50' and not any(tile_args):

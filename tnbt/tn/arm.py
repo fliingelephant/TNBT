@@ -8,6 +8,7 @@ import math
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 from jax.scipy.linalg import expm as jax_expm
 
@@ -166,7 +167,7 @@ def bundle_overlap(bundle, arm, *, a_dim=None, dtype=None):
         overlap = bt.contract('lpr,spr->ls', reading, a.conj())
         return bt.unit_norm(overlap.ravel())[0].reshape(overlap.shape), None
 
-    if isinstance(arm, jax.Array):
+    if isinstance(arm, (jax.Array, np.ndarray)):
         overlap, _ = lax.scan(step, tip, (bundle, arm), reverse=True)
     else:
         overlap, _ = tdvp.sweep_sites(step, tip, reversed(list(zip(bundle, arm))), scan=True)
@@ -222,18 +223,44 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
     coordinates and align their trace with e₀. A bundle supplies the overlap
     for downstream cuts. Its optional square-root heads weight the local splits.
     """
-    packed = isinstance(arm, jax.Array)
+    packed = isinstance(arm, (jax.Array, np.ndarray))
     length = len(arm)
     tensors = jax.tree.leaves((centers, arm, gates, bundle, heads, trace_vec, s_arr, si_arr))
     norm_dtype = jnp.finfo(jnp.result_type(*tensors)).dtype
     dtype = jnp.result_type(arm[0], norm_dtype)
     centers = tuple(c.astype(jnp.result_type(c, norm_dtype)) for c in centers)
 
+    on_gpu = jax.default_backend() == 'gpu'
+    batch_ops = None
+    if on_gpu and packed and not hermitian:
+        batch_ops = gates[:, jnp.asarray(charges)]
+        if s_arr is not None:
+            batch_ops = bt.contract('mqp,mcpd->mcqd', s_arr, batch_ops)
+
     def forward(current, data):
         tensor, gate, transform = data
+        if batch_ops is not None and len(charges) > 1 and len({c.shape for c in current}) == 1:
+            c_stk = jnp.stack(current)
+            rows, left = current[0].shape
+            physical, out = tensor.shape[1], gate.shape[1]
+            factor = 2 if jnp.iscomplexobj(c_stk) and not jnp.iscomplexobj(tensor) else 1
+            if rows * physical * (left + factor * out) <= left * out * (physical + factor * rows):
+                theta = bt.contract('cal,ldr->cadr', c_stk, tensor)
+                theta = bt.contract('cadr,cpd->capr', theta, gate)
+            else:
+                theta = bt.contract('ldr,cpd->clpr', tensor, gate)
+                theta = bt.contract('cal,clpr->capr', c_stk, theta)
+            width = tensor.shape[-1]
+            q, r = jax.vmap(bt.qr)(theta.reshape(len(charges), -1, width))
+            if q.shape[2] < width:
+                missing = width - q.shape[2]
+                q = jnp.pad(q, ((0, 0), (0, 0), (0, missing)))
+                r = jnp.pad(r, ((0, 0), (0, missing), (0, 0)))
+            return (tuple(r[i] for i in range(len(charges))),
+                    tuple(q[i].reshape(rows, out, q.shape[2]) for i in range(len(charges))))
         factors, blocks = [], []
-        for center, charge in zip(current, charges):
-            operator = gate[charge]
+        for idx, (center, charge) in enumerate(zip(current, charges)):
+            operator = gate[idx] if batch_ops is not None else gate[charge]
             if hermitian and charge != 1:
                 operator = operator.real
             if transform is not None:
@@ -261,7 +288,11 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
     def backward(carry, data):
         current, overlap, log_trace = carry
         blocks, bundle_core, head, trace, inverse = data
-        branches = tuple(bt.contract('adr,rb->adb', q, c) for q, c in zip(blocks, current))
+        if on_gpu and not hermitian and len(charges) > 1 and len({(q.shape, c.shape) for q, c in zip(blocks, current)}) == 1:
+            stacked = bt.contract('cadr,crb->cadb', jnp.stack(blocks), jnp.stack(current))
+            branches = tuple(stacked[i] for i in range(len(charges)))
+        else:
+            branches = tuple(bt.contract('adr,rb->adb', q, c) for q, c in zip(blocks, current))
         physical, right = branches[0].shape[1:]
         columns = physical * right
         reading = (None if bundle_core is None
@@ -301,9 +332,11 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
              jnp.broadcast_to(evaluation_rows(trace_vec), (length, trace_vec.shape[-1])))
     if packed:
         # Only the root has unrestricted incoming branch dimensions.
-        first = (arm[0, :centers[0].shape[1]], gates[0], None if s_arr is None else s_arr[0])
+        op_in = batch_ops if batch_ops is not None else gates
+        s_in = None if batch_ops is not None else s_arr
+        first = (arm[0, :centers[0].shape[1]], op_in[0], None if s_in is None else s_in[0])
         centers, root_blocks = forward(centers, first)
-        rest = jax.tree.map(lambda x: x[1:], (arm, gates, s_arr))
+        rest = jax.tree.map(lambda x: x[1:], (arm, op_in, s_in))
         centers, blocks = lax.scan(forward, centers, rest)
         centers = tuple(c[:, :1] for c in centers)
     else:
@@ -313,7 +346,14 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
                jnp.zeros((bundle[-1].shape[-1], centers[0].shape[-1]),
                          dtype=jnp.result_type(dtype, bundle[-1])).at[0, 0].set(1))
     state = centers, overlap, jnp.asarray(0., dtype=norm_dtype)
-    weights = (bundle, heads, trace, si_arr)
+    hoist_inv = on_gpu and packed and not hermitian and si_arr is not None
+    if hoist_inv:
+        bundle_in = None if bundle is None else bt.contract('mlpk,mpq->mlqk', bundle, si_arr.conj())
+        trace_in = (None if exact_mode == 'none' else
+                    (si_arr[:, 0] if trace is None else bt.contract('mp,mpq->mq', trace, si_arr)))
+        weights = (bundle_in, heads, trace_in, None)
+    else:
+        weights = (bundle, heads, trace, si_arr)
     if packed:
         # The free tip has one physical direction. Peel growing bond widths
         # before scanning the stationary interior. Padding is storage only.
@@ -338,6 +378,8 @@ def _advance_gaussian_arm_jit(centers, arm, gates, charges, cap, bundle, heads,
         state, root = backward(state, (root_blocks, *jax.tree.map(lambda x: x[0], weights)))
         suffix = (jnp.stack(peeled[::-1]),) if peeled else ()
         result = jnp.concatenate((root[None], *interior, *suffix))
+        if hoist_inv:
+            result = bt.contract('mpq,mlqb->mlpb', si_arr, result)
     else:
         reverse = [(blocks[i], *(None if x is None else x[i] for x in weights))
                    for i in range(length - 1, -1, -1)]

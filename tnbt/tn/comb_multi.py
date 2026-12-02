@@ -500,7 +500,7 @@ def _backbone_left_factor_step_complex(left_factors, site_blocks):
     nxt = {}
     for r, plist in pieces.items():
         stacked = plist[0] if len(plist) == 1 else jnp.concatenate(plist, axis=1)
-        _, nxt[r] = jax.vmap(bt.qr)(stacked)
+        nxt[r] = jax.vmap(bt.qr_r)(stacked)
     return bt.unit_factors(nxt)
 
 
@@ -659,6 +659,8 @@ def stream_state(roots, arms, prep, n_steps, step_fs, *, save_steps, arm_rank=16
                  k_exp=2, krylov_dim=6, adjoint=False, fut=None, exact='auto', batched=False,
                  canonical_arms=False, ensemble=False, resume=None):
     """Map optical histories onto compute panels and expose only their physical lanes."""
+    if fut is not None and jax.default_backend() == 'gpu':
+        fut = comb.transfer_guide(fut, jax.device_put)
     comb.validate_guide(fut)
     axis = int(ensemble)
     width = next(iter(roots[0].values())).shape[axis] if batched else 1

@@ -239,3 +239,60 @@ def test_stratified_score_resamples_independent_orientation_blocks(tmp_path, mon
         np.testing.assert_allclose(source['absolute_impulsive_MA_ensemble_sem_over_MA20'], field*expected/amplitude.mean())
         # Multiplicative disorder cancels in each replicate's 20 fs normalization.
         np.testing.assert_allclose(source['absolute_impulsive_MA_crosspeak_jackknife_sem'], 0., atol=3e-15)
+
+
+def test_lh2_runner_batched_draws_match_single_draws(tmp_path, monkeypatch):
+    # Shrink to a fast 3-site mock Cupellini model so both linear and 3-pol 2DES run in seconds.
+    h0 = np.array([[12300., 95., -18.], [95., 12180., 62.], [-18., 62., 12460.]])
+    mu0 = np.array([[0.9, 0.2, 0.1], [-0.3, 0.85, 0.15], [0.2, -0.4, 0.8]])
+    b0 = dict(freq=np.array([150.]), rate=np.array([25.]), hr=np.array([0.08]), temp=np.array([293.]))
+    sigma = np.array([110., 95., 70.])
+
+    def fake_instance(preset, temp_k, draw, **kwargs):
+        order = np.array([0, 2, 1])
+        shift = np.zeros(3) if draw == 'clean' else np.random.default_rng(int(draw)).normal(0.0, sigma)
+        return (
+            (h0 + np.diag(shift))[np.ix_(order, order)],
+            mu0[order],
+            [b0] * 3,
+            float(np.trace(h0) / 3),
+            dict(representation='mock', site_order=order.tolist(), shift_cm=shift.tolist()),
+        )
+
+    monkeypatch.setattr(models, 'instance', fake_instance)
+    common_2des = [
+        '--preset', 'cupellini', '--mode', '2des', '--temp-k', '293', '--basis', 'wh',
+        '--degree', '2', '--arm-rank', '2', '--back-rank', '2', '--bundle-rank', '3',
+        '--dt', '4', '--t1', '4', '--t3', '4', '--t2-list', '0,4', '--polarization', 'MA', 'AP', 'CP',
+        '--orientation-seed', '20261130', '--observability', 'full', '--dual-iters', '1',
+        '--q-samples', '2', '--t2-pilot-samples', '2', '--t3-pilot-samples', '1', '--krylov-dim', '4', '--k-exp', '1',
+    ]
+    batch_out = tmp_path / 'batch.npz'
+    monkeypatch.setattr(sys, 'argv', ['lh2', '--draws', '0-1', '--out', str(batch_out), *common_2des])
+    run.main()
+    for d in (0, 1):
+        single_out = tmp_path / f'single-{d}.npz'
+        monkeypatch.setattr(sys, 'argv', ['lh2', '--draw', str(d), '--out', str(single_out), *common_2des])
+        run.main()
+        for pol in ('MA', 'AP', 'CP'):
+            with np.load(tmp_path / f'batch-draw{d}-{pol}.npz') as b_npz, np.load(tmp_path / f'single-{d}-{pol}.npz') as s_npz:
+                bm, sm = json.loads(str(b_npz['meta'])), json.loads(str(s_npz['meta']))
+                assert bm['draw'] == sm['draw'] == str(d)
+                assert bm['bath_diag'] == sm['bath_diag']
+                assert bm['solver_settings'] == sm['solver_settings']
+                assert bm['guide']['frames'] == sm['guide']['frames']
+                for k in ('R1', 'R2', 'R3', 'R4', 'R5', 'R6'):
+                    np.testing.assert_allclose(b_npz[k], s_npz[k], rtol=1e-12, atol=1e-13)
+
+    # Also test linear mode with {draw} template
+    common_lin = ['--preset', 'cupellini', '--mode', 'linear', '--temp-k', '293', '--basis', 'wh',
+                  '--degree', '2', '--arm-rank', '2', '--back-rank', '2', '--dt', '4', '--t1', '8',
+                  '--observability', 'trace_only', '--krylov-dim', '4', '--k-exp', '1']
+    monkeypatch.setattr(sys, 'argv', ['lh2', '--draws', '0,2', '--out', str(tmp_path / 'lin-{draw}.npz'), *common_lin])
+    run.main()
+    for d in (0, 2):
+        s_path = tmp_path / f'lin-single-{d}.npz'
+        monkeypatch.setattr(sys, 'argv', ['lh2', '--draw', str(d), '--out', str(s_path), *common_lin])
+        run.main()
+        with np.load(tmp_path / f'lin-{d}.npz') as b_npz, np.load(s_path) as s_npz:
+            np.testing.assert_allclose(b_npz['corr'], s_npz['corr'], rtol=1e-12, atol=1e-13)

@@ -141,8 +141,7 @@ def arnoldi_expm(matvec, x0, dt, krylov_dim=10, *, conserve=False):
 
 def right_hop_factor(rmat):
     """Exact square-root factor `F_R` with `F_R F_R^H == rmat @ rmat^H` via QR."""
-    _, r_tri = bt.qr(rmat.conj().T)
-    return r_tri.conj().T
+    return bt.qr_r(rmat.conj().T).conj().T
 
 
 @partial(jax.jit, static_argnames=('columns', 'rank', 'dtype'))

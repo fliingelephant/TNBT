@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from tnbt.observability import exact_constraint, provenance
-from tnbt.tn import comb_multi as comb
+from tnbt.tn import comb as comb_base, comb_multi as comb
 
 
 class FrenkelMaterial:
@@ -124,14 +124,67 @@ class FrenkelMaterial:
         return roots, tuple(arms)
 
     def fit(self, states, weights, bundle_rank, *, backbone_bt=True, adjoint_guide=False):
-        return self._draws(lambda xs: comb.build_observability_from_states(
-            xs, self.prep['mode_counts'], weights=weights, bundle_rank=bundle_rank, backbone_bt=backbone_bt,
-            backbone_bundle_rank=bundle_rank, leg_metrics=self.prep['leg_metrics'], adjoint_guide=adjoint_guide),
-            states)
+        def _fit_one(xs):
+            res = comb.build_observability_from_states(
+                xs, self.prep['mode_counts'], weights=weights, bundle_rank=bundle_rank, backbone_bt=backbone_bt,
+                backbone_bundle_rank=bundle_rank, leg_metrics=self.prep['leg_metrics'], adjoint_guide=adjoint_guide)
+            # Avoid duplicating shared arm bases across vmap outputs; restored below.
+            if self.ensemble_shape and res.get('bundles') is not None and res.get('back_arm_bases') is not None:
+                res['back_arm_bases'] = None
+            return res
+
+        def _restore_bases(guide):
+            if (guide.get('bundles') is not None and guide.get('back_bundle') is not None
+                    and guide.get('back_arm_bases') is None):
+                guide['back_arm_bases'] = [None if b is None else b[0] for b in guide['bundles']]
+            return guide
+
+        if jax.default_backend() != 'gpu':
+            return _restore_bases(self._draws(_fit_one, states))
+        if not self.ensemble_shape:
+            return comb_base.transfer_guide(_fit_one(states), comb_base.to_host)
+        n_draws = self.ensemble_shape[0]
+        per_draw_bytes = sum(getattr(x, 'nbytes', 0) for x in jax.tree.leaves(states)) // max(1, n_draws)
+        # Bound simultaneous GPU working memory by both sample count and actual byte footprint.
+        max_chunk = max(1, min(192 // max(1, len(states)), int(4.0e9 // max(1, per_draw_bytes))))
+        if n_draws <= max_chunk:
+            return _restore_bases(comb_base.to_host(self._draws(_fit_one, jax.device_put(states))))
+        gpu = jax.devices()[0]
+        n_chunks = (n_draws + max_chunk - 1) // max_chunk
+        step = (n_draws + n_chunks - 1) // n_chunks
+        parts = []
+        for start in range(0, n_draws, step):
+            stop = min(n_draws, start + step)
+            chunk = jax.tree.map(lambda x: jax.device_put(x[start:stop], gpu), states)
+            parts.append(comb_base.to_host(jax.vmap(_fit_one, in_axes=0, axis_name='draw')(chunk)))
+            del chunk
+        merged = jax.tree.map(
+            lambda *xs: np.concatenate(xs, axis=0) if isinstance(xs[0], np.ndarray) and xs[0].ndim else xs[0],
+            *parts)
+        return _restore_bases(merged)
 
     def detectors(self, states):
-        return self._draws(lambda xs: comb.prepare_bra_batch(
-            xs, self.prep['pair_mats'], self.prep['log_scales']), states)
+        if not self.ensemble_shape or jax.default_backend() != 'gpu':
+            return self._draws(lambda xs: comb.prepare_bra_batch(
+                xs, self.prep['pair_mats'], self.prep['log_scales']), states)
+        n_draws = self.ensemble_shape[0]
+        per_draw_bytes = sum(getattr(x, 'nbytes', 0) for x in jax.tree.leaves(states)) // max(1, n_draws)
+        max_chunk = max(1, int(3.0e9 // max(1, per_draw_bytes)))
+        fn = lambda xs: comb.prepare_bra_batch(xs, self.prep['pair_mats'], self.prep['log_scales'])
+        if n_draws <= max_chunk:
+            return comb_base.to_host(self._draws(fn, jax.device_put(states)))
+        gpu = jax.devices()[0]
+        n_chunks = (n_draws + max_chunk - 1) // max_chunk
+        step = (n_draws + n_chunks - 1) // n_chunks
+        parts = []
+        for start in range(0, n_draws, step):
+            stop = min(n_draws, start + step)
+            chunk = jax.tree.map(lambda x: jax.device_put(x[start:stop], gpu), states)
+            parts.append(comb_base.to_host(jax.vmap(fn, in_axes=0, axis_name='draw')(chunk)))
+            del chunk
+        return jax.tree.map(
+            lambda *xs: np.concatenate(xs, axis=0) if isinstance(xs[0], np.ndarray) and xs[0].ndim else xs[0],
+            *parts)
 
     def read(self, detectors, state, *, batched=False):
         return self._draws(lambda b, x: comb.detector_inner(b, *x, batched=batched), detectors, state)

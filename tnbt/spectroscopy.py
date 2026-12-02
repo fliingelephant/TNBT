@@ -27,14 +27,15 @@ def linear_absorption(hamiltonian, bath, dipole, n_steps, step_fs, *,
 
 
 def isotropic_linear(hamiltonian, bath, dipole_vectors, n_steps, step_fs, *, degree=6,
-                     basis='bargmann', frame_freq=None, custom_metric=None, k_exp=2, krylov_dim=6,
-                     observability='full', return_info=False, checkpoint=None, **settings):
+                     basis='bargmann', frame_freq=None, custom_metric=None, site_energy_shifts=None,
+                     k_exp=2, krylov_dim=6, observability='full', return_info=False, checkpoint=None, **settings):
     """Average the three Cartesian dipole correlations of one shared material."""
     vecs = np.asarray(dipole_vectors)
     if vecs.shape != (len(hamiltonian), 3):
         raise ValueError('Supply one three-dimensional dipole per site.')
     material = FrenkelMaterial(hamiltonian, bath, step_fs, degree=degree, basis=basis, frame_freq=frame_freq,
-        custom_metric=custom_metric, k_exp=k_exp, krylov_dim=krylov_dim, dtype=vecs.dtype)
+        custom_metric=custom_metric, site_energy_shifts=site_energy_shifts, k_exp=k_exp, krylov_dim=krylov_dim,
+        dtype=vecs.dtype)
     rows, info = [], []
     for axis, mu in enumerate(vecs.T):
         directory = None if checkpoint is None else Path(checkpoint) / f'axis-{axis}'

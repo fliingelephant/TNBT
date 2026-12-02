@@ -153,9 +153,6 @@ def test_active_cuts_preserve_trace_and_target_through_entire_tooth():
         np.testing.assert_allclose(a @ direction, ref @ direction, atol=3e-13)
     overlap = (expanded([np.eye(rank)], out)[0] @ direction).conj()
     np.testing.assert_allclose(transfer[0], overlap / np.linalg.norm(overlap), atol=3e-13)
-    samples = temporal.project_samples(jnp.stack((out, out.at[0].multiply(2))), guide[0])
-    np.testing.assert_allclose(samples[1], 2*samples[0], atol=3e-13)
-    np.testing.assert_allclose(samples[0].conj().T / np.linalg.norm(samples[0]), transfer, atol=3e-13)
     assert any(np.linalg.norm(a-b) > 1e-3 for a, b in zip(represented, exact))
     free, tooth, _ = temporal.advance(centers, raw, maps, charges=charges, rank=rank, hermitian=True)
     for c, represented in zip(free, expanded(free, tooth)):

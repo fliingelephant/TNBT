@@ -136,3 +136,53 @@ def test_full_electronic_channel_and_adjoint_for_complex_hamiltonian():
         out = experiment._electronic(roots, False, adjoint, 32, None)
         np.testing.assert_allclose(comb_1ex.contract_matrix(comb_1ex.output_frame(out)),
                                    target, atol=2e-13, rtol=0)
+    # Exact Hilbert-Schmidt adjoint pairing <A | T(B)> == <T†(A) | B>
+    rng = np.random.default_rng(19)
+    a = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+    a = a + a.conj().T
+    roots_a = comb_1ex.canonicalize(comb_1ex.matrix_network(a), exact=None)
+    tb = comb_1ex.contract_matrix(comb_1ex.output_frame(experiment._electronic(roots, False, False, 32, None)))
+    tda = comb_1ex.contract_matrix(comb_1ex.output_frame(experiment._electronic(roots_a, False, True, 32, None)))
+    np.testing.assert_allclose(np.vdot(a, tb), np.vdot(tda, rho), atol=1e-13, rtol=0)
+
+
+def test_apply_pauli_maintains_canonical_left_gauge_and_symmetry():
+    from tnbt.tn import collective_channel, comb_pauli, temporal_backbone
+    n, rate, dt = 4, 1. / 50000., 500.
+    mpo = collective_channel.prepare(n, rate, dt, tol=1e-8)
+    roots = comb_pauli.canonicalize(
+        [jnp.asarray([1., 0., 0., 1.])[None, :, None, None]] * n, cap=6, exact='e0', arm_dims=(2,) * n)
+    # Check L->R prefix is strictly left-isometric on its active support (catching non-canonical apply_pauli).
+    carry = jnp.ones((1, 1, 1))
+    left_env = jnp.ones((1, 1))
+    for s in range(n - 1):
+        iso, carry = temporal_backbone._apply_fwd_site(roots[s], mpo[s], carry, 12, 'e0')
+        left_env = jnp.einsum('ac,apib,cpid->bd', left_env, iso, iso)
+        active = jnp.any(carry != 0, axis=(1, 2))
+        np.testing.assert_allclose(left_env, jnp.diag(active.astype(left_env.dtype)), atol=1e-12)
+    # Check N=4 identical-dot evolution preserves symmetry, positivity, trace, and gamma consistency.
+    spec = dict(freq=[40.], rate=[5.], hr=[.15], temp=[4.])
+    trajs = {}
+    for gamma in (1.0, 0.5):
+        exp = CCTEMPO(Superradiance(n, rate, channel_tolerance=1e-7, gamma=gamma), spec,
+                      step_fs=dt, t_max_fs=4 * dt, memory_lags=2)
+        guide = exp.observability(dual_arm_rank=3, dual_back_rank=6, bundle_rank=4, backbone_bundle_rank=6)
+        _, (tr, pops, nex, _) = exp.evolve(arm_rank=3, back_rank=6, observability='full', guide=guide)
+        np.testing.assert_allclose(tr, 1.0, atol=1e-5)
+        assert float(np.min(pops)) >= -1e-12
+        assert float(np.max(np.abs(pops - pops.mean(axis=1, keepdims=True)))) < 5e-4
+        np.testing.assert_allclose(nex, pops.sum(axis=1), atol=1e-12)
+        trajs[gamma] = nex
+    np.testing.assert_allclose(trajs[1.0], trajs[0.5], atol=2e-3)
+
+
+def test_default_guide_lags_dense_early_and_full_horizon():
+    from tnbt.cctempo import _default_guide_lags
+    assert _default_guide_lags(0) == [0]
+    assert _default_guide_lags(9) == list(range(1, 10))
+    lags_124 = _default_guide_lags(124)
+    assert lags_124[:16] == list(range(1, 17))
+    assert lags_124[-1] == 124
+    assert lags_124 == sorted(set(lags_124))
+    assert 20 <= len(lags_124) <= 28
+

@@ -28,27 +28,48 @@ class Superradiance:
     n_sites: int
     rate_per_fs: float
     detunings: object = None
-    channel_tolerance: float = 1e-7
+    channel_tolerance: float = 1e-6
+    gamma: float = 1.0
 
 
-def _advance_site(root, tooth, maps, guide, remaining, *, single, cap, pinned, adjoint):
+def _default_guide_lags(horizon, *, dense_early=16):
+    """Dense positive early lags 1..dense_early plus a geometric tail reaching horizon."""
+    if horizon <= 0:
+        return [0]
+    if horizon <= dense_early:
+        return list(range(1, horizon + 1))
+    lags = list(range(1, dense_early + 1))
+    p = dense_early
+    while p < horizon:
+        step = p // 4 if p == dense_early else p // 2
+        cur = p + step
+        while cur <= 2 * p and cur < horizon:
+            lags.append(cur)
+            cur += step
+        p *= 2
+    if lags[-1] != horizon:
+        lags.append(horizon)
+    return lags
+
+
+def _advance_site(root, tooth, maps, guide, remaining, *, single, cap, pinned, adjoint, alpha=1.0):
     if single:
         factors, centers = comb_1ex.enter_arm(root)
         charges = tuple(sorted({r - l for l, r in root} - {2}))
     else:
-        factors, centers = comb_pauli.enter_arm(root)
+        factors, centers = comb_pauli.enter_arm(root, alpha=alpha)
         charges = (0, 3, 1)
     centers, tooth, transfer = temporal.advance(
         centers, tooth, maps, charges=charges, rank=cap, pin_trace=pinned,
         adjoint=adjoint, guide=guide, hermitian=True, remaining=remaining)
     root = (comb_1ex.leave_arm(root, factors, centers) if single else
-            comb_pauli.leave_arm((root.shape[0], root.shape[-1]), factors, centers))
+            comb_pauli.leave_arm((root.shape[0], root.shape[-1]), factors, centers, alpha=alpha))
     return root, tooth, transfer
 
 
 # The Pauli roots share a layout. Charge-packed roots share temporal centers
 # across different spatial layouts, so their three kernels dispatch separately.
-_advance_pauli_site = jax.jit(_advance_site, static_argnames=('single', 'cap', 'pinned', 'adjoint'))
+_advance_pauli_site = jax.jit(_advance_site, static_argnames=('single', 'cap', 'pinned', 'adjoint', 'alpha'))
 
 
 @jax.jit
@@ -86,13 +107,20 @@ class CCTEMPO:
             self.initial = comb_1ex.matrix_network(rho)
         elif isinstance(system, Superradiance):
             from tnbt.tn import collective_channel
+            if not np.isfinite(system.gamma) or system.gamma <= 0:
+                raise ValueError('Superradiance gamma must be positive and finite.')
             self.n = system.n_sites
-            self.electronic = collective_channel.prepare(self.n, system.rate_per_fs, step_fs,
-                                                         system.detunings, tol=system.channel_tolerance)
-            self.adjoint = tuple(tuple(w.swapaxes(-1, -2) for w in channel) for channel in self.electronic)
-            self.half = self.electronic[0]
+            self.gamma = float(system.gamma)
+            self.electronic = collective_channel.prepare(
+                self.n, system.rate_per_fs, step_fs, system.detunings,
+                tol=system.channel_tolerance, gamma=self.gamma)
+            self.half = (self.electronic if self.gamma == 1.0 else
+                         collective_channel.prepare(
+                             self.n, system.rate_per_fs, step_fs, system.detunings,
+                             tol=system.channel_tolerance, gamma=1.0))
+            self.adjoint = tuple(w.swapaxes(-1, -2) for w in self.half)
             self.identity = (jnp.eye(4)[None, None],) * self.n
-            self.initial = [jnp.asarray([1., 0., 0., 1.])[None, :, None, None]] * self.n
+            self.initial = [jnp.asarray([1., 0., 0., self.gamma])[None, :, None, None]] * self.n
         else:
             raise TypeError('Supply a SingleExcitation or Superradiance system.')
         sources = bath if isinstance(bath, (tuple, list)) else (bath,)
@@ -107,10 +135,14 @@ class CCTEMPO:
         return backend.canonicalize(initial, cap=back_cap, exact=exact, arm_dims=(arm_cap,) * self.n)
 
     def _electronic(self, roots, half, adjoint, rank, exact, back_bundle=None, transfers=None):
-        index = 0 if half else 1
         channel = self.adjoint if adjoint else self.electronic
-        apply = exciton_channel.apply if self.single else temporal_backbone.apply_pauli
-        return apply(roots, channel[index], rank, exact, back_bundle=back_bundle, arm_transfers=transfers)
+        if self.single:
+            return exciton_channel.apply(roots, channel[0 if half else 1], rank, exact,
+                                         back_bundle=back_bundle, arm_transfers=transfers)
+        if not half:
+            roots = temporal_backbone.apply_pauli(roots, channel, rank, exact)
+        return temporal_backbone.apply_pauli(roots, channel, rank, exact,
+                                             back_bundle=back_bundle, arm_transfers=transfers)
 
     def _bath(self, roots, teeth, maps, arm_cap, back_cap, exact, adjoint, guide, remaining=None):
         if not self.has_bath:
@@ -118,11 +150,12 @@ class CCTEMPO:
         roots, teeth = list(roots), list(teeth)
         transfers = []
         advance = _advance_site if self.single else _advance_pauli_site
+        alpha = 1.0 if (self.single or adjoint) else self.gamma
         for s in range(self.n):
             arm_guide = guide['bundles'][s] if guide is not None and self.memory else None
             roots[s], teeth[s], overlap = advance(
                 roots[s], teeth[s], maps[s], arm_guide, remaining, single=self.single,
-                cap=arm_cap, pinned=exact is not None, adjoint=adjoint)
+                cap=arm_cap, pinned=exact is not None, adjoint=adjoint, alpha=alpha)
             transfers.append(overlap)
             if s + 1 < self.n:
                 if self.single:
@@ -150,14 +183,28 @@ class CCTEMPO:
         return roots, teeth, transfers if guide is not None and self.memory else None
 
     def observability(self, *, observables=None, shadows=2, seed=0, max_lags=None,
-                      samples=16, dual_arm_rank=8, dual_back_rank=12,
-                      bundle_rank=16, backbone_bundle_rank=16):
+                      guide_lags=None, dual_arm_rank=None, dual_back_rank=None,
+                      bundle_rank=None, backbone_bundle_rank=12):
         """Fit temporal and spatial covectors in orthonormal physical history coordinates."""
-        horizon = (self.memory or self.steps - 1) if max_lags is None else max_lags
-        if not self.memory <= horizon <= self.steps or samples < 1 or (horizon and samples < 2):
-            raise ValueError('Guide samples must include zero and reach every retained memory lag.')
+        if dual_arm_rank is None:
+            dual_arm_rank = 5 if self.single else 4
+        if dual_back_rank is None:
+            dual_back_rank = 3 if self.single else 8
+        if bundle_rank is None:
+            bundle_rank = 12 if self.single else 8
         if min(dual_arm_rank, dual_back_rank, bundle_rank, backbone_bundle_rank) < 1:
             raise ValueError('Guide ranks must be positive.')
+        if guide_lags is None:
+            horizon = (self.memory or self.steps - 1) if max_lags is None else max_lags
+            if not self.memory <= horizon <= self.steps:
+                raise ValueError('Guide horizon must reach every retained memory lag.')
+            lags = _default_guide_lags(horizon)
+        else:
+            lags = sorted({int(k) for k in guide_lags})
+            if not lags or lags[0] < 0 or lags[-1] > self.steps:
+                raise ValueError('Explicit guide lags must be integers within [0, steps].')
+            horizon = lags[-1] if max_lags is None else max(max_lags, lags[-1])
+        measure = quadrature(lags)
         if self.single:
             if observables is None:
                 if shadows < 1:
@@ -176,16 +223,16 @@ class CCTEMPO:
             targets = [net for _, net in comb_pauli.normalized_ensemble(observables, True)]
             def fit_back(roots, overlaps):
                 return comb_pauli._project_and_compress_backbone(
-                    roots, overlaps, backbone_bundle_rank, self.n, seed, True, gamma=1.)
+                    roots, overlaps, backbone_bundle_rank, self.n, seed, False, gamma=self.gamma)
         if not targets:
             raise ValueError('At least one nonzero observable is required.')
-        measure = quadrature(range(horizon + 1), samples)
         arm_cap = dual_arm_rank if self.memory else 1
         vacuum = temporal.initial_tooth(self.memory, arm_cap, adjoint=True)
         depths = [min(self.memory, 1 << k.bit_length()) for k in range(horizon + 1)]
         prefix_maps = {d: tuple(m._replace(gates=m.gates[:d]) for m in self.maps) for d in set(depths)}
         electronic_samples = []
         backend = comb_1ex if self.single else comb_pauli
+        dual_exact = 'e0'
 
         def sampled_state(roots, teeth):
             # The adjoint has product e₀ support beyond its reached lag. Every sample
@@ -197,10 +244,10 @@ class CCTEMPO:
 
         def snapshots():
             for target in targets:
-                roots = self._roots(target, arm_cap, dual_back_rank, None)
+                roots = self._roots(target, arm_cap, dual_back_rank, dual_exact)
                 teeth = [vacuum[:0]] * self.n
                 # A physical output ends with a half electronic step after the stored bath state.
-                roots = self._electronic(roots, True, True, dual_back_rank, None)
+                roots = self._electronic(roots, True, True, dual_back_rank, dual_exact)
                 for lag in range(horizon + 1):
                     if lag in measure:
                         measured, complete = sampled_state(roots, teeth)
@@ -212,7 +259,7 @@ class CCTEMPO:
                             tail = vacuum[len(teeth[0]):depth]
                             teeth = [jnp.concatenate((a, tail)) for a in teeth]
                         roots, teeth, _ = self._bath(roots, teeth, prefix_maps[depth], arm_cap,
-                                                    dual_back_rank, None, True, None)
+                                                     dual_back_rank, dual_exact, True, None)
                         if lag in measure and self.has_bath and self.n > 1:
                             # Immediately after the forward electronic operator the future
                             # covector is B†O. Reuse this actual stage of the dual trajectory.
@@ -221,7 +268,7 @@ class CCTEMPO:
                             electronic_samples.append(((measured, complete),
                                                        grams if self.single else grams[0], measure[lag]))
                     if lag < horizon:
-                        roots = self._electronic(roots, False, True, dual_back_rank, None)
+                        roots = self._electronic(roots, False, True, dual_back_rank, dual_exact)
 
         guide = comb.fit_samples(snapshots(), self.n, bundle_rank, fit_back, arm_bt=bool(self.memory),
                                  backbone_bt=self.n > 1, seed=seed)
@@ -258,6 +305,8 @@ class CCTEMPO:
         electronic_guide = (dict(back_bundle=electronic_bundle, back_arm_bases=guide['electronic_arm_bases'])
                             if electronic_bundle is not None else None)
         maps, active_guide = self.maps, guide
+        to_phys = (None if self.single or self.gamma == 1.0 else
+                   jnp.asarray([1., 1. / self.gamma, 1. / self.gamma, 1. / self.gamma])[None, :, None])
         times, values = [], []
         for step in range(self.steps + 1):
             if step:
@@ -283,6 +332,8 @@ class CCTEMPO:
             if self.single:
                 value = comb_1ex.observe(frame, self.half) if step else comb_1ex.contract_matrix(frame)
             else:
+                if to_phys is not None:
+                    frame = [f * to_phys for f in frame]
                 value = temporal_backbone.emission(frame, self.half if step else self.identity)
             value = jax.device_get(value)
             time_fs = step * self.step_fs

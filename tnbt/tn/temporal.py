@@ -88,19 +88,6 @@ def closure(tooth):
     return lax.scan(lambda v, m: (3**.5 * (m @ v), None), tip, tooth[:, :, 0, :], reverse=True)[0]
 
 
-@jax.jit
-def project_samples(samples, basis):
-    """Project all samples onto a common basis up to one shared scale."""
-    count, _, rank, _, _ = samples.shape
-    tip = jnp.zeros((count, rank, basis.shape[-1]), dtype=samples.dtype).at[:, 0, 0].set(1)
-    def contract(carry, pair):
-        sample, core = pair
-        overlap = jnp.einsum('tapb,tbk,cpk->tac', sample, carry, core.conj())
-        # A common scalar preserves every sample's relative training amplitude.
-        return bt.unit_norm(overlap.ravel())[0].reshape(overlap.shape), None
-    return lax.scan(contract, tip, (samples.swapaxes(0, 1), basis), reverse=True)[0]
-
-
 @partial(jax.jit, static_argnames=('depth', 'guide'))
 def restrict_future(cores, depth, *, guide=False):
     """Read a forward suffix at zero or pair a dual suffix with the unit constant response."""

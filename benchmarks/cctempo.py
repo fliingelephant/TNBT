@@ -23,7 +23,8 @@ def main(argv=None):
     parser.add_argument('--memory-lags', type=int, help='Omit to keep full memory.')
     parser.add_argument('--n-sites', type=int, default=12, help='Number of QDs.')
     parser.add_argument('--lifetime-ps', type=float, default=50.)
-    parser.add_argument('--channel-tolerance', type=float, default=1e-7, help='QD electronic propagator tolerance.')
+    parser.add_argument('--channel-tolerance', type=float, default=1e-6, help='QD electronic propagator tolerance.')
+    parser.add_argument('--gamma', type=float, default=1., help='QD Pauli coordinate scale (1.0 = standard ACE).')
     parser.add_argument('--reference', type=Path, help='Qualified all-site ACE NPZ for 12-dot waveform scoring.')
     parser.add_argument('--modes', type=int, help='QD continuum discretization.')
     parser.add_argument('--detuning-std-mev', type=float, default=0., help='Gaussian energy disorder for QD.')
@@ -31,13 +32,13 @@ def main(argv=None):
     parser.add_argument('--arm-rank', type=int, required=True)
     parser.add_argument('--back-rank', type=int, required=True)
     parser.add_argument('--observability', choices=('none', 'trace_only', 'full'), required=True)
-    parser.add_argument('--guide-samples', type=int, default=16)
+    parser.add_argument('--guide-lags', type=str, help='Optional comma-separated explicit guide lags.')
     parser.add_argument('--max-lags', type=int)
     parser.add_argument('--shadows', type=int, default=2)
-    parser.add_argument('--dual-arm-rank', type=int, default=8)
-    parser.add_argument('--dual-back-rank', type=int, default=12)
-    parser.add_argument('--bundle-rank', type=int, default=16)
-    parser.add_argument('--backbone-bundle-rank', type=int, default=16)
+    parser.add_argument('--dual-arm-rank', type=int, help='Defaults to 5 on FMO7 or 4 on QD.')
+    parser.add_argument('--dual-back-rank', type=int, help='Defaults to 3 on FMO7 or 8 on QD.')
+    parser.add_argument('--bundle-rank', type=int, help='Defaults to 12 on FMO7 or 8 on QD.')
+    parser.add_argument('--backbone-bundle-rank', type=int, default=12, help='Defaults to 12 on both FMO7 and QD.')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--save', type=Path, required=True, help='Write the trajectory to this NPZ and the measurement to a sibling JSON.')
     args = parser.parse_args(argv)
@@ -47,9 +48,17 @@ def main(argv=None):
         parser.error('These benchmark instances require x64.')
     if args.output_step_fs is None:
         args.output_step_fs = 8. if args.system == 'fmo7' else 500.
-    if (not all(np.isfinite(v) and v > 0 for v in (args.output_step_fs, args.step_fs, args.duration_fs))
+    if args.dual_arm_rank is None:
+        args.dual_arm_rank = 5 if args.system == 'fmo7' else 4
+    if args.dual_back_rank is None:
+        args.dual_back_rank = 3 if args.system == 'fmo7' else 8
+    if args.bundle_rank is None:
+        args.bundle_rank = 12 if args.system == 'fmo7' else 8
+    guide_lags = ([int(x) for x in args.guide_lags.split(',') if x.strip()]
+                  if args.guide_lags else None)
+    if (not all(np.isfinite(v) and v > 0 for v in (args.output_step_fs, args.step_fs, args.duration_fs, args.gamma))
             or args.n_sites < 1 or args.lifetime_ps <= 0 or args.detuning_std_mev < 0):
-        parser.error('Use positive time steps, duration, lifetime and site count, and a nonnegative disorder width.')
+        parser.error('Use positive time steps, duration, lifetime, gamma and site count, and a nonnegative disorder width.')
     if args.reference and (args.system, args.n_sites, args.lifetime_ps, args.detuning_std_mev,
                            args.duration_fs) != ('qd', 12, 50., 0., 44500.):
         parser.error('The ACE waveform reference requires 12 identical dots, a 50 ps lifetime and 44.5 ps duration.')
@@ -77,7 +86,8 @@ def main(argv=None):
                 bath = case['bath']
             else:
                 system = Superradiance(args.n_sites, 1. / (1000 * args.lifetime_ps),
-                                       detuning / (1000 * .6582119569), args.channel_tolerance)
+                                       detuning / (1000 * .6582119569), args.channel_tolerance,
+                                       gamma=args.gamma)
                 bath = qd.gaas_midpoint_bath(args.duration_fs / 1000., w_max_rad_ps=10., n_modes=args.modes)
             experiment = CCTEMPO(system, bath, step_fs=args.step_fs, t_max_fs=args.duration_fs,
                                  memory_lags=args.memory_lags)
@@ -86,7 +96,7 @@ def main(argv=None):
             guide = None
             if args.observability == 'full':
                 guide = experiment.observability(
-                    shadows=args.shadows, seed=args.seed, samples=args.guide_samples, max_lags=args.max_lags,
+                    shadows=args.shadows, seed=args.seed, guide_lags=guide_lags, max_lags=args.max_lags,
                     dual_arm_rank=args.dual_arm_rank, dual_back_rank=args.dual_back_rank,
                     bundle_rank=args.bundle_rank, backbone_bundle_rank=args.backbone_bundle_rank)
                 jax.block_until_ready(guide)
@@ -113,7 +123,7 @@ def main(argv=None):
             from benchmarks.external_baselines.qd12_si import score_waveform
             scores.update(score_waveform(ts / 1000., number, args.reference, populations=pops))
     meta = dict(**provenance, source=source, system=args.system,
-                args={k: str(v) if isinstance(v, Path) else v for k,v in vars(args).items()},
+                args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
                 complete=True, scores=scores,
                 memory_lags=memory, guide_lags=guide_lags, observables=observables, **measurement)
     record_text = json.dumps(meta, allow_nan=False, indent=2)
@@ -122,6 +132,7 @@ def main(argv=None):
         f.write(record_text + '\n')
     os.replace(f.name, args.save.with_suffix('.json'))
     print(f"{args.system} {args.observability}: {meta['warm_wall_s']:.3f} s warmed, {meta['flops']/1e12:.8g} TFLOPs")
+
 
 if __name__ == '__main__':
     main()

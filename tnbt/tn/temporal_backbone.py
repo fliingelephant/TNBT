@@ -1,43 +1,58 @@
-"""Electronic channels and compression on a CCTEMPO backbone."""
+"""Electronic channels and canonical compression on a Pauli CCTEMPO backbone."""
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 
-from tnbt.tn import collective_channel, comb_pauli
+from tnbt.tn import comb_pauli
+
+
+@partial(jax.jit, static_argnames=('cap_fwd', 'exact'))
+def _apply_fwd_site(root, gate, carry, cap_fwd, exact):
+    """Contract carry (q, ml, al), root (al, i, h, ar), gate (ml, mr, p, i) and split right."""
+    q, ml, al = carry.shape
+    _, _, h, ar = root.shape
+    _, mr, p, _ = gate.shape
+    if q * al * p * mr * (ml + h * ar) <= q * ml * h * ar * (al + p * mr):
+        tmp = jnp.einsum('qma,mnpi->qapin', carry, gate)
+        center = jnp.einsum('qapin,aihb->qphnb', tmp, root)
+    else:
+        tmp = jnp.einsum('qma,aihb->qmihb', carry, root)
+        center = jnp.einsum('qmihb,mnpi->qphnb', tmp, gate)
+    iso, bond = comb_pauli.split_right(center.reshape(q, p, h, mr * ar), cap=cap_fwd, exact=exact)
+    return iso, bond.reshape(bond.shape[0], mr, ar)
 
 
 @jax.jit
-def _join_pauli(root, gate, carry):
-    """Contract the cheaper bounded path, keeping the right bond at its chosen rank."""
-    a, _, h, b = root.shape
-    m, n, p, _ = gate.shape
-    if a * h * n * (b + m * p) < m * p * b * (n + a * h):
-        tmp = jnp.einsum('aihb,nbk->aihnk', root, carry)
-        joined = jnp.einsum('aihnk,mnpi->maphk', tmp, gate)
-    else:
-        tmp = jnp.einsum('mnpi,nbk->mpibk', gate, carry)
-        joined = jnp.einsum('mpibk,aihb->maphk', tmp, root)
-    return joined.reshape(m * a, *joined.shape[2:])
+def _apply_last_site(root, gate, carry):
+    q, _, _ = carry.shape
+    _, _, h, ar = root.shape
+    _, mr, p, _ = gate.shape
+    tmp = jnp.einsum('qma,aihb->qmihb', carry, root)
+    center = jnp.einsum('qmihb,mnpi->qphnb', tmp, gate)
+    return center.reshape(q, p, h, mr * ar)
 
 
-def apply_pauli(roots, mpo, cap, exact, *, back_bundle=None, arm_transfers=None):
-    """Apply a left-isometric physical MPO, truncating each product bond with its right-hand guide."""
-    state = list(roots)
-    for s in range(len(state) - 1):
-        state[s:s + 2] = collective_channel.shift_scale_right(*state[s:s + 2], bond_axis=-1)
-    carry = jnp.ones((1, 1, 1), dtype=state[-1].dtype)
-    right = carry[0] if back_bundle is not None else None
-    for s in range(len(state) - 1, 0, -1):
-        root, gate = state[s], mpo[s]
-        joined = _join_pauli(root, gate, carry)
+def apply_pauli(roots, mpo, cap, exact, *, cap_fwd=None, back_bundle=None, arm_transfers=None):
+    """ACE-faithful canonical MPO application: L->R split_right(2*cap) + R->L split_left(cap)."""
+    n = len(roots)
+    fwd = 2 * cap if cap_fwd is None else cap_fwd
+    dtype = jnp.result_type(roots[0], mpo[0])
+    carry = jnp.ones((1, 1, 1), dtype=dtype)
+    state = [None] * n
+    for s in range(n - 1):
+        state[s], carry = _apply_fwd_site(roots[s], mpo[s], carry, fwd, exact)
+    state[n - 1] = _apply_last_site(roots[n - 1], mpo[n - 1], carry)
+    right = jnp.ones((1, 1), dtype=state[-1].dtype) if back_bundle is not None else None
+    for s in range(n - 1, 0, -1):
         weight = None
         if back_bundle is not None:
             bases, heads = back_bundle
             reading, weight = comb_pauli._backbone_step_prep(bases[s], heads[s], arm_transfers[s], right)
-        bond, state[s] = comb_pauli.split_left(joined, cap=cap, exact=exact, weight=weight)
-        carry = bond.reshape(gate.shape[0], root.shape[0], -1)
+        bond, state[s] = comb_pauli.split_left(state[s], cap=cap, exact=exact, weight=weight)
+        state[s - 1] = comb_pauli.absorb_right(state[s - 1], bond)
         if back_bundle is not None:
             right = comb_pauli._backbone_carry(reading, state[s])
-    state[0] = _join_pauli(state[0], mpo[0], carry)
     return state
 
 

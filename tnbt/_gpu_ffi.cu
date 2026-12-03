@@ -51,6 +51,8 @@ __global__ void svd_left_z128_kernel(
     __shared__ double Wr[32][32]; // W = U^H (row-major -> 100% bank-conflict-free)
     __shared__ double Wi[32][32];
     __shared__ double wmax[16];
+    __shared__ double row_max[32];
+    __shared__ double row_floor[32];
     __shared__ double d_arr[32];
     __shared__ int perm[32];
 
@@ -87,14 +89,26 @@ __global__ void svd_left_z128_kernel(
     double pre = (scale > 0.0 && scale < 1e-300) ? 1e300 : 1.0;
     double sc_eff = scale * pre;
     for (int i = warp; i < M; i += nwarps) {
+        double rmax = 0.0;
         if (lane < N) {
             cuDoubleComplex z = Ab[i * N + lane];
-            Ar[i][lane] = (scale > 0.0) ? ((z.x * pre) / sc_eff) : 0.0;
-            Ai[i][lane] = (scale > 0.0) ? ((z.y * pre) / sc_eff) : 0.0;
+            double xr = (scale > 0.0) ? ((z.x * pre) / sc_eff) : 0.0;
+            double xi = (scale > 0.0) ? ((z.y * pre) / sc_eff) : 0.0;
+            Ar[i][lane] = xr;
+            Ai[i][lane] = xi;
+            rmax = fmax(fabs(xr), fabs(xi));
         }
         if (lane < M) {
             Wr[i][lane] = (i == lane) ? 1.0 : 0.0;
             Wi[i][lane] = 0.0;
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            double o = __shfl_down_sync(0xffffffff, rmax, off);
+            if (o > rmax) rmax = o;
+        }
+        if (lane == 0) {
+            row_max[i] = rmax;
+            row_floor[i] = 0.0;
         }
     }
     __syncthreads();
@@ -103,9 +117,13 @@ __global__ void svd_left_z128_kernel(
         int M_even = (M + 1) & ~1;
         int ring = M_even - 1;
         // Above complex dot-product roundoff floor (~sqrt(2N)*eps) so converged
-        // matrices exit in ~5-7 sweeps rather than chasing FP64 roundoff noise.
+        // matrices exit in ~5-9 sweeps rather than chasing FP64 roundoff noise.
         double tol = fmax(2.0, 2.0 * sqrt((double)(2 * N))) * 2.220446049250313e-16;
         double tol2 = tol * tol;
+        // Per-row roundoff-floor guard: skip rows that canceled to FP64 roundoff
+        // of their own mixing scale while preserving unmixed graded/subnormal rows.
+        int dim_max = (M > N) ? M : N;
+        double noise_tol = fmax(4.0, 4.0 * sqrt((double)(2 * dim_max))) * 2.220446049250313e-16;
 
         for (int sweep = 0; sweep < 30; ++sweep) {
             int sweep_rot = 0;
@@ -123,19 +141,17 @@ __global__ void svd_left_z128_kernel(
                     q = 1 + b_idx;
                 }
                 if (p < M && q < M) {
-                    double apr = (lane < N) ? Ar[p][lane] : 0.0;
-                    double api = (lane < N) ? Ai[p][lane] : 0.0;
-                    double aqr = (lane < N) ? Ar[q][lane] : 0.0;
-                    double aqi = (lane < N) ? Ai[q][lane] : 0.0;
+                    double rm_p = row_max[p];
+                    double rm_q = row_max[q];
+                    if (rm_p > noise_tol * row_floor[p] && rm_q > noise_tol * row_floor[q]) {
+                        double apr = (lane < N) ? Ar[p][lane] : 0.0;
+                        double api = (lane < N) ? Ai[p][lane] : 0.0;
+                        double aqr = (lane < N) ? Ar[q][lane] : 0.0;
+                        double aqi = (lane < N) ? Ai[q][lane] : 0.0;
 
-                    double ps = fmax(fmax(fabs(apr), fabs(api)), fmax(fabs(aqr), fabs(aqi)));
-                    for (int off = 16; off > 0; off >>= 1) {
-                        double o = __shfl_xor_sync(0xffffffff, ps, off);
-                        if (o > ps) ps = o;
-                    }
-                    if (ps > 0.0) {
+                        double ps = fmax(rm_p, rm_q);
                         double pre_pq = (ps < 1e-300) ? 1e300 : 1.0;
-                        double inv_ps = 1.0 / (ps * pre_pq);
+                        double inv_ps = fast_rcp_f64(ps * pre_pq);
                         double pr_s = (apr * pre_pq) * inv_ps;
                         double pi_s = (api * pre_pq) * inv_ps;
                         double qr_s = (aqr * pre_pq) * inv_ps;
@@ -174,11 +190,33 @@ __global__ void svd_left_z128_kernel(
                             double s = t * c;
                             double sr = s * er, si = s * ei;
 
+                            double nrm_p = 0.0, nrm_q = 0.0;
                             if (lane < N) {
-                                Ar[p][lane] = fma(c, apr, fma(sr, aqr, -si * aqi));
-                                Ai[p][lane] = fma(c, api, fma(sr, aqi,  si * aqr));
-                                Ar[q][lane] = fma(c, aqr, -fma(sr, apr,  si * api));
-                                Ai[q][lane] = fma(c, aqi, -fma(sr, api, -si * apr));
+                                double npr = fma(c, apr, fma(sr, aqr, -si * aqi));
+                                double npi = fma(c, api, fma(sr, aqi,  si * aqr));
+                                double nqr = fma(c, aqr, -fma(sr, apr,  si * api));
+                                double nqi = fma(c, aqi, -fma(sr, api, -si * apr));
+                                Ar[p][lane] = npr;
+                                Ai[p][lane] = npi;
+                                Ar[q][lane] = nqr;
+                                Ai[q][lane] = nqi;
+                                nrm_p = fmax(fabs(npr), fabs(npi));
+                                nrm_q = fmax(fabs(nqr), fabs(nqi));
+                            }
+                            for (int off = 16; off > 0; off >>= 1) {
+                                double op = __shfl_down_sync(0xffffffff, nrm_p, off);
+                                if (op > nrm_p) nrm_p = op;
+                                double oq = __shfl_down_sync(0xffffffff, nrm_q, off);
+                                if (oq > nrm_q) nrm_q = oq;
+                            }
+                            if (lane == 0) {
+                                row_max[p] = nrm_p;
+                                row_max[q] = nrm_q;
+                                double ac = fabs(c), as = fabs(s);
+                                double ep = fmax(ac * rm_p, as * rm_q);
+                                double eq = fmax(ac * rm_q, as * rm_p);
+                                if (ep > row_floor[p]) row_floor[p] = ep;
+                                if (eq > row_floor[q]) row_floor[q] = eq;
                             }
                             if (lane < M) {
                                 double upr = Wr[p][lane], upi = Wi[p][lane];
@@ -201,16 +239,12 @@ __global__ void svd_left_z128_kernel(
     for (int i = warp; i < M; i += nwarps) {
         double xr = (lane < N) ? Ar[i][lane] : 0.0;
         double xi = (lane < N) ? Ai[i][lane] : 0.0;
-        double rm = fmax(fabs(xr), fabs(xi));
-        for (int off = 16; off > 0; off >>= 1) {
-            double o = __shfl_xor_sync(0xffffffff, rm, off);
-            if (o > rm) rm = o;
-        }
+        double rm = row_max[i];
         double nrm = 0.0;
         if (rm > 0.0) {
             double p2 = (rm < 1e-300) ? 1e300 : 1.0;
-            double rme = rm * p2;
-            double sr = (xr * p2) / rme, si = (xi * p2) / rme;
+            double inv_rme = fast_rcp_f64(rm * p2);
+            double sr = (xr * p2) * inv_rme, si = (xi * p2) * inv_rme;
             double s2 = fma(sr, sr, si * si);
             for (int off = 16; off > 0; off >>= 1)
                 s2 += __shfl_xor_sync(0xffffffff, s2, off);

@@ -94,6 +94,12 @@ def main():
     p.add_argument('--degree', type=int, default=6)
     p.add_argument('--arm-rank', type=int, default=8)
     p.add_argument('--back-rank', type=int, default=8)
+    p.add_argument('--dual-arm-rank', type=int)
+    p.add_argument('--dual-back-rank', type=int)
+    p.add_argument('--sector-ranks', nargs='+',
+                   help='Per-sector (arm,back) overrides as ket,bra=arm,back (e.g. 2,1=10,14).')
+    p.add_argument('--dual-sector-ranks', nargs='+',
+                   help='Per-sector pilot (arm,back) overrides as ket,bra=arm,back.')
     p.add_argument('--bundle-rank', type=int, default=12)
     p.add_argument('--krylov-dim', type=int, default=6)
     p.add_argument('--k-exp', type=int, default=2)
@@ -110,6 +116,8 @@ def main():
     p.add_argument('--basis', choices=['bargmann', 'wh', 'fock'], default='bargmann')
     p.add_argument('--orientation-seed', type=int,
                    help='Use one independently randomized six-frame stratum per global disorder draw.')
+    p.add_argument('--antithetic', action='store_true',
+                   help='Pair 12-draw blocks as (+dE, -dE) sharing the same 6 stratified orientation frames.')
     p.add_argument('--checkpoint', type=Path, help='Directory for resumable linear or third-order trajectories.')
     p.add_argument('--checkpoint-stride', type=int, default=32,
                    help='Commit every N linear propagation steps or observed third-order waits.')
@@ -162,10 +170,31 @@ def main():
         p.error('Checkpoints apply to linear and 2DES propagation.')
     if args.orientation_seed is not None and polarization.startswith('p'):
         p.error('Use an isotropic polarization for stratified orientation sampling.')
+    if args.antithetic and (args.mode == 'bath' or (draw_ids_batch is None and draw == 'clean')):
+        p.error('--antithetic applies to disordered linear or 2DES draws.')
 
     tile_args = (args.t1_save, args.t2_save, args.t3_save)
-    if args.mode != '2des' and (any(tile_args) or args.guide_wait):
-        p.error('Optical delay tiles and --guide-wait apply to 2DES.')
+    if args.mode != '2des' and (any(tile_args) or args.guide_wait or args.sector_ranks or args.dual_sector_ranks):
+        p.error('Optical delay tiles, --guide-wait, and sector rank overrides apply to 2DES.')
+
+    def parse_sector_ranks(items):
+        if not items:
+            return None
+        parsed = {}
+        for item in items:
+            try:
+                sec_s, rank_s = item.split('=', 1)
+                sec = tuple(int(v) for v in sec_s.split(','))
+                pair = tuple(int(v) for v in rank_s.split(','))
+            except ValueError:
+                p.error(f'Expected ket,bra=arm,back, got {item!r}.')
+            if len(sec) != 2 or len(pair) != 2 or min(pair) < 1:
+                p.error(f'Expected ket,bra=arm,back with positive ranks, got {item!r}.')
+            parsed[sec] = pair
+        return parsed
+
+    sector_ranks = parse_sector_ranks(args.sector_ranks)
+    dual_sector_ranks = parse_sector_ranks(args.dual_sector_ranks)
 
     if args.mode == 'bath':
         if args.preset != 'cupellini' or args.t1 <= 0 or args.dt <= 0:
@@ -197,14 +226,37 @@ def main():
             80.0 if args.sigma_b800 is None else args.sigma_b800,
         ),
     )
+    def draw_sampling(d_label):
+        if d_label == 'clean':
+            return dict(disorder_base_draw=None, disorder_sign=0, antithetic_block=None)
+        d_int = int(d_label)
+        if args.antithetic:
+            return dict(disorder_base_draw=(d_int // 12) * 6 + (d_int % 6),
+                        disorder_sign=1 if (d_int % 12) < 6 else -1,
+                        antithetic_block=d_int // 12)
+        return dict(disorder_base_draw=d_int, disorder_sign=1, antithetic_block=None)
+
     if draw_ids_batch is None:
-        h, mu, baths, frame, physical = models.instance(args.preset, args.temp_k, draw, **instance_kw)
+        if args.antithetic:
+            spec = draw_sampling(draw)
+            h_clean, mu, baths, frame, physical = models.instance(args.preset, args.temp_k, 'clean', **instance_kw)
+            shift = spec['disorder_sign'] * np.asarray(
+                models.instance(args.preset, args.temp_k, str(spec['disorder_base_draw']), **instance_kw)[4]['shift_cm'])
+            order = np.asarray(physical['site_order'], dtype=int)
+            h = h_clean + np.diag(shift.astype(h_clean.dtype)[order])
+            physical = dict(physical, shift_cm=shift.tolist())
+        else:
+            h, mu, baths, frame, physical = models.instance(args.preset, args.temp_k, draw, **instance_kw)
         site_energy_shifts = raw_shifts = None
     else:
         h, mu, baths, frame, physical = models.instance(args.preset, args.temp_k, 'clean', **instance_kw)
         order = np.asarray(physical['site_order'], dtype=int)
-        raw_shifts = [models.instance(args.preset, args.temp_k, str(d), **instance_kw)[4]['shift_cm']
-                      for d in draw_ids_batch]
+        raw_shifts = []
+        for d in draw_ids_batch:
+            spec = draw_sampling(d)
+            s = np.asarray(
+                models.instance(args.preset, args.temp_k, str(spec['disorder_base_draw']), **instance_kw)[4]['shift_cm'])
+            raw_shifts.append((spec['disorder_sign'] * s).tolist())
         site_energy_shifts = np.stack([np.asarray(s, dtype=h.dtype)[order] for s in raw_shifts])
     settings = dict(
         degree=args.degree,
@@ -221,6 +273,14 @@ def main():
         frame_freq=frame,
         return_info=True,
     )
+    if args.dual_arm_rank is not None:
+        settings['dual_arm_rank'] = args.dual_arm_rank
+    if args.dual_back_rank is not None:
+        settings['dual_back_rank'] = args.dual_back_rank
+    if sector_ranks is not None:
+        settings['sector_ranks'] = sector_ranks
+    if dual_sector_ranks is not None:
+        settings['dual_sector_ranks'] = dual_sector_ranks
     if args.dt <= 0 or min(args.t1, args.t3) < 0 or args.sample_stride < 1:
         p.error('Use positive dt and stride and nonnegative coherence windows.')
     n1, n3 = np.rint(np.array([args.t1, args.t3]) / args.dt).astype(int)
@@ -228,12 +288,22 @@ def main():
         p.error('Coherence windows must lie on the propagation grid.')
     counts = {id(b): (len(models.pair_complex_poles(b.exponents, b.residues)) if isinstance(b, models.RationalBath)
                       else len(b['freq'])) for b in {id(b): b for b in baths}.values()}
+
+    def json_settings(cfg):
+        out = cfg.copy()
+        for k in ('sector_ranks', 'dual_sector_ranks'):
+            if k in out:
+                out[k] = {f'{s[0]},{s[1]}': list(v) for s, v in out[k].items()}
+        return out
+
     meta = dict(
-        **provenance(),
+        **provenance(__file__, models.__file__),
         preset=args.preset,
         mode=args.mode,
         temp_k=args.temp_k,
         draw=draw,
+        antithetic=bool(args.antithetic),
+        **(draw_sampling(draw) if draw_ids_batch is None else {}),
         polarization='isotropic_linear' if args.mode == 'linear' else polarization,
         dt=args.dt,
         sample_stride=args.sample_stride,
@@ -241,7 +311,7 @@ def main():
         jax_enable_x64=bool(jax.config.x64_enabled), real_dtype=str(h.dtype),
         observability=settings['observability'],
         bath_diag=physical,
-        solver_settings=settings.copy(),
+        solver_settings=json_settings(settings),
         modes_per_site=[counts[id(b)] for b in baths],
     )
     def out_for(d, pol=None):
@@ -252,7 +322,7 @@ def main():
         return base if pol is None else base.with_name(f'{base.stem}-{pol}{base.suffix}')
 
     def draw_guide(i):
-        if draw_ids_batch is None or not isinstance(info, dict) or 'frames' not in info:
+        if draw_ids_batch is None or args.orientation_seed is None or not isinstance(info, dict) or 'frames' not in info:
             return info
         return dict(info, frames=[info['frames'][i]])
 
@@ -265,7 +335,8 @@ def main():
         if draw_ids_batch is not None:
             for i, d in enumerate(draw_ids_batch):
                 path = out_for(d)
-                record = dict(meta, draw=str(d), bath_diag=dict(physical, shift_cm=raw_shifts[i]),
+                record = dict(meta, draw=str(d), **draw_sampling(d),
+                              bath_diag=dict(physical, shift_cm=raw_shifts[i]),
                               **cost, guide=draw_guide(i))
                 save_npz(path, times=times, corr=corr[i], w_ref=frame, meta=json.dumps(record))
                 print(json.dumps(dict(output=str(path), preset=args.preset, draw=str(d),
@@ -299,7 +370,7 @@ def main():
             sample_stride=args.sample_stride,
             backbone_bt=args.backbone_bt,
         )
-        meta['solver_settings'] = settings.copy()
+        meta['solver_settings'] = json_settings(settings)
         meta['solver_settings']['orientation_seed'] = args.orientation_seed
         with measure() as cost:
             if polarization.startswith('p'):
@@ -311,7 +382,8 @@ def main():
                 selections = tuple(names[pol] for pol in polarizations)
                 draw_ids_arg = None
                 if args.orientation_seed is not None:
-                    draw_ids_arg = draw_ids_batch if draw_ids_batch is not None else [0 if draw == 'clean' else int(draw)]
+                    raw_ids = draw_ids_batch if draw_ids_batch is not None else [0 if draw == 'clean' else int(draw)]
+                    draw_ids_arg = [(d // 12) * 6 + (d % 6) for d in raw_ids] if args.antithetic else raw_ids
                 out = spectroscopy.isotropic_2des(
                     h, baths, mu, n1, ids[-1], n3, args.dt,
                     polarization=selections if len(selections) > 1 else selections[0],
@@ -322,7 +394,8 @@ def main():
             t1, t2, t3, paths, frame, info = out
         if draw_ids_batch is not None:
             for i, d in enumerate(draw_ids_batch):
-                base_rec = dict(meta, draw=str(d), bath_diag=dict(physical, shift_cm=raw_shifts[i]),
+                base_rec = dict(meta, draw=str(d), **draw_sampling(d),
+                                bath_diag=dict(physical, shift_cm=raw_shifts[i]),
                                 **cost, guide=draw_guide(i))
                 if len(polarizations) > 1:
                     for pol, name in zip(polarizations, selections, strict=True):

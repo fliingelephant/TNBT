@@ -140,6 +140,7 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
     grid = linear_times = None
     zero = {}
     model = {}
+    sampling = {}
     settings = {}
     inputs = {}
     for expected, paths in (('linear', linear), ('2des', responses)):
@@ -156,6 +157,11 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                 if draw in model and model[draw] != description:
                     raise ValueError(f'Physical parameters or frame differ within draw {draw}.')
                 model[draw] = description
+                draw_policy = (bool(meta.get('antithetic', False)), meta.get('disorder_base_draw'),
+                               meta.get('disorder_sign'), meta.get('antithetic_block'))
+                if draw in sampling and sampling[draw] != draw_policy:
+                    raise ValueError(f'Disorder sampling metadata differ within draw {draw}.')
+                sampling[draw] = draw_policy
                 # A waiting-time shard has its own target subset. Keep other sampling choices fixed.
                 inputs[str(path)] = dict(draw=draw, polarization=pol, revision=meta.get('revision'))
                 key = (
@@ -168,6 +174,7 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                     meta['dt'],
                     meta['sample_stride'],
                     sorted(meta.get('pooled_polarizations', [])),
+                    bool(meta.get('antithetic', False)),
                 )
                 if expected in settings and key != settings[expected]:
                     raise ValueError(f'Numerical settings differ across {expected} inputs.')
@@ -200,10 +207,23 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
     draws = sorted(sets['MA'])
     if 'clean' in draws and len(draws) > 1:
         raise ValueError('The zero-disorder control requires a separate ensemble.')
+    if 'linear' in settings and settings['linear'][5] != settings['2des'][5]:
+        raise ValueError('Antithetic sampling policy must match across linear and 2DES inputs.')
+    antithetic = bool(settings['2des'][5])
     orientation_seed = settings['2des'][0].get('orientation_seed')
     groups = defaultdict(list)
     for draw in draws:
-        group = draw if orientation_seed is None else (0 if draw == 'clean' else int(draw)) // 6
+        if draw == 'clean':
+            group = 'clean'
+        else:
+            d_int = int(draw)
+            _, base_draw, _, block = sampling[draw]
+            if orientation_seed is not None:
+                group = (d_int // 12 if block is None else int(block)) if antithetic else d_int // 6
+            elif antithetic:
+                group = ((d_int // 12) * 6 + (d_int % 6)) if base_draw is None else int(base_draw)
+            else:
+                group = draw
         groups[group].append(draw)
     counts = np.array([len(members) for members in groups.values()])
     N, G = len(draws), len(counts)
@@ -274,6 +294,7 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
         draws=draws, matched_linear=bool(zero),
         disorder_shifts_cm={draw: model[draw][1].get('shift_cm') for draw in draws},
         orientation_seed=orientation_seed,
+        antithetic=antithetic,
         independent_draw_groups=list(groups.values()),
         resolution_FWHM_cm=resolution,
         ordered_pulse_model=True,

@@ -296,3 +296,130 @@ def test_lh2_runner_batched_draws_match_single_draws(tmp_path, monkeypatch):
         run.main()
         with np.load(tmp_path / f'lin-{d}.npz') as b_npz, np.load(s_path) as s_npz:
             np.testing.assert_allclose(b_npz['corr'], s_npz['corr'], rtol=1e-12, atol=1e-13)
+
+
+def test_lh2_runner_sector_ranks_and_exact_orientation_seven_draws(tmp_path, monkeypatch):
+    """CLI --sector-ranks serializes cleanly, and exact-orientation batches keep all 6 frames for >=7 draws."""
+    h0 = np.array([[12300., 85.], [85., 12180.]])
+    mu0 = np.array([[0.9, 0.2, 0.1], [-0.3, 0.85, 0.15]])
+    b0 = dict(freq=np.array([150.]), rate=np.array([25.]), hr=np.array([0.08]), temp=np.array([293.]))
+
+    def fake_instance(preset, temp_k, draw, **kwargs):
+        shift = np.zeros(2) if draw == 'clean' else np.random.default_rng(int(draw)).normal(0.0, [40., 40.])
+        return (h0 + np.diag(shift), mu0, [b0, b0], float(np.trace(h0) / 2),
+                dict(representation='mock', site_order=[0, 1], shift_cm=shift.tolist()))
+
+    monkeypatch.setattr(models, 'instance', fake_instance)
+    out = tmp_path / 'exact.npz'
+    monkeypatch.setattr(sys, 'argv', [
+        'lh2', '--draws', '0-6', '--out', str(out), '--preset', 'cupellini', '--mode', '2des',
+        '--basis', 'wh', '--degree', '2', '--arm-rank', '2', '--back-rank', '2',
+        '--dual-arm-rank', '2', '--dual-back-rank', '2', '--sector-ranks', '2,1=3,3',
+        '--bundle-rank', '3', '--dt', '4', '--t1', '0', '--t3', '0', '--t2-list', '0',
+        '--polarization', 'MA', '--observability', 'trace_only', '--krylov-dim', '4', '--k-exp', '1',
+    ])
+    run.main()
+    for d in range(7):
+        with np.load(tmp_path / f'exact-draw{d}.npz') as npz:
+            meta = json.loads(str(npz['meta']))
+            assert meta['solver_settings']['sector_ranks'] == {'2,1': [3, 3]}
+            assert meta['guide']['frames'] == list(range(6))
+
+
+def test_lh2_runner_antithetic_blocks_pair_shifts_and_orientations(tmp_path, monkeypatch):
+    """--antithetic pairs 12-draw blocks as (+dE, -dE) sharing the same 6 stratified frames."""
+    h0 = np.array([[12300., 85.], [85., 12180.]])
+    mu0 = np.array([[0.9, 0.2, 0.1], [-0.3, 0.85, 0.15]])
+    b0 = dict(freq=np.array([150.]), rate=np.array([25.]), hr=np.array([0.08]), temp=np.array([293.]))
+
+    def fake_instance(preset, temp_k, draw, **kwargs):
+        shift = np.zeros(2) if draw == 'clean' else np.random.default_rng(int(draw)).normal(0.0, [40., 40.])
+        return (h0 + np.diag(shift), mu0, [b0, b0], float(np.trace(h0) / 2),
+                dict(representation='mock', site_order=[0, 1], shift_cm=shift.tolist()))
+
+    monkeypatch.setattr(models, 'instance', fake_instance)
+    common = ['--preset', 'cupellini', '--mode', '2des', '--basis', 'wh', '--degree', '2',
+              '--arm-rank', '2', '--back-rank', '2', '--dt', '4', '--t1', '0', '--t3', '0',
+              '--t2-list', '0', '--polarization', 'MA', '--orientation-seed', '42', '--antithetic',
+              '--observability', 'trace_only', '--krylov-dim', '4', '--k-exp', '1']
+    # Split 12-draw block across two 6-draw batches (like 2 GPUs) and verify against single draw 7.
+    monkeypatch.setattr(sys, 'argv', ['lh2', '--draws', '0-5', '--out', str(tmp_path / 'b-{draw}.npz'), *common])
+    run.main()
+    monkeypatch.setattr(sys, 'argv', ['lh2', '--draws', '6-11', '--out', str(tmp_path / 'b-{draw}.npz'), *common])
+    run.main()
+    monkeypatch.setattr(sys, 'argv', ['lh2', '--draw', '7', '--out', str(tmp_path / 'single7.npz'), *common])
+    run.main()
+
+    frames_pos = []
+    for k in range(6):
+        with np.load(tmp_path / f'b-{k}.npz') as zp, np.load(tmp_path / f'b-{k + 6}.npz') as zm:
+            mp = json.loads(str(zp['meta']))
+            mm = json.loads(str(zm['meta']))
+            assert mp['antithetic'] is True and mm['antithetic'] is True
+            np.testing.assert_allclose(np.array(mp['bath_diag']['shift_cm']),
+                                       -np.array(mm['bath_diag']['shift_cm']), atol=1e-13)
+            assert mp['guide']['frames'] == mm['guide']['frames']
+            frames_pos.extend(mp['guide']['frames'])
+    assert sorted(frames_pos) == list(range(6))
+    with np.load(tmp_path / 'b-7.npz') as zb, np.load(tmp_path / 'single7.npz') as zs:
+        np.testing.assert_allclose(zb['R1'], zs['R1'], rtol=1e-12, atol=1e-13)
+        assert json.loads(str(zb['meta']))['bath_diag'] == json.loads(str(zs['meta']))['bath_diag']
+        assert json.loads(str(zb['meta']))['guide']['frames'] == json.loads(str(zs['meta']))['guide']['frames']
+
+
+@pytest.mark.parametrize('orientation_seed,n_draws,expected_sizes', [
+    (24, 24, [12, 12]),
+    (None, 12, [2, 2, 2, 2, 2, 2]),
+])
+def test_antithetic_score_uses_independent_blocks_and_pairs(tmp_path, monkeypatch, orientation_seed, n_draws, expected_sizes):
+    from benchmarks.lh2_2des import compare_exp as scoring
+
+    amplitude = 1 + np.arange(n_draws, dtype=float) ** 2 / n_draws ** 2
+    w = np.array([11100., 11495., 11695., 12369., 12569., 12800.])
+    field = np.linspace(.6, 1., len(w) ** 2).reshape(len(w), 1, len(w))
+    monkeypatch.setattr(scoring.models, 'load_lh2_exp_2des', lambda *a, **k: dict(
+        w1=w, w3=w, t2=np.array([20., 100.]), s_real=np.repeat(field, 2, axis=1)))
+    monkeypatch.setattr(scoring.instrument, 'material_spectrum',
+                        lambda t1, t2, t3, rs, *a, **k: next(rs)[0, 0, 0].real * field)
+    monkeypatch.setattr(scoring.instrument, 'linear_origin', lambda *a, **k: dict(measured_B800_cm=12469.))
+    linear, responses = [], []
+    for i, value in enumerate(amplitude):
+        base = (i // 12) * 6 + (i % 6)
+        sign = 1 if (i % 12) < 6 else -1
+        meta = dict(draw=str(i), temp_k=293, preset='cupellini', dt=2., sample_stride=1, bath_diag={},
+                    antithetic=True, disorder_base_draw=base, disorder_sign=sign, antithetic_block=i // 12)
+        path = tmp_path / f'linear-{orientation_seed}-{i}.npz'
+        np.savez(path, times=[0., 2.], corr=[1., .9], w_ref=12000., meta=json.dumps(
+            dict(meta, mode='linear', polarization='isotropic_linear', solver_settings={})))
+        linear.append(path)
+        path = tmp_path / f'map-{orientation_seed}-{i}.npz'
+        zero = np.zeros((2, 2, 2), complex)
+        solver_settings = {} if orientation_seed is None else dict(orientation_seed=orientation_seed)
+        np.savez(path, t1=[0., 2.], t2=[0., 20.], t3=[0., 2.], w_ref=12000., R1=zero + value,
+                 **{f'R{k}': zero for k in range(2, 7)}, meta=json.dumps(
+                     dict(meta, mode='2des', polarization='MA', solver_settings=solver_settings)))
+        responses.append(path)
+    result = tmp_path / f'scores-{orientation_seed}.npz'
+    report = scoring.compare(responses=responses, linear=linear, raw=None, out=result, delays=[20.],
+                             tails=['impulsive'], origins=['absolute'], resolution=[0., 0.],
+                             linear_fwhm=0., band=None)
+    assert report['antithetic'] is True
+    blocks = [list(map(int, row)) for row in report['independent_draw_groups']]
+    assert sorted(map(len, blocks)) == expected_sizes
+    g = len(blocks)
+    residuals = [sum(amplitude[grp] - amplitude.mean()) / n_draws for grp in blocks]
+    expected = np.sqrt(g / (g - 1)) * np.linalg.norm(residuals)
+    with np.load(result) as source:
+        np.testing.assert_allclose(source['absolute_impulsive_MA_ensemble_sem_over_MA20'],
+                                   field * expected / amplitude.mean())
+
+    # Mixing plain and antithetic files must fail loudly.
+    bad = tmp_path / f'bad-{orientation_seed}.npz'
+    with np.load(responses[0]) as src:
+        bad_meta = json.loads(str(src['meta']))
+        bad_meta['antithetic'] = False
+        np.savez(bad, **{k: src[k] for k in src.files if k != 'meta'}, meta=json.dumps(bad_meta))
+    with pytest.raises(ValueError, match='sampling|Numerical settings'):
+        scoring.compare(responses=[bad, *responses[1:]], linear=linear, raw=None, out=tmp_path / 'bad.npz',
+                        delays=[20.], tails=['impulsive'], origins=['absolute'], resolution=[0., 0.],
+                        linear_fwhm=0., band=None)

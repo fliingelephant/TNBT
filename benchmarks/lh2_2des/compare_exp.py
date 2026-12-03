@@ -157,11 +157,25 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                 if draw in model and model[draw] != description:
                     raise ValueError(f'Physical parameters or frame differ within draw {draw}.')
                 model[draw] = description
-                draw_policy = (bool(meta.get('antithetic', False)), meta.get('disorder_base_draw'),
-                               meta.get('disorder_sign'), meta.get('antithetic_block'))
-                if draw in sampling and sampling[draw] != draw_policy:
+                is_antithetic = bool(meta.get('antithetic', False))
+                if draw == 'clean':
+                    expected_policy = (False, None, 0, None)
+                    if is_antithetic:
+                        raise ValueError('Clean draw cannot use antithetic disorder sampling.')
+                else:
+                    d_int = int(draw)
+                    if is_antithetic:
+                        expected_policy = (True, (d_int // 12) * 6 + (d_int % 6),
+                                           1 if (d_int % 12) < 6 else -1, d_int // 12)
+                    else:
+                        expected_policy = (False, d_int, 1, None)
+                for field, canon in zip(('disorder_base_draw', 'disorder_sign', 'antithetic_block'),
+                                        expected_policy[1:], strict=True):
+                    if field in meta and meta[field] != canon:
+                        raise ValueError(f'Invalid {field}={meta[field]!r} for draw {draw} (expected {canon!r}).')
+                if draw in sampling and sampling[draw] != expected_policy:
                     raise ValueError(f'Disorder sampling metadata differ within draw {draw}.')
-                sampling[draw] = draw_policy
+                sampling[draw] = expected_policy
                 # A waiting-time shard has its own target subset. Keep other sampling choices fixed.
                 inputs[str(path)] = dict(draw=draw, polarization=pol, revision=meta.get('revision'))
                 key = (

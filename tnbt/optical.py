@@ -286,11 +286,17 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                          if on_gpu and len(samples) > 1 else len(samples))
             if len(samples) > max_batch:
                 # Include n_chunks in the checkpoint tag so lane membership stays fixed across restarts.
+                # Strip states from metadata so each consumed input chunk can be freed immediately.
                 n_chunks = (len(samples) + max_batch - 1) // max_batch
+                meta = [s._replace(state=None) for s in samples]
                 frames = {t: [None] * len(samples) for t in times}
                 for idx in range(n_chunks):
                     positions = range(idx, len(samples), n_chunks)
-                    traj = run_batch(f'{name}/chunks-{n_chunks}-{idx}', [samples[p] for p in positions])
+                    batch = [samples[p] for p in positions]
+                    for p in positions:
+                        samples[p] = meta[p]
+                    traj = run_batch(f'{name}/chunks-{n_chunks}-{idx}', batch)
+                    del batch
                     for t in times:
                         for p, val in zip(positions, traj[t], strict=True):
                             frames[t][p] = val
@@ -468,11 +474,12 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                                 x._replace(state=_to_host(material.apply(x.state, pulse, readout.third, adjoint=True)))
                                 for x in thinned
                             ]
+                    frames = samples = thinned = None
                 del frames_by_probe
 
             # Merge all non-ground (1,1) adjoint wait seeds across sectors and readouts into one
-            # batched wait call; preserve resume for any existing per-probe or per-sector cursors.
-            pop_batches, pop_merged, pop_slices, merged_tags = {}, [], {}, []
+            # batched wait call; hash full ordered lane membership into the tag to prevent collisions.
+            pop_batches, pop_merged, pop_slices, merged_members = {}, [], {}, []
             for j in range(len(readouts)):
                 for s in sectors:
                     for f_idx, paths in enumerate(families):
@@ -491,14 +498,16 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                                     grp.extend(wait_seeds.pop(key_w))
                                     pop_slices[key_w] = (sector_tag, start_i, len(grp))
                                 else:
+                                    seeds = wait_seeds.pop(key_w)
                                     start_i = len(pop_merged)
-                                    pop_merged.extend(wait_seeds.pop(key_w))
+                                    pop_merged.extend(seeds)
                                     pop_slices[key_w] = ('merged', start_i, len(pop_merged))
-                                    tag = f'{s}_{pulse.side[0]}{int(pulse.raise_excitation)}'
-                                    if tag not in merged_tags:
-                                        merged_tags.append(tag)
+                                    merged_members.extend(
+                                        (j, s, pulse.side, int(pulse.raise_excitation), x.delays) for x in seeds
+                                    )
             if pop_merged:
-                merged_tag = f'{name}/wait-population-{"_".join(merged_tags)}-{len(pop_merged)}'
+                cohort = provenance(*merged_members)[:12]
+                merged_tag = f'{name}/wait-population-{cohort}-{len(pop_merged)}'
                 pop_batches[merged_tag] = pop_merged
                 pop_slices = {k: (merged_tag if g == 'merged' else g, lo, hi)
                               for k, (g, lo, hi) in pop_slices.items()}
@@ -537,6 +546,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                                         src = material.apply(x.state, path.wait, second, adjoint=True)
                                         st = material.dagger(src, adjoint=True) if path.pump == BRA_UP else src
                                         pump_suffixes.append(x._replace(state=_to_host(st), path=active[path]))
+                            suffix = None
             del pop_frames, wait_seeds
             wait = fit(q2, 'wait_1_1') if wg[-1] else None
             q2.clear()
@@ -544,8 +554,8 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
             if n1:
                 # Batch all readouts' adjoint pump trajectories together while preserving exact
                 # per-readout sample order for the positive covariance fit; reuse any existing
-                # per-probe 18e58d7 checkpoint cursor individually.
-                ordered, pump_slices, pump_single = [], [], {}
+                # per-probe checkpoint cursor individually and key the merged cohort by membership.
+                ordered, pump_slices, pump_single, pump_members = [], [], {}, []
                 for j in range(len(readouts)):
                     subset = [s for s in pump_suffixes if s.readout == j]
                     if not subset:
@@ -558,9 +568,13 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                         lo = len(ordered)
                         ordered.extend(subset)
                         pump_slices.append((j, lo, len(ordered)))
+                        pump_members.extend((j, x.path, x.delays) for x in subset)
+                    subset = None
                 pump_suffixes.clear()
                 if ordered:
-                    frames = pilot_frames(prep, f'{name}/pump', ordered, pump_interior, 0,
+                    pump_tag = (f'{name}/pump' if not pump_single
+                                else f'{name}/pump-{provenance(*pump_members)[:12]}-{len(ordered)}')
+                    frames = pilot_frames(prep, pump_tag, ordered, pump_interior, 0,
                                           previous.get('pump'), pilots[1, 0], adjoint=True, stage_host=True)
                     ordered.clear()
                     for j, lo, hi in pump_slices:

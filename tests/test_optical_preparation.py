@@ -346,17 +346,48 @@ def test_optical_memory_sizing_reader_bank_tiling_and_host_detectors(tmp_path):
     assert est_bytes > 16 * raw_bytes
     assert pilot_batch_limit(mat, [seed], (8, 10), budget_bytes=est_bytes * 5) == 5
 
-    # Verify default host reader budget scales with Slurm node allocation rather than a low fixed cap.
-    from tnbt.optical_memory import _default_host_reader_budget_bytes
+    # Verify default host reader budget uses Slurm MiB (not decimal MB) and handles --mem=0.
+    from tnbt.optical_memory import _GIB, _MIB, _default_host_reader_budget_bytes
     old_slurm = __import__('os').environ.get('SLURM_MEM_PER_NODE')
     try:
-        __import__('os').environ['SLURM_MEM_PER_NODE'] = '240000'
-        assert _default_host_reader_budget_bytes() == 200_000_000_000
+        __import__('os').environ['SLURM_MEM_PER_NODE'] = '65536'
+        assert _default_host_reader_budget_bytes() <= 65536 * _MIB - 40 * _GIB
+        __import__('os').environ['SLURM_MEM_PER_NODE'] = '0'
+        assert _default_host_reader_budget_bytes() >= 0
     finally:
         if old_slurm is None:
             __import__('os').environ.pop('SLURM_MEM_PER_NODE', None)
         else:
             __import__('os').environ['SLURM_MEM_PER_NODE'] = old_slurm
+
+    # Verify opaque tuple reader fitting within tile_budget does not fail looking for .shape.
+    class _TupleMaterial(ScalarMaterial):
+        def read(self, detectors, state, *, batched):
+            return np.asarray(state)[..., None] * detectors[0].conj()
+
+    tuple_mat = _TupleMaterial()
+    tuple_bank = ReaderBank(OpticalPreparation(None, 'k', tuple_mat, 1), tuple_mat, on_gpu=True,
+                            resident_budget_bytes=1, tile_budget_bytes=10**9)
+    tuple_bank.put((0, 0), (np.ones(2, dtype=np.complex128), np.ones(1)))
+    tuple_bank.prepare_production([(0, 0)])
+    out_tuple = tuple_bank.read((0, 0), [('R1', np.array([2. + 0j]))], batched=True, width=1)['R1']
+    np.testing.assert_allclose(out_tuple, np.array([[2., 2.]]))
+
+    # Verify host detector packing preserves complex128 dipole promotion on a complex64 material,
+    # and single-draw unpack returns owned C-order copies (base is None).
+    h64 = np.array([[10., 20.], [20., -10.]], dtype=np.float32)
+    m64 = FrenkelMaterial(h64, None, 2., degree=2, basis='bargmann',
+                          site_energy_shifts=np.zeros((2, 2), dtype=np.float32), k_exp=0, dtype=np.complex64)
+    det_frame = m64.apply(m64.boundary(0, adjoint=True), KET_UP, np.array([16777217.0, -16777216.0], dtype=np.complex128))
+    host_det = m64.detectors([jax.tree.map(np.asarray, det_frame)])
+    ket_one = m64.apply(m64.boundary(0), KET_UP, np.array([1.0, 1.0], dtype=np.complex128))
+    np.testing.assert_allclose(np.asarray(m64.read(host_det, ket_one)).ravel(), [1.0, 1.0], atol=1e-12)
+
+    m_single = FrenkelMaterial(h, b, 2., degree=2, basis='bargmann', k_exp=1)
+    packed_single = m_single.pack([m_single.boundary(0), m_single.boundary(0)])
+    unpacked_single = m_single.unpack(jax.tree.map(np.asarray, packed_single), 2)
+    for leaf in jax.tree.leaves(unpacked_single[0]):
+        assert leaf.flags['C_CONTIGUOUS'] and leaf.base is None
 
     # Evolve 4 frames on a 2-draw ensemble and compare host-packed detectors vs JAX prepare_bra_batch.
     det_seed = mat.apply(seed, KET_UP, np.array([0.8, -0.5]))
@@ -449,6 +480,18 @@ def test_step3_thin_before_kick_merged_pass1_wait_cursor_skip_batched_inner_and_
     r_out = comb.apply_tdvp(real_roots, mpo_real, 2.0, 0, cap=4, probes=None, k_exp=0, krylov_dim=4)
     c_out = comb.apply_tdvp(cplx_roots, mpo_real, 2.0, 0, cap=4, probes=None, k_exp=0, krylov_dim=4)
     for a, b_arr in zip(jax.tree.leaves(r_out), jax.tree.leaves(c_out), strict=True):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b_arr), atol=1e-13, rtol=1e-13)
+
+    # Also verify conserved (1,1) TDVP with real Hamiltonian and real center tensors preserves imaginary parts.
+    h2 = np.array([[20.0, 140.0], [140.0, -75.0]])
+    mpo2 = comb.build_mpo(h2)
+    r11 = comb.kick_bra(comb.kick_ket(comb.vacuum_network(2, dtype=np.float64), np.array([1.0, 0.5]), create=True),
+                        np.array([1.0, 0.5]), create=True)
+    c11 = jax.tree.map(lambda x: x.astype(np.complex128), r11)
+    cuts2 = comb._identity_cuts([jax.numpy.ones(1), jax.numpy.ones(1)], comb._identity_weights(2, 1))
+    r11_out = comb.apply_tdvp(r11, mpo2, 3.0, 0, cap=4, probes=None, k_exp=0, krylov_dim=6, identities=cuts2)
+    c11_out = comb.apply_tdvp(c11, mpo2, 3.0, 0, cap=4, probes=None, k_exp=0, krylov_dim=6, identities=cuts2)
+    for a, b_arr in zip(jax.tree.leaves(r11_out), jax.tree.leaves(c11_out), strict=True):
         np.testing.assert_allclose(np.asarray(a), np.asarray(b_arr), atol=1e-13, rtol=1e-13)
 
     # 3. Cursor-only boundary emits state=None and skips closing electronic half-sweep while preserving resume.

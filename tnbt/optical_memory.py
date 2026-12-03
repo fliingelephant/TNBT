@@ -5,21 +5,92 @@ import jax
 import numpy as np
 
 
-def _default_host_reader_budget_bytes():
-    """Size host reader cache from node/Slurm memory headroom instead of a fixed ceiling."""
-    headroom = 40_000_000_000
-    slurm_mb = os.environ.get('SLURM_MEM_PER_NODE')
-    if slurm_mb and slurm_mb.isdigit():
-        return max(16_000_000_000, int(slurm_mb) * 1_000_000 - headroom)
+_MIB = 1024 * 1024
+_GIB = 1024 * 1024 * 1024
+
+
+def _read_stat_key(path, keys):
+    try:
+        with open(path) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] in keys:
+                    return int(parts[1])
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def _read_cgroup_available_bytes():
+    """Return remaining memory under this process's Linux cgroup v2/v1 limits, excluding inactive file cache."""
+    roots = []
+    try:
+        with open('/proc/self/cgroup') as f:
+            for line in f:
+                parts = line.strip().split(':', 2)
+                if len(parts) != 3:
+                    continue
+                if parts[1] == '':
+                    roots.append(('/sys/fs/cgroup', parts[2].lstrip('/'),
+                                  'memory.max', 'memory.current', ('inactive_file',)))
+                elif 'memory' in parts[1].split(','):
+                    roots.append(('/sys/fs/cgroup/memory', parts[2].lstrip('/'),
+                                  'memory.limit_in_bytes', 'memory.usage_in_bytes',
+                                  ('total_inactive_file', 'inactive_file')))
+    except OSError:
+        return None
+    avail = []
+    for base, rel, lim_name, cur_name, cache_keys in roots:
+        cur_dir = os.path.normpath(os.path.join(base, rel)) if rel else base
+        while True:
+            try:
+                with open(os.path.join(cur_dir, lim_name)) as f:
+                    raw_lim = f.read().strip()
+                if raw_lim != 'max':
+                    lim = int(raw_lim)
+                    if 0 < lim < (1 << 60):
+                        with open(os.path.join(cur_dir, cur_name)) as f:
+                            cur = int(f.read().strip())
+                        reclaim = _read_stat_key(os.path.join(cur_dir, 'memory.stat'), cache_keys)
+                        avail.append(max(0, lim - max(0, cur - reclaim)))
+            except (OSError, ValueError):
+                pass
+            if cur_dir == base or os.path.dirname(cur_dir) == cur_dir:
+                break
+            cur_dir = os.path.dirname(cur_dir)
+    return min(avail) if avail else None
+
+
+def _default_host_reader_budget_bytes(cached_bytes=0):
+    """Size host reader cache from remaining job/node memory headroom."""
+    headroom = 40 * _GIB
+    bounds = []
+    cg_avail = _read_cgroup_available_bytes()
+    if cg_avail is not None:
+        bounds.append(cg_avail + cached_bytes)
     try:
         with open('/proc/meminfo') as f:
             for line in f:
                 if line.startswith('MemAvailable:'):
-                    avail_kb = int(line.split()[1])
-                    return max(16_000_000_000, avail_kb * 1024 - headroom)
+                    bounds.append(int(line.split()[1]) * 1024 + cached_bytes)
+                    break
     except OSError:
         pass
-    return 100_000_000_000
+    rss = _read_stat_key('/proc/self/status', ('VmRSS:',)) * 1024
+    slurm_mb = os.environ.get('SLURM_MEM_PER_NODE')
+    slurm_lim = None
+    if slurm_mb and slurm_mb.isdigit() and int(slurm_mb) > 0:
+        slurm_lim = int(slurm_mb) * _MIB
+    else:
+        per_cpu = os.environ.get('SLURM_MEM_PER_CPU')
+        cpus = os.environ.get('SLURM_CPUS_PER_TASK')
+        if per_cpu and per_cpu.isdigit() and int(per_cpu) > 0 and cpus and cpus.isdigit() and int(cpus) > 0:
+            slurm_lim = int(per_cpu) * int(cpus) * _MIB
+    if slurm_lim is not None:
+        bounds.append(max(0, slurm_lim - max(0, rss - cached_bytes)))
+    if not bounds:
+        return 100 * _GIB
+    return max(0, min(bounds) - headroom)
 
 
 def _budget_bytes(env_name, default_gb, explicit=None):
@@ -29,7 +100,7 @@ def _budget_bytes(env_name, default_gb, explicit=None):
     if raw:
         return max(1, int(float(raw) * 1e9))
     if callable(default_gb):
-        return max(1, int(default_gb()))
+        return max(0, int(default_gb()))
     return max(1, int(default_gb * 1e9))
 
 
@@ -73,6 +144,7 @@ class ReaderBank:
         self.ensemble_ndim = len(getattr(material, 'ensemble_shape', ()))
         self.resident_budget = _budget_bytes('TNBT_GPU_READER_BUDGET_GB', 32.0, resident_budget_bytes)
         self.tile_budget = _budget_bytes('TNBT_GPU_READER_TILE_GB', 12.0, tile_budget_bytes)
+        self._explicit_host_budget = host_budget_bytes
         self.host_budget = _budget_bytes('TNBT_HOST_READER_BUDGET_GB', _default_host_reader_budget_bytes, host_budget_bytes)
         self._store = {}
         self._sizes = {}
@@ -127,6 +199,11 @@ class ReaderBank:
                 self._sizes[key] = (tree_nbytes(self._store[key]) if key in self._store
                                     else self.products.size(self._name(key)))
 
+        # Refresh host budget after preparation and saved pump frames are in memory.
+        already_cached = 0 if self._gpu_resident else sum(self._sizes[k] for k in keys if k in self._store)
+        self.host_budget = _budget_bytes(
+            'TNBT_HOST_READER_BUDGET_GB', lambda: _default_host_reader_budget_bytes(already_cached),
+            self._explicit_host_budget)
         total_bytes = sum(self._sizes[k] for k in keys)
         if total_bytes <= self.resident_budget:
             for key in keys:
@@ -144,7 +221,22 @@ class ReaderBank:
                     self._store[key] = bank
             self._gpu_resident = False
         else:
+            # Keep as many banks cached in host RAM as fit while reserving room for one streamed bank.
+            reserve = max(self._sizes[k] for k in keys)
+            keep_limit = max(0, self.host_budget - reserve)
+            kept = {}
+            used = 0
+            for key in keys:
+                sz = self._sizes[key]
+                if used + sz <= keep_limit:
+                    bank = self._store.pop(key, None)
+                    if bank is None:
+                        bank = self.products.result(self._name(key), stage_host=True)
+                        self._sizes[key] = tree_nbytes(bank)
+                    kept[key] = bank
+                    used += self._sizes[key]
             self._store.clear()
+            self._store.update(kept)
             self._gpu_resident = False
 
     def read(self, key, kets, *, batched, width):
@@ -169,13 +261,13 @@ class ReaderBank:
             if not self.on_gpu:
                 return eval_kets(reader)
             nbytes = self._sizes.get(key) or tree_nbytes(reader)
-            n_t3 = self._t3_len(reader)
-            if nbytes <= self.tile_budget or n_t3 <= 1:
+            if nbytes <= self.tile_budget or self._t3_len(reader) <= 1:
                 gpu_reader = jax.device_put(reader)
                 try:
                     return jax.device_get(eval_kets(gpu_reader))
                 finally:
                     del gpu_reader
+            n_t3 = self._t3_len(reader)
             max_step = max(1, (n_t3 * self.tile_budget) // max(1, nbytes))
             pieces = {tag: [] for tag, _ in kets}
             for start, stop in balanced_ranges(n_t3, max_step):

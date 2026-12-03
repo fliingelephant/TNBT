@@ -418,8 +418,32 @@ def test_antithetic_score_uses_independent_blocks_and_pairs(tmp_path, monkeypatc
     with np.load(responses[0]) as src:
         bad_meta = json.loads(str(src['meta']))
         bad_meta['antithetic'] = False
+        bad_meta['antithetic_block'] = None
         np.savez(bad, **{k: src[k] for k in src.files if k != 'meta'}, meta=json.dumps(bad_meta))
     with pytest.raises(ValueError, match='sampling|Numerical settings'):
         scoring.compare(responses=[bad, *responses[1:]], linear=linear, raw=None, out=tmp_path / 'bad.npz',
+                        delays=[20.], tails=['impulsive'], origins=['absolute'], resolution=[0., 0.],
+                        linear_fwhm=0., band=None)
+
+    # Legacy files omitting optional base/sign/block fields must match new files for the same draw,
+    # while corrupt supplied block metadata must be rejected loudly.
+    legacy_lin = tmp_path / f'legacy-lin-{orientation_seed}.npz'
+    with np.load(linear[0]) as src:
+        lm = json.loads(str(src['meta']))
+        for k in ('disorder_base_draw', 'disorder_sign', 'antithetic_block'):
+            lm.pop(k, None)
+        np.savez(legacy_lin, **{k: src[k] for k in src.files if k != 'meta'}, meta=json.dumps(lm))
+    scoring.compare(responses=responses, linear=[legacy_lin, *linear[1:]], raw=None,
+                    out=tmp_path / f'compat-{orientation_seed}.npz', delays=[20.],
+                    tails=['impulsive'], origins=['absolute'], resolution=[0., 0.],
+                    linear_fwhm=0., band=None)
+
+    corrupt = tmp_path / f'corrupt-{orientation_seed}.npz'
+    with np.load(responses[0]) as src:
+        cm = json.loads(str(src['meta']))
+        cm['antithetic_block'] = 99
+        np.savez(corrupt, **{k: src[k] for k in src.files if k != 'meta'}, meta=json.dumps(cm))
+    with pytest.raises(ValueError, match='Invalid antithetic_block'):
+        scoring.compare(responses=[corrupt, *responses[1:]], linear=linear, raw=None, out=tmp_path / 'bad2.npz',
                         delays=[20.], tails=['impulsive'], origins=['absolute'], resolution=[0., 0.],
                         linear_fwhm=0., band=None)

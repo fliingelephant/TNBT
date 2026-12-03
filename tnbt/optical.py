@@ -443,13 +443,20 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 detection = {}
                 for s in sectors:
                     seeds = incoming.pop(s)
-                    df = pilot_frames(prep, f'{name}/detection-{s}', seeds, detect_interior, 2,
-                                      previous.get('detection', {}).get(s), pilots[s + 1, s], stage_host=True)
-                    del seeds
-                    det_w = weighted(df, detect_interior)
-                    del df
-                    detection[s] = fit(det_w, f'detection_{s+1}_{s}')
+                    seg = f'detection_{s+1}_{s}'
+                    if seeds and prep.exists(f'{name}/fit-{seg}'):
+                        det_w = [x._replace(state=None, delays=(*x.delays[:2], t), weight=x.weight * w)
+                                 for t, w in detect_interior.items() for x in seeds]
+                        del seeds
+                    else:
+                        df = pilot_frames(prep, f'{name}/detection-{s}', seeds, detect_interior, 2,
+                                          previous.get('detection', {}).get(s), pilots[s + 1, s], stage_host=True)
+                        del seeds
+                        det_w = weighted(df, detect_interior)
+                        del df
+                    detection[s] = fit(det_w, seg)
                     del det_w
+                    prep.clear(f'{name}/detection-{s}')
                 return dict(pump=pump_fit, wait=wait_fit, detection=detection, info=info)
 
             another_forward = previous and previous['info']['remaining_passes'] > 1

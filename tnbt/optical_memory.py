@@ -119,7 +119,7 @@ def balanced_ranges(count, max_chunk):
 
 def pilot_batch_limit(material, sample_states, target_ranks, budget_bytes=None):
     """Maximum simultaneous pilot trajectories fitting inside the GPU workspace budget."""
-    budget = _budget_bytes('TNBT_GPU_BATCH_BUDGET_GB', 14.0, budget_bytes)
+    budget = _budget_bytes('TNBT_GPU_BATCH_BUDGET_GB', 3.5, budget_bytes)
     sizer = getattr(material, 'state_bytes', None)
     measure = (lambda st: sizer(st, target_ranks)) if sizer is not None else tree_nbytes
     per_state = max(measure(st) for st in sample_states)

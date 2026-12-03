@@ -5,11 +5,32 @@ import jax
 import numpy as np
 
 
+def _default_host_reader_budget_bytes():
+    """Size host reader cache from node/Slurm memory headroom instead of a fixed ceiling."""
+    headroom = 40_000_000_000
+    slurm_mb = os.environ.get('SLURM_MEM_PER_NODE')
+    if slurm_mb and slurm_mb.isdigit():
+        return max(16_000_000_000, int(slurm_mb) * 1_000_000 - headroom)
+    try:
+        with open('/proc/meminfo') as f:
+            for line in f:
+                if line.startswith('MemAvailable:'):
+                    avail_kb = int(line.split()[1])
+                    return max(16_000_000_000, avail_kb * 1024 - headroom)
+    except OSError:
+        pass
+    return 100_000_000_000
+
+
 def _budget_bytes(env_name, default_gb, explicit=None):
     if explicit is not None:
         return max(1, int(explicit))
     raw = os.environ.get(env_name)
-    return max(1, int((default_gb if not raw else float(raw)) * 1e9))
+    if raw:
+        return max(1, int(float(raw) * 1e9))
+    if callable(default_gb):
+        return max(1, int(default_gb()))
+    return max(1, int(default_gb * 1e9))
 
 
 def tree_nbytes(tree):
@@ -52,7 +73,7 @@ class ReaderBank:
         self.ensemble_ndim = len(getattr(material, 'ensemble_shape', ()))
         self.resident_budget = _budget_bytes('TNBT_GPU_READER_BUDGET_GB', 32.0, resident_budget_bytes)
         self.tile_budget = _budget_bytes('TNBT_GPU_READER_TILE_GB', 12.0, tile_budget_bytes)
-        self.host_budget = _budget_bytes('TNBT_HOST_READER_BUDGET_GB', 100.0, host_budget_bytes)
+        self.host_budget = _budget_bytes('TNBT_HOST_READER_BUDGET_GB', _default_host_reader_budget_bytes, host_budget_bytes)
         self._store = {}
         self._sizes = {}
         self._verified = set()

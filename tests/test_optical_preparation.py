@@ -346,6 +346,18 @@ def test_optical_memory_sizing_reader_bank_tiling_and_host_detectors(tmp_path):
     assert est_bytes > 16 * raw_bytes
     assert pilot_batch_limit(mat, [seed], (8, 10), budget_bytes=est_bytes * 5) == 5
 
+    # Verify default host reader budget scales with Slurm node allocation rather than a low fixed cap.
+    from tnbt.optical_memory import _default_host_reader_budget_bytes
+    old_slurm = __import__('os').environ.get('SLURM_MEM_PER_NODE')
+    try:
+        __import__('os').environ['SLURM_MEM_PER_NODE'] = '240000'
+        assert _default_host_reader_budget_bytes() == 200_000_000_000
+    finally:
+        if old_slurm is None:
+            __import__('os').environ.pop('SLURM_MEM_PER_NODE', None)
+        else:
+            __import__('os').environ['SLURM_MEM_PER_NODE'] = old_slurm
+
     # Evolve 4 frames on a 2-draw ensemble and compare host-packed detectors vs JAX prepare_bra_batch.
     det_seed = mat.apply(seed, KET_UP, np.array([0.8, -0.5]))
     frames = mat.evolve(det_seed, [0, 1, 2, 3], (2, 2), adjoint=True)

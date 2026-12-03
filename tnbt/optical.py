@@ -10,6 +10,8 @@ import numpy as np
 
 from tnbt.checkpoint import OpticalCheckpoint, OpticalPreparation
 from tnbt.observability import build_observability, provenance, quadrature
+from tnbt.optical_memory import ReaderBank, pilot_batch_limit
+from tnbt.tn.comb import to_host as _host_tree
 
 
 @dataclass(frozen=True)
@@ -163,7 +165,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                   observability='full', backbone_bt=True, dual_iters=1,
                   t2_save=None, t1_save=None, t3_save=None, t2_guide=None, pathways=tuple(PATHWAYS),
                   q_samples=24, t2_pilot_samples=4, t3_pilot_samples=2, sample_stride=1, t1_batch_size=16,
-                  checkpoint=None, checkpoint_stride=32, return_info=False):
+                  checkpoint=None, checkpoint_stride=32, keep_prepared=False, return_info=False):
     """Evaluate six third-order pathways on a material with ground and excited sectors.
 
     The backend implements optical kicks, supported sectors, forward/adjoint
@@ -181,7 +183,8 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
     checkpoint is a directory. Preparation saves open trajectory cursors every
     checkpoint_stride integrator steps and retains the frames required by the guide or readout.
     Production commits groups of checkpoint_stride observations. Restart with the
-    same experiment to continue from the last committed cursor.
+    same experiment to continue from the last committed cursor. Completed sources clear
+    disposable prepared detector banks, pump frames, and training guides unless keep_prepared=True.
     """
     material = material.with_observability(observability)
     if min(n1, n2, n3, t3_pilot_samples) < 0 or min(sample_stride, t1_batch_size, q_samples,
@@ -244,13 +247,8 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
 
     on_gpu = jax.default_backend() == 'gpu' and hasattr(material, 'prep')
 
-    def _nbytes(tree):
-        return sum(getattr(x, 'nbytes', 0) for x in jax.tree.leaves(tree))
-
     def _to_host(tree):
-        if not on_gpu or tree is None:
-            return tree
-        return jax.tree.map(lambda x: np.asarray(x) if isinstance(x, jax.Array) else x, tree)
+        return _host_tree(tree) if on_gpu else tree
 
     def _stage_host(samples, times_list):
         return on_gpu and bool(samples) and times_list != [0]
@@ -283,26 +281,21 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 _to_host(material.ground(s.state, t, adjoint=adjoint, orthogonalize=True))
                 if host else material.ground(s.state, t, adjoint=adjoint, orthogonalize=True)
                 for s in samples], stage_host=host) for t in times}
-        elif on_gpu and len(samples) > 1:
-            # Cap packed GPU batch state at ~4.5 GB so 4-draw w=24 stays single-batch
-            # while large-mode/rank runs and 6-8+ draw ensembles stay well within H100 VRAM.
-            # Strided slicing keeps every pathway/shape class represented in each chunk so
-            # packed bond layouts match the unchunked batch.
-            max_batch = max(1, int(4_500_000_000 // max(1, _nbytes(samples[0].state))))
+        else:
+            max_batch = pilot_batch_limit(material, samples[0].state, sector_rank) if on_gpu and len(samples) > 1 else len(samples)
             if len(samples) > max_batch:
+                # Include n_chunks in the checkpoint tag so lane membership stays fixed across restarts.
                 n_chunks = (len(samples) + max_batch - 1) // max_batch
                 frames = {t: [None] * len(samples) for t in times}
                 for idx in range(n_chunks):
                     positions = range(idx, len(samples), n_chunks)
-                    traj = run_batch(f'{name}/chunk-{idx}', [samples[p] for p in positions])
+                    traj = run_batch(f'{name}/chunks-{n_chunks}-{idx}', [samples[p] for p in positions])
                     for t in times:
                         for p, val in zip(positions, traj[t], strict=True):
                             frames[t][p] = val
                     del traj
             else:
                 frames = run_batch(name, samples)
-        else:
-            frames = run_batch(name, samples)
         return {t: [s._replace(state=x, delays=(*s.delays[:axis], t, *s.delays[axis+1:]))
                     for s, x in zip(samples, states, strict=True)] for t, states in frames.items()}
 
@@ -317,14 +310,14 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
 
         def detectors_for_sector(prefix, sector, times, guide, *, samples, save_reader):
             frames_by_probe = [None] * len(readouts)
-            missing = []
+            missing, missing_readers = [], set()
             for j in range(len(readouts)):
-                saved_frames = prep.load(f'{prefix}-{j}-{sector}', stage_host=on_gpu)
-                saved_reader = products.load(f'detector-{j}-{sector}', stage_host=on_gpu) if save_reader else True
-                if (saved_frames is not None or not samples) and saved_reader is not None:
+                saved_frames = prep.load(f'{prefix}-{j}-{sector}', stage_host=on_gpu) if samples else None
+                has_reader = reader_bank.exists((j, sector)) if save_reader else True
+                if not has_reader:
+                    missing_readers.add(j)
+                if (saved_frames is not None or not samples) and has_reader:
                     frames_by_probe[j] = {} if saved_frames is None else saved_frames
-                    if save_reader:
-                        readers[j, sector] = saved_reader
                 else:
                     missing.append(j)
             if not missing:
@@ -338,12 +331,14 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
             batched_missing = [j for j in missing if j not in resumed]
 
             def commit_probe(j, probe_frames):
-                if save_reader:
-                    readers[j, sector] = products.result(
-                        f'detector-{j}-{sector}',
-                        lambda pf=probe_frames: _to_host(material.detectors([pf[t] for t in t3])),
-                        stage_host=on_gpu)
-                sample_frames = {t: _to_host(probe_frames[t]) if on_gpu else probe_frames[t] for t in samples}
+                sample_frames = {t: _to_host(probe_frames[t]) for t in samples}
+                if save_reader and j in missing_readers:
+                    bank = _to_host(material.detectors([probe_frames[t] for t in t3]))
+                    probe_frames.clear()
+                    reader_bank.put((j, sector), bank)
+                    del bank
+                else:
+                    probe_frames.clear()
                 prep.save(f'{prefix}-{j}-{sector}', sample_frames)
                 prep.clear(f'{prefix}-{j}-{sector}')
                 frames_by_probe[j] = sample_frames
@@ -351,27 +346,25 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
             det_ranks = ranks[sector + 1, sector] if save_reader else pilots[sector + 1, sector]
             for j in resumed:
                 seed = material.apply(material.boundary(sector, adjoint=True), KET_UP, readouts[j].fourth)
-                host_det = on_gpu and _nbytes(seed) * len(times) > 1_000_000_000
                 probe_frames = prep.evolve(f'{prefix}-{j}-{sector}', seed, times, det_ranks,
-                                           adjoint=True, guide=guide, stage_host=host_det)
+                                           adjoint=True, guide=guide, stage_host=on_gpu)
                 commit_probe(j, probe_frames)
                 del probe_frames, seed
 
             if batched_missing:
                 seeds = [material.apply(material.boundary(sector, adjoint=True), KET_UP, readouts[j].fourth)
                          for j in batched_missing]
-                host_det = on_gpu and _nbytes(seeds[0]) * len(seeds) * len(times) > 1_000_000_000
                 if len(batched_missing) == 1:
                     j = batched_missing[0]
                     probe_frames = prep.evolve(f'{prefix}-{j}-{sector}', seeds[0], times, det_ranks,
-                                               adjoint=True, guide=guide, stage_host=host_det)
+                                               adjoint=True, guide=guide, stage_host=on_gpu)
                     commit_probe(j, probe_frames)
                     del probe_frames, seeds
                 else:
                     batch_name = f'{prefix}-{"_".join(map(str, sorted(batched_missing)))}-{sector}'
                     packed = material.pack(seeds)
                     traj = prep.evolve(batch_name, packed, times, det_ranks, adjoint=True, guide=guide,
-                                       batched=True, stage_host=host_det)
+                                       batched=True, stage_host=on_gpu)
                     by_probe = [{t: None for t in times} for _ in batched_missing]
                     for t in list(traj):
                         st = traj.pop(t)
@@ -603,15 +596,22 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                     journal.save(progress)
             for j in range(progress['blocks']):
                 accumulate(OpticalCheckpoint(directory / f'block-{j}.npz', key).load())
+            training = OpticalCheckpoint(directory / 'training.npz', key) if journal else None
+            products = OpticalPreparation(directory / 'prepared' if journal else None, key, material, checkpoint_stride)
+
+            def cleanup_prepared():
+                if journal and not keep_prepared:
+                    products.clear()
+                    training.clear()
+
             if progress['done']:
+                cleanup_prepared()
                 reports.append(progress['report'])
                 return
 
-            training = OpticalCheckpoint(directory / 'training.npz', key) if journal else None
-            saved = training.load(array=np.asarray if on_gpu else material.restore_array) if training else None
             prep = OpticalPreparation(directory / 'preparation' if journal else None, key, material, checkpoint_stride)
-            products = OpticalPreparation(directory / 'prepared' if journal else None, key, material, checkpoint_stride)
-            readers = {}
+            saved = training.load(array=np.asarray if on_gpu else material.restore_array) if training else None
+            reader_bank = ReaderBank(products, material, on_gpu=on_gpu)
             detector_keys = [(j, s) for j in range(len(readouts)) for s in sectors]
             pump_seed = material.apply(material.boundary(), KET_UP, first)
             if saved is None:
@@ -627,97 +627,98 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                         detectors_for_sector('detector', s, t3, None, samples=(), save_reader=True)
             else:
                 guides, detector_keys = saved['guides'], saved['detector_keys']
-            for j, s in detector_keys:
-                if (j, s) not in readers:
-                    readers[j, s] = products.result(f'detector-{j}-{s}', stage_host=on_gpu)
             pump = products.evolve('pump', pump_seed, t1, ranks[1, 0], guide=guides.get('pump'), stage_host=on_gpu)
             if training and saved is None:
                 training.save(dict(guides=guides, detector_keys=detector_keys))
             prep.clear()
+            reader_bank.prepare_production(detector_keys)
             report = dict(guides['info'], model=material.fingerprint, targets=provenance(source),
                           basis=getattr(material, 'basis', None), pathways=list(active.values())) if return_info or journal else {}
             reports.append(report)
-            for start in range(progress['begin'], len(t1), t1_batch_size):
-                width = min(len(t1), t1_batch_size)
-                delays = t1[start:start+width]
-                seeds = [pump[t] for t in delays+[delays[-1]]*(width-len(delays))]
-                batched = width > 1
-                resume = progress['resume']
-                incoming = {}
-                for paths in families:
-                    if paths:
-                        p = paths[0]
-                        states = [material.apply(material.dagger(x) if p.pump == BRA_UP else x, p.wait, second)
-                                  for x in seeds]
-                        incoming[p.ground_wait] = material.pack(states) if batched else states[0]
-
-                def waiting_states():
-                    ground_seed = incoming.get(True)
-                    if False in incoming:
-                        steps = material.stream(incoming[False], t2, ranks[1, 1], guide=guides.get('wait'),
-                                                batched=batched, resume=None if resume is None else resume[1])
-                    else:
-                        steps = ((t, None, None) for t in t2 if resume is None or t > resume[0])
-                    for t, population, cursor in steps:
-                        # Evaluate the free propagator at the physical delay. Chaining observed
-                        # gaps would make rounding depend on the save grid.
-                        ground = material.ground(ground_seed, t) if t and ground_seed is not None else ground_seed
-                        yield t, (population, ground), (t, cursor)
-
-                def observe(t, states):
-                    values = {}
-                    population, ground = states
-                    requests = {}
+            try:
+                for start in range(progress['begin'], len(t1), t1_batch_size):
+                    width = min(len(t1), t1_batch_size)
+                    delays = t1[start:start+width]
+                    seeds = [pump[t] for t in delays+[delays[-1]]*(width-len(delays))]
+                    batched = width > 1
+                    resume = progress['resume']
+                    incoming = {}
                     for paths in families:
-                        if not paths:
-                            continue
-                        ref = paths[0]
-                        current = ground if ref.ground_wait else population
-                        flipped = material.dagger(current) if any(p.pump != ref.pump for p in paths) else None
-                        for p in paths:
-                            ket = current if p.pump == ref.pump else flipped
-                            for j in range(len(readouts)):
-                                requests.setdefault((j, p.detector), []).append((p, ket))
-                    for (j, sector), items in requests.items():
-                        reader = jax.device_put(readers[j, sector]) if on_gpu else readers[j, sector]
-                        for p, ket in items:
-                            z = material.apply(ket, p.probe, readouts[j].third)
-                            row = material.read(reader, z, batched=batched)
-                            values[j, active[p]] = row[..., :len(delays), :] if batched else row[..., None, :]
-                        del reader
-                    return values
+                        if paths:
+                            p = paths[0]
+                            states = [material.apply(material.dagger(x) if p.pump == BRA_UP else x, p.wait, second)
+                                      for x in seeds]
+                            incoming[p.ground_wait] = material.pack(states) if batched else states[0]
 
-                pending, ids = {}, []
-                for t, values, cursor in stream_measurements(waiting_states(), observe):
-                    portion = {}
-                    for (j, name), row in values.items():
-                        p = PATHWAYS[name]
-                        if not np.isfinite(row).all():
-                            raise FloatingPointError(f'Nonfinite {active[p]} response at {t*dt:g} fs.')
-                        weights = readouts[j].weights[:, int(p.pump == KET_UP)]
-                        for c in np.flatnonzero(weights):
-                            k = (int(c), active[p])
-                            value = (p.sign*weights[c])*row
-                            portion[k] = value if k not in portion else portion[k]+value
-                    index = wait_index[t]
-                    if not journal:
-                        for (c, path), row in portion.items():
-                            response[channels[c]][path][..., start:start+len(delays), index, :] += row
-                        continue
-                    ids.append(index)
-                    for k, val in portion.items():
-                        pending.setdefault(k, []).append(val)
-                    if len(ids) == checkpoint_stride or t == t2[-1]:
-                        block = dict(begin=start, stop=start+len(delays), wait_indices=ids,
-                                     values={k: np.stack(v, axis=-2) for k, v in pending.items()})
-                        OpticalCheckpoint(directory / f'block-{progress["blocks"]}.npz', key).save(block)
-                        accumulate(block)
-                        end = t == t2[-1]
-                        progress = dict(blocks=progress['blocks']+1, begin=start+len(delays) if end else start,
-                                        resume=None if end else cursor, done=end and start+len(delays) == len(t1),
-                                        report=report)
-                        journal.save(progress)
-                        pending, ids = {}, []
+                    def waiting_states():
+                        ground_seed = incoming.get(True)
+                        if False in incoming:
+                            steps = material.stream(incoming[False], t2, ranks[1, 1], guide=guides.get('wait'),
+                                                    batched=batched, resume=None if resume is None else resume[1])
+                        else:
+                            steps = ((t, None, None) for t in t2 if resume is None or t > resume[0])
+                        for t, population, cursor in steps:
+                            # Evaluate the free propagator at the physical delay. Chaining observed
+                            # gaps would make rounding depend on the save grid.
+                            ground = material.ground(ground_seed, t) if t and ground_seed is not None else ground_seed
+                            yield t, (population, ground), (t, cursor)
+
+                    def observe(t, states):
+                        values = {}
+                        population, ground = states
+                        requests = {}
+                        for paths in families:
+                            if not paths:
+                                continue
+                            ref = paths[0]
+                            current = ground if ref.ground_wait else population
+                            flipped = material.dagger(current) if any(p.pump != ref.pump for p in paths) else None
+                            for p in paths:
+                                ket = current if p.pump == ref.pump else flipped
+                                for j in range(len(readouts)):
+                                    requests.setdefault((j, p.detector), []).append((p, ket))
+                        for (j, sector), items in requests.items():
+                            kets = [(active[p], material.apply(ket, p.probe, readouts[j].third)) for p, ket in items]
+                            for name_p, row in reader_bank.read((j, sector), kets,
+                                                                batched=batched, width=len(delays)).items():
+                                values[j, name_p] = row
+                        return values
+
+                    pending, ids = {}, []
+                    for t, values, cursor in stream_measurements(waiting_states(), observe):
+                        portion = {}
+                        for (j, name), row in values.items():
+                            p = PATHWAYS[name]
+                            if not np.isfinite(row).all():
+                                raise FloatingPointError(f'Nonfinite {active[p]} response at {t*dt:g} fs.')
+                            weights = readouts[j].weights[:, int(p.pump == KET_UP)]
+                            for c in np.flatnonzero(weights):
+                                k = (int(c), active[p])
+                                value = (p.sign*weights[c])*row
+                                portion[k] = value if k not in portion else portion[k]+value
+                        index = wait_index[t]
+                        if not journal:
+                            for (c, path), row in portion.items():
+                                response[channels[c]][path][..., start:start+len(delays), index, :] += row
+                            continue
+                        ids.append(index)
+                        for k, val in portion.items():
+                            pending.setdefault(k, []).append(val)
+                        if len(ids) == checkpoint_stride or t == t2[-1]:
+                            block = dict(begin=start, stop=start+len(delays), wait_indices=ids,
+                                         values={k: np.stack(v, axis=-2) for k, v in pending.items()})
+                            OpticalCheckpoint(directory / f'block-{progress["blocks"]}.npz', key).save(block)
+                            accumulate(block)
+                            end = t == t2[-1]
+                            progress = dict(blocks=progress['blocks']+1, begin=start+len(delays) if end else start,
+                                            resume=None if end else cursor, done=end and start+len(delays) == len(t1),
+                                            report=report)
+                            journal.save(progress)
+                            pending, ids = {}, []
+            finally:
+                reader_bank.release()
+            if progress['done']:
+                cleanup_prepared()
     if active:
         for group, source in enumerate(sources):
             run_source(group, source)

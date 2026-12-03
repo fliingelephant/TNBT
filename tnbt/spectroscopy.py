@@ -53,7 +53,8 @@ def solve_2des(hamiltonian, bath, dipoles, n1, n2, n3, step_fs, *,
                k_exp=2, krylov_dim=6, observability='full', backbone_bt=True, dual_iters=1, frame_freq=None,
                t2_save=None, t1_save=None, t3_save=None, t2_guide=None, pathways=tuple(PATHWAYS), q_samples=24,
                t2_pilot_samples=4, t3_pilot_samples=2, sample_stride=1, t1_batch_size=16, basis='bargmann',
-               custom_metric=None, site_energy_shifts=None, return_info=False, checkpoint=None, checkpoint_stride=32):
+               custom_metric=None, site_energy_shifts=None, return_info=False, checkpoint=None, checkpoint_stride=32,
+               keep_prepared=False):
     """Compute the six signed pathways for one ordered quartet of projected dipoles.
 
     Full observability uses a forward pilot to guide the detection trajectory.
@@ -76,7 +77,8 @@ def solve_2des(hamiltonian, bath, dipoles, n1, n2, n3, step_fs, *,
         observability=observability, backbone_bt=backbone_bt, dual_iters=dual_iters,
         t2_save=t2_save, t1_save=t1_save, t3_save=t3_save, t2_guide=t2_guide, pathways=pathways, q_samples=q_samples,
         t2_pilot_samples=t2_pilot_samples, t3_pilot_samples=t3_pilot_samples, sample_stride=sample_stride,
-        t1_batch_size=t1_batch_size, checkpoint=checkpoint, checkpoint_stride=checkpoint_stride, return_info=return_info)
+        t1_batch_size=t1_batch_size, checkpoint=checkpoint, checkpoint_stride=checkpoint_stride,
+        keep_prepared=keep_prepared, return_info=return_info)
     result = (t1, t2, t3, channels['oriented'], frame)
     if return_info:
         return (*result, info[0][0] if info[0] else dict(passes=[], dual_iters=0, observability=observability,

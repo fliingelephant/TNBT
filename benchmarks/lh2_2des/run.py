@@ -121,6 +121,8 @@ def main():
     p.add_argument('--checkpoint', type=Path, help='Directory for resumable linear or third-order trajectories.')
     p.add_argument('--checkpoint-stride', type=int, default=32,
                    help='Commit every N linear propagation steps or observed third-order waits.')
+    p.add_argument('--keep-prepared', action='store_true',
+                   help='Retain prepared detector banks, pump frames, and training guides after 2DES completion.')
     p.add_argument('--out', type=Path, required=True,
                    help='Joint channels are written separately as <stem>-MA.npz, <stem>-AP.npz, and <stem>-CP.npz.')
     args = p.parse_args()
@@ -327,6 +329,8 @@ def main():
         return dict(info, frames=[info['frames'][i]])
 
     runtime = dict(checkpoint=args.checkpoint, checkpoint_stride=args.checkpoint_stride)
+    if args.mode == '2des' and args.keep_prepared:
+        runtime['keep_prepared'] = True
     ensemble_kw = {} if site_energy_shifts is None else dict(site_energy_shifts=site_energy_shifts)
     if args.mode == 'linear':
         with measure() as cost:

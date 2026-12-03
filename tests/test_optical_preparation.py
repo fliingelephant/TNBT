@@ -118,7 +118,7 @@ def test_resuming_training_uses_the_native_cursor_and_same_weighted_frames(
         with pytest.raises(ValueError, match='different optical'):
             response_2des(*args, checkpoint=tmp_path, **(opts | {'observability': 'trace_only'}))
         assert not mat.streams and target.exists()
-    resumed = response_2des(*args, checkpoint=tmp_path, checkpoint_stride=3, **opts)
+    resumed = response_2des(*args, checkpoint=tmp_path, checkpoint_stride=3, keep_prepared=True, **opts)
     assert (resume_stage, 4) in mat.streams
     assert not completed.intersection(name for name, _ in mat.streams)
     assert mat.fits == expected_fits
@@ -131,6 +131,12 @@ def test_resuming_training_uses_the_native_cursor_and_same_weighted_frames(
     with np.load(tmp_path/'source-0/training.npz', allow_pickle=False) as file:
         # Only each final fitted guide may add an array leaf to this manifest.
         assert len(file.files) <= 3
+    # Re-entering an already-complete source without keep_prepared clears disposable prepared files and replays.
+    replayed = response_2des(*args, checkpoint=tmp_path, checkpoint_stride=3, **opts)
+    assert not (tmp_path/'source-0/prepared').exists()
+    assert not (tmp_path/'source-0/training.npz').exists()
+    for path, value in reference[3]['ordered'].items():
+        np.testing.assert_array_equal(replayed[3]['ordered'][path], value)
 
 
 def test_frenkel_full_training_resume_preserves_a_guided_population_and_esa(tmp_path, monkeypatch):
@@ -331,3 +337,70 @@ def test_per_sector_rank_dispatch_and_origin_guide_coverage(tmp_path, monkeypatc
         np.testing.assert_array_equal(refined[path], base[path])
     with pytest.raises(ValueError, match='different optical'):
         solve_2des(h, b, mu, 2, 2, 2, 3., checkpoint=tmp_path, sector_ranks={(2, 1): (4, 4)}, **kw)
+
+
+def test_optical_memory_sizing_reader_bank_tiling_and_host_detectors(tmp_path):
+    import jax
+    from tnbt import FrenkelMaterial
+    from tnbt.optical import KET_UP
+    from tnbt.optical_memory import ReaderBank, pilot_batch_limit, tree_nbytes
+    from tnbt.tn import comb_multi as comb
+
+    h = np.array([[18., 71.], [71., -31.]])
+    b = dict(freq=[160., 280.], rate=[17., 30.], hr=[.13, .08], temp=[260., 260.])
+    shifts = np.array([[0., 0.], [25., -15.]])
+    mat = FrenkelMaterial(h, b, 2., degree=2, basis='bargmann', site_energy_shifts=shifts, k_exp=1)
+
+    seed = mat.boundary(0, adjoint=True)
+    raw_bytes = tree_nbytes(seed)
+    est_bytes = mat.state_bytes(seed, (8, 10))
+    assert est_bytes > 16 * raw_bytes
+    assert pilot_batch_limit(mat, seed, (8, 10), budget_bytes=est_bytes * 5) == 5
+
+    # Evolve 4 frames on a 2-draw ensemble and compare host-packed detectors vs JAX prepare_bra_batch.
+    det_seed = mat.apply(seed, KET_UP, np.array([0.8, -0.5]))
+    frames = mat.evolve(det_seed, [0, 1, 2, 3], (2, 2), adjoint=True)
+    host_frames = [jax.tree.map(np.asarray, frames[t]) for t in range(4)]
+    det_host = mat.detectors(host_frames)
+    det_jax = jax.vmap(lambda xs: comb.prepare_bra_batch(
+        xs, mat.prep['pair_mats'], mat.prep['log_scales']))(host_frames)
+    for a, b_arr in zip(jax.tree.leaves(det_host), jax.tree.leaves(det_jax), strict=True):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b_arr), atol=1e-14, rtol=0)
+
+    # Verify ReaderBank residency, host streaming, t3 tiling, and disk streaming match identically.
+    ket_states = [mat.apply(mat.boundary(0), KET_UP, np.array([0.6, 0.3])) for _ in range(3)]
+    ket_batched = mat.pack(ket_states)
+    unpacked_host = mat.unpack(jax.tree.map(np.asarray, ket_batched), 3)
+    for leaf in jax.tree.leaves(unpacked_host[0]):
+        assert leaf.flags['C_CONTIGUOUS'] and leaf.base is None
+    expected = np.asarray(mat.read(det_host, ket_batched, batched=True))[..., :2, :]
+
+    products = OpticalPreparation(tmp_path / 'prepared', 'test-key', mat, 2)
+    for cfg in (
+        dict(resident_budget_bytes=10**12, tile_budget_bytes=10**12, host_budget_bytes=10**12),
+        dict(resident_budget_bytes=1, tile_budget_bytes=10**12, host_budget_bytes=10**12),
+        dict(resident_budget_bytes=1, tile_budget_bytes=1, host_budget_bytes=10**12),
+        dict(resident_budget_bytes=1, tile_budget_bytes=1, host_budget_bytes=1),
+    ):
+        bank = ReaderBank(products, mat, on_gpu=True, **cfg)
+        bank.put((0, 0), det_host)
+        assert (0, 0) not in bank._store  # evicted from RAM on GPU when checkpointed
+        assert bank.exists((0, 0))
+        bank.prepare_production([(0, 0)])
+        got = np.asarray(jax.device_get(bank.read((0, 0), [('R1', ket_batched)], batched=True, width=2)['R1']))
+        np.testing.assert_allclose(got, expected, atol=1e-14, rtol=0)
+        bank.release()
+        assert not bank._sizes and not bank._verified
+
+    # Default keep_prepared=False clears prepared/ and training.npz after completion while preserving replay.
+    first, second = np.asarray([.7 + .4j]), np.asarray([.4 - .1j])
+    source = Pump(first, second, (Readout(first, second, np.ones((1, 2))),))
+    clean_dir = tmp_path / 'auto-clean'
+    opts = dict(pathways=('R1',), t1_save=[0, 2], t2_save=[0, 2], t3_save=[0, 2], t2_guide=[0, 2],
+                observability='full', dual_iters=1, q_samples=2, t2_pilot_samples=2, t3_pilot_samples=1,
+                t1_batch_size=2)
+    first_run = response_2des(ScalarMaterial(), [source], ('ordered',), 2, 2, 2, checkpoint=clean_dir, **opts)
+    assert not (clean_dir / 'source-0/prepared').exists()
+    assert not (clean_dir / 'source-0/training.npz').exists()
+    replay = response_2des(ScalarMaterial(), [source], ('ordered',), 2, 2, 2, checkpoint=clean_dir, **opts)
+    np.testing.assert_array_equal(replay[3]['ordered']['R1'], first_run[3]['ordered']['R1'])

@@ -267,13 +267,13 @@ def apply(roots, channel, cap, exact, *, back_bundle=None, arm_transfers=None):
     """Apply `U rho U†` via sequential ket `U` + bra `U*` and return Hermitian-packed `comb_1ex`."""
     ket_ops, bra_ops = channel
     n = len(roots)
-    # Keep intermediate rank feasible for the exact U† trace pullback (<= min(s, N-s) rows).
+    # Keep intermediate rank feasible for the exact U† trace pullback (<= min(s, N-s) rows),
+    # shared identically across SVD, trace-pinned, and TNBT tiers before final compression.
     cap_mid = max(cap + 2, n // 2) if n > 1 else cap
-    cap_bra = cap_mid if back_bundle is not None and n > 1 else cap
     mid = _apply_half(roots, ket_ops, cap_mid, bra_ops if exact is not None else None)
     one = jnp.ones((1, 1), dtype=next(iter(mid[0].values())).real.dtype)
     id_ops = ({(0, 0, 0, 0): one, (0, 3, 0, 3): one, (3, 3, 3, 3): one},) * n
-    out = _apply_half(mid, bra_ops, cap_bra, id_ops if exact is not None else None)
+    out = _apply_half(mid, bra_ops, cap_mid, id_ops if exact is not None else None)
     state = [_hermitianize_site(rt, s, n) for s, rt in enumerate(out)]
     for i in range(n - 1):
         state[i:i + 2] = ex.shift_right(*state[i:i + 2], exact=exact, prefix_sites=i + 1)

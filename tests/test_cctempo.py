@@ -152,14 +152,15 @@ def test_apply_pauli_maintains_canonical_left_gauge_and_symmetry():
     mpo = collective_channel.prepare(n, rate, dt, tol=1e-8)
     roots = comb_pauli.canonicalize(
         [jnp.asarray([1., 0., 0., 1.])[None, :, None, None]] * n, cap=6, exact='e0', arm_dims=(2,) * n)
-    # Check L->R prefix is strictly left-isometric on its active support (catching non-canonical apply_pauli).
-    carry = jnp.ones((1, 1, 1))
-    left_env = jnp.ones((1, 1))
-    for s in range(n - 1):
-        iso, carry = temporal_backbone._apply_fwd_site(roots[s], mpo[s], carry, 12, 'e0')
-        left_env = jnp.einsum('ac,apib,cpid->bd', left_env, iso, iso)
-        active = jnp.any(carry != 0, axis=(1, 2))
-        np.testing.assert_allclose(left_env, jnp.diag(active.astype(left_env.dtype)), atol=1e-12)
+    # Check L->R prefix is strictly left-isometric on its active support for both row-pinned and action-pinned cuts.
+    for exact_mode in ('e0', 'action'):
+        carry = jnp.ones((1, 1, 1))
+        left_env = jnp.ones((1, 1))
+        for s in range(n - 1):
+            iso, carry = temporal_backbone._apply_fwd_site(roots[s], mpo[s], carry, 12, exact_mode)
+            left_env = jnp.einsum('ac,apib,cpid->bd', left_env, iso, iso)
+            active = jnp.any(carry != 0, axis=(1, 2))
+            np.testing.assert_allclose(left_env, jnp.diag(active.astype(left_env.dtype)), atol=1e-12)
     # Check N=4 identical-dot evolution preserves symmetry, positivity, trace, and gamma consistency.
     spec = dict(freq=[40.], rate=[5.], hr=[.15], temp=[4.])
     trajs = {}
@@ -179,10 +180,152 @@ def test_apply_pauli_maintains_canonical_left_gauge_and_symmetry():
 def test_default_guide_lags_dense_early_and_full_horizon():
     from tnbt.cctempo import _default_guide_lags
     assert _default_guide_lags(0) == [0]
-    assert _default_guide_lags(9) == list(range(1, 10))
+    assert _default_guide_lags(9) == list(range(10))
     lags_124 = _default_guide_lags(124)
-    assert lags_124[:16] == list(range(1, 17))
+    assert lags_124[:17] == list(range(17))
     assert lags_124[-1] == 124
     assert lags_124 == sorted(set(lags_124))
     assert 20 <= len(lags_124) <= 28
+
+
+def test_action_pinned_pauli_cctempo_dicke_ordering_and_comb_trace():
+    """Action-pinned Pauli CCTEMPO achieves strict SVD -> trace-pinned -> TNBT ordering on N=4 Dicke."""
+    from benchmarks.qd_superradiance.models import exact_dicke_reference
+    from tnbt import solve_manybody
+    from tnbt.tn import comb_pauli
+
+    exp = CCTEMPO(Superradiance(4, 1. / 50000., gamma=1.0), None, step_fs=500., t_max_fs=20000., memory_lags=0)
+    guide = exp.observability(dual_arm_rank=4, dual_back_rank=8, bundle_rank=8, backbone_bundle_rank=12)
+    assert guide['lags'][0] == 0
+    errors = {}
+    for policy in ('none', 'trace_only', 'full'):
+        t, (tr, _, nex, _) = exp.evolve(arm_rank=1, back_rank=4, observability=policy,
+                                        guide=guide if policy == 'full' else None)
+        ref, _ = exact_dicke_reference(4, 50., t / 1000.)
+        errors[policy] = float(np.max(np.abs(nex - ref)))
+        if policy != 'none':
+            np.testing.assert_allclose(tr, 1.0, atol=5e-6)
+    assert errors['full'] < errors['trace_only'] < errors['none']
+    assert errors['trace_only'] < 0.008
+
+    # Tight channel tolerance verifies trace conservation to channel accuracy under action pinning.
+    tight = CCTEMPO(Superradiance(4, 1. / 50000., gamma=1.0, channel_tolerance=1e-12), None,
+                    step_fs=500., t_max_fs=5000., memory_lags=0)
+    _, (tr_tight, _, _, _) = tight.evolve(arm_rank=1, back_rank=4, observability='trace_only')
+    np.testing.assert_allclose(tr_tight, 1.0, atol=1e-11)
+
+    # N=4 QD Comb (TDVP) preserves trace to machine precision and matches Dicke ladder.
+    mpo_f = comb_pauli.build_superradiance_mpo(4, 1. / 50000., adjoint=False)
+    mpo_a = comb_pauli.build_superradiance_mpo(4, 1. / 50000., adjoint=True)
+    ts, (tr_c, _, nex_c, _), _ = solve_manybody(
+        mpo_f, mpo_a, comb_pauli.all_excited_roots(4), 5000., 500.,
+        observe=comb_pauli.observe_superradiance, back_rank=8, observability='trace_only',
+    )
+    ref_c, _ = exact_dicke_reference(4, 50., ts / 1000.)
+    np.testing.assert_allclose(tr_c, 1.0, atol=1e-13)
+    np.testing.assert_allclose(nex_c, ref_c, atol=5e-4)
+
+
+def test_common_intermediate_caps_and_arm_only_guide_safety(monkeypatch):
+    """All tiers share identical intermediate caps, and arm-only guides evolve safely."""
+    from tnbt.tn import exciton_channel, temporal_backbone
+
+    h = np.array([[0., 80., -15.], [80., 110., 45.], [-15., 45., 35.]])
+    rho0 = np.diag([1., 0., 0.])
+    spec = dict(freq=[43.], rate=[10.], hr=[.2], temp=[77.])
+    exp_1ex = CCTEMPO(SingleExcitation(h, rho0), spec, step_fs=8., t_max_fs=24., memory_lags=2)
+    guide_1ex = exp_1ex.observability(shadows=2, dual_arm_rank=3, dual_back_rank=3, bundle_rank=4, backbone_bundle_rank=4)
+
+    seen_1ex = {}
+    orig_half = exciton_channel._apply_half
+    for policy in ('none', 'trace_only', 'full'):
+        caps = []
+        monkeypatch.setattr(exciton_channel, '_apply_half',
+                            lambda roots, ops, cap, trace_ops: (caps.append(cap), orig_half(roots, ops, cap, trace_ops))[1])
+        exp_1ex.evolve(arm_rank=2, back_rank=2, observability=policy, guide=guide_1ex if policy == 'full' else None)
+        seen_1ex[policy] = caps
+    monkeypatch.setattr(exciton_channel, '_apply_half', orig_half)
+    assert seen_1ex['none'] == seen_1ex['trace_only'] == seen_1ex['full']
+
+    exp_qd = CCTEMPO(Superradiance(3, 1. / 50000., gamma=1.0), spec, step_fs=500., t_max_fs=1500., memory_lags=2)
+    guide_qd = exp_qd.observability(dual_arm_rank=3, dual_back_rank=4, bundle_rank=4, backbone_bundle_rank=4)
+    seen_qd = {}
+    orig_apply_pauli = temporal_backbone.apply_pauli
+    for policy in ('none', 'trace_only', 'full'):
+        caps = []
+        def record_pauli(roots, mpo, cap, exact, **kw):
+            caps.append(cap)
+            return orig_apply_pauli(roots, mpo, cap, exact, **kw)
+        monkeypatch.setattr(temporal_backbone, 'apply_pauli', record_pauli)
+        exp_qd.evolve(arm_rank=2, back_rank=3, observability=policy, guide=guide_qd if policy == 'full' else None)
+        seen_qd[policy] = caps
+    monkeypatch.setattr(temporal_backbone, 'apply_pauli', orig_apply_pauli)
+    assert seen_qd['none'] == seen_qd['trace_only'] == seen_qd['full']
+
+    # Arm-only guide (back_bundle=None, electronic_bundle=None) must not crash on either backbone.
+    arm_1ex = dict(guide_1ex, back_bundle=None, electronic_bundle=None)
+    _, rho_arm = exp_1ex.evolve(arm_rank=2, back_rank=2, observability='full', guide=arm_1ex)
+    assert np.isfinite(rho_arm).all()
+    np.testing.assert_allclose(np.trace(rho_arm, axis1=1, axis2=2), 1.0, atol=1e-12)
+
+    arm_qd = dict(guide_qd, back_bundle=None, electronic_bundle=None)
+    _, (tr_qd, pops_qd, _, _) = exp_qd.evolve(arm_rank=2, back_rank=3, observability='full', guide=arm_qd)
+    assert np.isfinite(pops_qd).all()
+    np.testing.assert_allclose(tr_qd, 1.0, atol=1e-5)
+
+    # Backbone-only guide (bundles=None, back_bundle & back_arm_bases valid) must work on both backbones.
+    back_1ex = dict(guide_1ex, bundles=None)
+    _, rho_back = exp_1ex.evolve(arm_rank=2, back_rank=2, observability='full', guide=back_1ex)
+    assert np.isfinite(rho_back).all()
+    np.testing.assert_allclose(np.trace(rho_back, axis1=1, axis2=2), 1.0, atol=1e-12)
+
+    back_qd = dict(guide_qd, bundles=None)
+    _, (tr_bqd, pops_bqd, _, _) = exp_qd.evolve(arm_rank=2, back_rank=3, observability='full', guide=back_qd)
+    assert np.isfinite(pops_bqd).all()
+    np.testing.assert_allclose(tr_bqd, 1.0, atol=1e-5)
+
+
+def test_prefix_only_guide_matches_full_memory_fit_and_covers_lag_zero(monkeypatch):
+    """Short-horizon guides fit only their supported prefix and match full-memory fitting to machine precision."""
+    from tnbt.tn import comb
+
+    h = np.array([[0., 80., -15.], [80., 110., 45.], [-15., 45., 35.]])
+    rho0 = np.diag([1., 0., 0.])
+    spec = dict(freq=[43., 160.], rate=[10., 25.], hr=[.25, .12], temp=[77., 77.])
+    exp = CCTEMPO(SingleExcitation(h, rho0), spec, step_fs=8., t_max_fs=80., memory_lags=9)
+    lags = [0, 1, 2, 3]
+
+    orig_fit = comb.fit_samples
+    fitted_lengths = []
+    def record_fit(samples, *args, **kwargs):
+        materialized = list(samples)
+        fitted_lengths.append(len(materialized[0][0][1][0]))
+        return orig_fit(iter(materialized), *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(comb, 'fit_samples', record_fit)
+        g_short = exp.observability(shadows=2, seed=0, guide_lags=lags, dual_arm_rank=4,
+                                    dual_back_rank=3, bundle_rank=6, backbone_bundle_rank=6)
+    assert fitted_lengths == [3, 4]
+    assert g_short['lags'][0] == 0
+    assert all(len(core) == exp.memory and len(head) == exp.memory for core, head in g_short['bundles'])
+    assert all(len(core) == exp.memory for core in g_short['electronic_arm_bases'])
+
+    vac = temporal.initial_tooth(exp.memory, 4, adjoint=True)
+    def full_memory_fit(samples, *args, **kwargs):
+        padded = []
+        for (roots, chains), grams, w in samples:
+            d = len(chains[0])
+            full_chains = [jnp.concatenate((c, vac[d:])) if d < exp.memory else c for c in chains]
+            padded.append(((roots, full_chains), grams, w))
+        return orig_fit(iter(padded), *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(comb, 'fit_samples', full_memory_fit)
+        g_full = exp.observability(shadows=2, seed=0, guide_lags=lags, dual_arm_rank=4,
+                                   dual_back_rank=3, bundle_rank=6, backbone_bundle_rank=6)
+
+    _, rho_short = exp.evolve(arm_rank=3, back_rank=3, observability='full', guide=g_short)
+    _, rho_full = exp.evolve(arm_rank=3, back_rank=3, observability='full', guide=g_full)
+    np.testing.assert_allclose(rho_short, rho_full, atol=1e-14, rtol=0)
 

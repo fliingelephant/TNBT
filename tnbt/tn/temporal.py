@@ -123,7 +123,7 @@ def advance(centers, tooth, maps, *, charges, rank, pin_trace=False, adjoint=Fal
     """
     length, storage, _, _ = tooth.shape
     if length != len(maps.gates) or (guide is not None and
-                                     (len(guide[0]) != length or len(guide[1]) != length)):
+                                     (len(guide[0]) != length or (guide[1] is not None and len(guide[1]) != length))):
         raise ValueError('The temporal maps and guide must cover every active memory lag.')
     fields = range(len(charges))
     factors = tuple(maps.self_factor[q] for q in charges)
@@ -197,7 +197,7 @@ def advance(centers, tooth, maps, *, charges, rank, pin_trace=False, adjoint=Fal
     def split(branches, overlap, trace_alive, basis, weight_head):
         right = branches[0].shape[-1]
         reading = None if basis is None else bt.contract('lpk,kr->lpr', basis, overlap)
-        weight = None if reading is None else weight_head @ reading.reshape(reading.shape[0], -1)
+        weight = None if (reading is None or weight_head is None) else weight_head @ reading.reshape(reading.shape[0], -1)
         matrix, unpack = arm._branch_matrix(branches, charges, hermitian)
         if pin_trace:
             # Every retained suffix trace is collinear with e₀. Preserve its

@@ -5,6 +5,7 @@ future influence factors per site. All ranks below include the protected
 direction. A single-excitation backbone applies its cap per charge sector.
 """
 from dataclasses import dataclass
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -33,12 +34,10 @@ class Superradiance:
 
 
 def _default_guide_lags(horizon, *, dense_early=16):
-    """Dense positive early lags 1..dense_early plus a geometric tail reaching horizon."""
-    if horizon <= 0:
-        return [0]
+    """Dense early lags 0..dense_early plus a geometric tail reaching horizon."""
     if horizon <= dense_early:
-        return list(range(1, horizon + 1))
-    lags = list(range(1, dense_early + 1))
+        return list(range(max(0, horizon) + 1))
+    lags = list(range(dense_early + 1))
     p = dense_early
     while p < horizon:
         step = p // 4 if p == dense_early else p // 2
@@ -50,6 +49,15 @@ def _default_guide_lags(horizon, *, dense_early=16):
     if lags[-1] != horizon:
         lags.append(horizon)
     return lags
+
+
+@partial(jax.jit, static_argnames=('depth',))
+def _trim_e0_tail(chain, depth):
+    """Contract an analytically pure-e₀ dual suffix into the tip of its active prefix."""
+    edge = jnp.eye(1, chain.shape[-1], dtype=chain.dtype)[0]
+    tip, _ = jax.lax.scan(lambda v, c: (c[:, 0, :] @ v, None), edge, chain[depth:], reverse=True)
+    last = jnp.zeros_like(chain[depth - 1]).at[:, :, 0].set(chain[depth - 1] @ tip)
+    return chain[:depth].at[-1].set(last)
 
 
 def _advance_site(root, tooth, maps, guide, remaining, *, single, cap, pinned, adjoint, alpha=1.0):
@@ -140,8 +148,7 @@ class CCTEMPO:
             return exciton_channel.apply(roots, channel[0 if half else 1], rank, exact,
                                          back_bundle=back_bundle, arm_transfers=transfers)
         if not half:
-            first_cap = 2 * rank if back_bundle is not None else rank
-            roots = temporal_backbone.apply_pauli(roots, channel, first_cap, exact)
+            roots = temporal_backbone.apply_pauli(roots, channel, rank, exact)
         return temporal_backbone.apply_pauli(roots, channel, rank, exact,
                                              back_bundle=back_bundle, arm_transfers=transfers)
 
@@ -149,11 +156,15 @@ class CCTEMPO:
         if not self.has_bath:
             return roots, teeth, None
         roots, teeth = list(roots), list(teeth)
+        bundles = guide.get('bundles') if guide is not None else None
+        back_bundle = guide.get('back_bundle') if guide is not None else None
+        back_arm_bases = guide.get('back_arm_bases') if guide is not None else None
+        has_arm_bases = bool(self.memory) and (bundles is not None or back_arm_bases is not None)
         transfers = []
         advance = _advance_site if self.single else _advance_pauli_site
         alpha = 1.0 if (self.single or adjoint) else self.gamma
         for s in range(self.n):
-            arm_guide = guide['bundles'][s] if guide is not None and self.memory else None
+            arm_guide = (bundles[s] if bundles is not None else (back_arm_bases[s], None)) if has_arm_bases else None
             roots[s], teeth[s], overlap = advance(
                 roots[s], teeth[s], maps[s], arm_guide, remaining, single=self.single,
                 cap=arm_cap, pinned=exact is not None, adjoint=adjoint, alpha=alpha)
@@ -168,8 +179,8 @@ class CCTEMPO:
         right = {3: edge} if self.single else edge
         for s in range(self.n - 1, 0, -1):
             weight = None
-            if guide is not None:
-                bases, heads = guide['back_bundle']
+            if back_bundle is not None:
+                bases, heads = back_bundle
                 prepare = comb_1ex.backbone_step_prep if self.single else comb_pauli._backbone_step_prep
                 reading, weight = prepare(bases[s], heads[s], transfers[s] if self.memory else edge, right)
             if self.single:
@@ -178,10 +189,10 @@ class CCTEMPO:
             else:
                 bond, roots[s] = comb_pauli.split_left(roots[s], cap=back_cap, exact=exact, weight=weight)
             roots[s - 1] = backend.absorb_right(roots[s - 1], bond)
-            if guide is not None:
+            if back_bundle is not None:
                 carry = comb_1ex.backbone_carry if self.single else comb_pauli._backbone_carry
                 right = carry(reading, roots[s])
-        return roots, teeth, transfers if guide is not None and self.memory else None
+        return roots, teeth, transfers if has_arm_bases else None
 
     def observability(self, *, observables=None, shadows=2, seed=0, max_lags=None,
                       guide_lags=None, dual_arm_rank=None, dual_back_rank=None,
@@ -228,20 +239,44 @@ class CCTEMPO:
         if not targets:
             raise ValueError('At least one nonzero observable is required.')
         arm_cap = dual_arm_rank if self.memory else 1
-        vacuum = temporal.initial_tooth(self.memory, arm_cap, adjoint=True)
-        depths = [min(self.memory, 1 << k.bit_length()) for k in range(horizon + 1)]
+        max_lag = lags[-1]
+        post_depth = min(self.memory, max(1, max_lag)) if self.memory else 0
+        elec_depth = min(self.memory, max_lag + 1) if self.memory else 0
+        depths = [min(self.memory, 1 << k.bit_length()) for k in range(max_lag + 1)]
+        vacuum = temporal.initial_tooth(max(post_depth, elec_depth, *depths), arm_cap, adjoint=True)
         prefix_maps = {d: tuple(m._replace(gates=m.gates[:d]) for m in self.maps) for d in set(depths)}
         electronic_samples = []
         backend = comb_1ex if self.single else comb_pauli
         dual_exact = 'e0'
 
-        def sampled_state(roots, teeth):
-            # The adjoint has product e₀ support beyond its reached lag. Every sample
-            # is fitted in the same forward coordinate space, including its suffix.
+        def sampled_state(roots, teeth, target_depth):
+            # Beyond its active lag, the adjoint tooth is exact product e₀.
+            # Fit only the analytically supported prefix, then restore the rank-1 e₀ suffix.
             depth = len(teeth[0])
-            complete = ([jnp.concatenate((a, vacuum[depth:])) for a in teeth]
-                        if depth < self.memory else teeth)
-            return backend.strip_global_identity(roots, complete, [None] * self.n), complete
+            if depth < target_depth:
+                tail = vacuum[depth:target_depth]
+                trimmed = [jnp.concatenate((a, tail)) for a in teeth]
+            elif depth > target_depth:
+                trimmed = [_trim_e0_tail(a, target_depth) for a in teeth]
+            else:
+                trimmed = teeth
+            return backend.strip_global_identity(roots, trimmed, [None] * self.n), trimmed
+
+        def extend_fit(fit):
+            if not self.memory:
+                return fit
+            def pad_e0(arr):
+                if arr is None or len(arr) >= self.memory:
+                    return arr
+                tail = jnp.zeros((self.memory - len(arr), *arr.shape[1:]), arr.dtype)
+                return jnp.concatenate((arr, tail.at[(slice(None),) + (0,) * (arr.ndim - 1)].set(1)))
+            if fit['bundles'] is not None:
+                fit['bundles'] = [None if b is None else (pad_e0(b[0]), pad_e0(b[1])) for b in fit['bundles']]
+                if fit['back_arm_bases'] is not None:
+                    fit['back_arm_bases'] = [None if b is None else b[0] for b in fit['bundles']]
+            elif fit['back_arm_bases'] is not None:
+                fit['back_arm_bases'] = [pad_e0(core) for core in fit['back_arm_bases']]
+            return fit
 
         def snapshots():
             for target in targets:
@@ -249,12 +284,12 @@ class CCTEMPO:
                 teeth = [vacuum[:0]] * self.n
                 # A physical output ends with a half electronic step after the stored bath state.
                 roots = self._electronic(roots, True, True, dual_back_rank, dual_exact)
-                for lag in range(horizon + 1):
+                for lag in range(max_lag + 1):
                     if lag in measure:
-                        measured, complete = sampled_state(roots, teeth)
+                        measured, complete = sampled_state(roots, teeth, post_depth)
                         grams = backend.root_grams(measured, arm_cap)
                         yield (measured, complete), grams if self.single else grams[0], measure[lag]
-                    if lag < horizon or (self.has_bath and self.n > 1):
+                    if lag < max_lag or (self.has_bath and self.n > 1):
                         depth = depths[lag]
                         if depth > len(teeth[0]):
                             tail = vacuum[len(teeth[0]):depth]
@@ -264,20 +299,20 @@ class CCTEMPO:
                         if lag in measure and self.has_bath and self.n > 1:
                             # Immediately after the forward electronic operator the future
                             # covector is B†O. Reuse this actual stage of the dual trajectory.
-                            measured, complete = sampled_state(roots, teeth)
+                            measured, complete = sampled_state(roots, teeth, elec_depth)
                             grams = backend.root_grams(measured, arm_cap)
                             electronic_samples.append(((measured, complete),
                                                        grams if self.single else grams[0], measure[lag]))
-                    if lag < horizon:
+                    if lag < max_lag:
                         roots = self._electronic(roots, False, True, dual_back_rank, dual_exact)
 
-        guide = comb.fit_samples(snapshots(), self.n, bundle_rank, fit_back, arm_bt=bool(self.memory),
-                                 backbone_bt=self.n > 1, seed=seed)
+        guide = extend_fit(comb.fit_samples(snapshots(), self.n, bundle_rank, fit_back, arm_bt=bool(self.memory),
+                                            backbone_bt=self.n > 1, seed=seed))
         # The temporal marginals of B†O and O differ: the bath acts jointly on
         # the temporal and electronic legs. Each electronic measurement must
         # be projected through the temporal basis learned at its own stage.
-        electronic = (comb.fit_samples(iter(electronic_samples), self.n, bundle_rank, fit_back,
-                                       arm_bt=False, backbone_bt=True, seed=seed)
+        electronic = (extend_fit(comb.fit_samples(iter(electronic_samples), self.n, bundle_rank, fit_back,
+                                                  arm_bt=False, backbone_bt=True, seed=seed))
                       if electronic_samples else guide)
         guide['electronic_bundle'] = electronic['back_bundle']
         guide['electronic_arm_bases'] = electronic['back_arm_bases']
@@ -289,6 +324,8 @@ class CCTEMPO:
     def evolve(self, *, arm_rank, back_rank, observability='none', guide=None, dt_out_fs=None, emit=None):
         """Evolve at the integration step and read the reduced state on positive multiples of it."""
         exact = exact_constraint(observability)
+        if exact is not None and not self.single:
+            exact = 'action'
         if (guide is not None) != (observability == 'full'):
             raise ValueError('A full TNBT run requires its fitted guide.')
         if guide is not None and guide['frame'] is not self._guide_frame:
@@ -302,7 +339,7 @@ class CCTEMPO:
         arm_rank = arm_rank if self.memory else 1
         roots = self._roots(self.initial, arm_rank, back_rank, exact)
         teeth = [temporal.initial_tooth(self.memory, arm_rank)] * self.n
-        electronic_bundle = guide['electronic_bundle'] if guide is not None else None
+        electronic_bundle = guide.get('electronic_bundle') if guide is not None else None
         electronic_guide = (dict(back_bundle=electronic_bundle, back_arm_bases=guide['electronic_arm_bases'])
                             if electronic_bundle is not None else None)
         maps, active_guide = self.maps, guide
@@ -317,9 +354,13 @@ class CCTEMPO:
                     teeth = [temporal.restrict_future(a, depth) for a in teeth]
                     maps = tuple(m._replace(gates=m.gates[:depth]) for m in self.maps)
                     if guide is not None:
-                        bundles = [(temporal.restrict_future(b, depth, guide=True), h[:depth])
-                                   for b, h in guide['bundles']]
-                        active_guide = dict(guide, bundles=bundles)
+                        bundles = ([(temporal.restrict_future(b, depth, guide=True), h[:depth])
+                                    for b, h in guide['bundles']]
+                                   if guide.get('bundles') is not None else None)
+                        back_arm_bases = ([temporal.restrict_future(b, depth, guide=True)
+                                           for b in guide['back_arm_bases']]
+                                          if guide.get('back_arm_bases') is not None else None)
+                        active_guide = dict(guide, bundles=bundles, back_arm_bases=back_arm_bases)
                         if electronic_bundle is not None:
                             electronic_guide = dict(back_bundle=electronic_bundle, back_arm_bases=[
                                 temporal.restrict_future(b, depth, guide=True) for b in guide['electronic_arm_bases']])

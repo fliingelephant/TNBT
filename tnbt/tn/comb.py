@@ -11,6 +11,7 @@ import numpy as np
 
 from tnbt import bt
 from tnbt.basis import LocalMetric, normalized_maps
+from tnbt.optical_memory import balanced_ranges
 from tnbt.tn import arm
 
 
@@ -503,13 +504,11 @@ def _fit_gaussian_arms_gpu(arms, grams, arm_rank, *, metrics, primal, seed):
         per_site_bytes = length * terms * width * dim * width * np.dtype(dtype).itemsize
         budget = 600_000_000 if isinstance(sample_0, jax.core.Tracer) else 2_000_000_000
         max_sites = max(1, int(budget // max(1, per_site_bytes)))
-        n_chunks = (len(site_ids) + max_sites - 1) // max_sites
-        step = (len(site_ids) + n_chunks - 1) // n_chunks
         sketch_w = bt._sketch_width(terms * width, dim * arm_rank, arm_rank, None)
         exact = not sketch_w
         has_metric = mkey is not None
-        for start in range(0, len(site_ids), step):
-            chunk = site_ids[start:start + step]
+        for start, stop in balanced_ranges(len(site_ids), max_sites):
+            chunk = site_ids[start:stop]
             if len(chunk) == 1:
                 i = chunk[0]
                 tensors, heads, overlap = compress_gaussian_arm(

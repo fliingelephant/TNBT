@@ -1,13 +1,14 @@
 """Hard-core Frenkel material operations for optical response experiments."""
 from copy import copy, deepcopy
 from functools import cached_property, lru_cache
+import math
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from tnbt.observability import exact_constraint, provenance
-from tnbt.optical_memory import tree_nbytes
+from tnbt.optical_memory import balanced_ranges, tree_nbytes
 from tnbt.tn import comb as comb_base, comb_multi as comb
 
 
@@ -62,6 +63,7 @@ class FrenkelMaterial:
         return material
 
     restore_array = staticmethod(jax.device_put)
+    supports_cursor_steps = True
 
     def _draws(self, fn, *args, axes=0):
         return jax.vmap(fn, in_axes=axes, axis_name='draw')(*args) if self.ensemble_shape else fn(*args)
@@ -155,13 +157,14 @@ class FrenkelMaterial:
         return {step: frame for step, frame, _ in self.stream(
             state, steps, ranks, adjoint=adjoint, guide=guide, batched=batched)}
 
-    def stream(self, state, steps, ranks, *, adjoint=False, guide=None, batched=False, resume=None):
+    def stream(self, state, steps, ranks, *, adjoint=False, guide=None, batched=False, resume=None, cursor_steps=()):
         steps = tuple(steps)
-        return comb.stream_state(*state, self.prep, max(steps), self.step_fs, save_steps=steps,
-            arm_rank=ranks[0], back_rank=ranks[1], k_exp=self.options['k_exp'], krylov_dim=self.options['krylov_dim'],
-            adjoint=adjoint, fut=guide, exact=self.exact, batched=batched,
-            ensemble=bool(self.ensemble_shape),
-            canonical_arms=True, resume=resume)
+        cursors = tuple(cursor_steps)
+        horizon = max((*steps, *cursors))
+        return comb.stream_state(*state, self.prep, horizon, self.step_fs, save_steps=steps,
+            cursor_steps=cursors, arm_rank=ranks[0], back_rank=ranks[1], k_exp=self.options['k_exp'],
+            krylov_dim=self.options['krylov_dim'], adjoint=adjoint, fut=guide, exact=self.exact,
+            batched=batched, ensemble=bool(self.ensemble_shape), canonical_arms=True, resume=resume)
 
     def ground(self, state, step, *, adjoint=False, orthogonalize=False):
         roots, initial = state
@@ -228,11 +231,8 @@ class FrenkelMaterial:
         if n_draws <= max_chunk:
             return comb_base.to_host(self._draws(fn, jax.device_put(states)))
         gpu = jax.devices()[0]
-        n_chunks = (n_draws + max_chunk - 1) // max_chunk
-        step = (n_draws + n_chunks - 1) // n_chunks
         out = None
-        for start in range(0, n_draws, step):
-            stop = min(n_draws, start + step)
+        for start, stop in balanced_ranges(n_draws, max_chunk):
             chunk = jax.tree.map(lambda x: jax.device_put(x[start:stop], gpu), states)
             part = comb_base.to_host(jax.vmap(fn, in_axes=0, axis_name='draw')(chunk))
             del chunk
@@ -248,8 +248,11 @@ class FrenkelMaterial:
         return out
 
     def read(self, detectors, state, *, batched=False):
-        return self._draws(lambda b, x: comb.detector_inner(b, *x, batched=batched), detectors, state)
+        n_draws = math.prod(self.ensemble_shape)
+        return self._draws(
+            lambda b, x: comb.detector_inner(b, *x, batched=batched, ensemble_size=n_draws), detectors, state)
 
     def inner(self, detector, state):
+        n_draws = math.prod(self.ensemble_shape)
         return self._draws(lambda b, x: comb.comb_inner(
-            *b, *x, self.prep['pair_mats'], self.prep['log_scales']), detector, state)
+            *b, *x, self.prep['pair_mats'], self.prep['log_scales'], ensemble_size=n_draws), detector, state)

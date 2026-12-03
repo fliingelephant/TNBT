@@ -282,7 +282,8 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 if host else material.ground(s.state, t, adjoint=adjoint, orthogonalize=True)
                 for s in samples], stage_host=host) for t in times}
         else:
-            max_batch = pilot_batch_limit(material, samples[0].state, sector_rank) if on_gpu and len(samples) > 1 else len(samples)
+            max_batch = (pilot_batch_limit(material, [s.state for s in samples], sector_rank)
+                         if on_gpu and len(samples) > 1 else len(samples))
             if len(samples) > max_batch:
                 # Include n_chunks in the checkpoint tag so lane membership stays fixed across restarts.
                 n_chunks = (len(samples) + max_batch - 1) // max_batch
@@ -325,9 +326,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
 
             # Resume probes with an existing per-probe cursor (e.g. 18e58d7 checkpoints)
             # individually; batch remaining missing probes together.
-            resumed = [j for j in missing
-                       if prep.directory is not None
-                       and (prep.directory / f'{prefix}-{j}-{sector}' / 'cursor.npz').exists()]
+            resumed = [j for j in missing if prep.has_cursor(f'{prefix}-{j}-{sector}')]
             batched_missing = [j for j in missing if j not in resumed]
 
             def commit_probe(j, probe_frames):
@@ -462,46 +461,55 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                                for t, w in detect_times.items()]
                     if another_forward:
                         det_samples[s].extend(samples)
+                    thinned = _thin(samples, t2_pilot_samples)
                     for f_idx, paths in enumerate(families):
                         for pulse in dict.fromkeys(p.probe for p in paths if p.detector == s):
-                            seeds = [x._replace(state=_to_host(material.apply(x.state, pulse, readout.third, adjoint=True)))
-                                     for x in samples]
-                            wait_seeds[j, s, f_idx, pulse] = _thin(seeds, t2_pilot_samples)
+                            wait_seeds[j, s, f_idx, pulse] = [
+                                x._replace(state=_to_host(material.apply(x.state, pulse, readout.third, adjoint=True)))
+                                for x in thinned
+                            ]
                 del frames_by_probe
 
-            # Group non-ground (1,1) adjoint wait seeds by (sector, family, pulse) across readouts
-            # so every batched trajectory shares identical initial charge/bond shapes; reuse any
-            # pre-existing per-probe 18e58d7 checkpoint cursor individually.
-            pop_groups, pop_slices, pop_single = {}, {}, {}
+            # Merge all non-ground (1,1) adjoint wait seeds across sectors and readouts into one
+            # batched wait call; preserve resume for any existing per-probe or per-sector cursors.
+            pop_batches, pop_merged, pop_slices, merged_tags = {}, [], {}, []
             for j in range(len(readouts)):
                 for s in sectors:
                     for f_idx, paths in enumerate(families):
                         if paths and not paths[0].ground_wait:
                             for pulse in dict.fromkeys(p.probe for p in paths if p.detector == s):
                                 key_w = (j, s, f_idx, pulse)
-                                legacy = f'{name}/wait-{j}-{s}-population-{pulse.side}-{int(pulse.raise_excitation)}'
-                                if prep.directory is not None and (prep.directory / legacy / 'cursor.npz').exists():
-                                    pop_single[key_w] = (legacy, wait_seeds.pop(key_w))
-                                else:
-                                    gkey = (s, f_idx, pulse)
-                                    grp = pop_groups.setdefault(gkey, [])
+                                probe_tag = f'{name}/wait-{j}-{s}-population-{pulse.side}-{int(pulse.raise_excitation)}'
+                                sector_tag = f'{name}/wait-{s}-population-{pulse.side}-{int(pulse.raise_excitation)}'
+                                if prep.has_cursor(probe_tag):
+                                    seeds = wait_seeds.pop(key_w)
+                                    pop_batches[probe_tag] = seeds
+                                    pop_slices[key_w] = (probe_tag, 0, len(seeds))
+                                elif prep.has_cursor(sector_tag):
+                                    grp = pop_batches.setdefault(sector_tag, [])
                                     start_i = len(grp)
                                     grp.extend(wait_seeds.pop(key_w))
-                                    pop_slices[key_w] = (gkey, start_i, len(grp))
+                                    pop_slices[key_w] = (sector_tag, start_i, len(grp))
+                                else:
+                                    start_i = len(pop_merged)
+                                    pop_merged.extend(wait_seeds.pop(key_w))
+                                    pop_slices[key_w] = ('merged', start_i, len(pop_merged))
+                                    tag = f'{s}_{pulse.side[0]}{int(pulse.raise_excitation)}'
+                                    if tag not in merged_tags:
+                                        merged_tags.append(tag)
+            if pop_merged:
+                merged_tag = f'{name}/wait-population-{"_".join(merged_tags)}-{len(pop_merged)}'
+                pop_batches[merged_tag] = pop_merged
+                pop_slices = {k: (merged_tag if g == 'merged' else g, lo, hi)
+                              for k, (g, lo, hi) in pop_slices.items()}
+                pop_merged = []
             pop_frames = {}
-            if pop_single or pop_groups:
+            if pop_batches:
                 pop_times = sorted(wait_times.keys() | wait_interior.keys())
-                for key_w, (legacy, seeds) in pop_single.items():
-                    pop_frames[key_w] = pilot_frames(
-                        prep, legacy, seeds, pop_times, 1, previous.get('wait'), pilots[1, 1],
+                for tag in list(pop_batches):
+                    pop_frames[tag] = pilot_frames(
+                        prep, tag, pop_batches.pop(tag), pop_times, 1, previous.get('wait'), pilots[1, 1],
                         adjoint=True, stage_host=True)
-                pop_single.clear()
-                for (s, f_idx, pulse), grp in pop_groups.items():
-                    tag = f'{name}/wait-{s}-population-{pulse.side}-{int(pulse.raise_excitation)}'
-                    pop_frames[s, f_idx, pulse] = pilot_frames(
-                        prep, tag, grp, pop_times, 1, previous.get('wait'), pilots[1, 1],
-                        adjoint=True, stage_host=True)
-                pop_groups.clear()
 
             q2, pump_suffixes = [], []
             for j in range(len(readouts)):
@@ -515,8 +523,6 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                                 suffix = pilot_frames(prep, suffix_name, wait_seeds.pop(key_w), wait_times.keys(), 1,
                                                       previous.get('wait'), pilots[1, 1],
                                                       adjoint=True, ground=True, stage_host=True)
-                            elif key_w in pop_frames:
-                                suffix = pop_frames[key_w]
                             else:
                                 gkey, lo, hi = pop_slices[key_w]
                                 suffix = {t: xs[lo:hi] for t, xs in pop_frames[gkey].items()}
@@ -545,7 +551,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                     if not subset:
                         continue
                     legacy = f'{name}/pump-{j}'
-                    if prep.directory is not None and (prep.directory / legacy / 'cursor.npz').exists():
+                    if prep.has_cursor(legacy):
                         pump_single[j] = pilot_frames(prep, legacy, subset, pump_interior, 0,
                                                       previous.get('pump'), pilots[1, 0], adjoint=True, stage_host=True)
                     else:

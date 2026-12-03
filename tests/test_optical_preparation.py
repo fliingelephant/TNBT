@@ -73,6 +73,19 @@ class ScalarMaterial:
         return np.asarray(state)[..., None]*detectors.conj()
 
 
+def _track_stages(monkeypatch, mat):
+    prep_evolve = OpticalPreparation.evolve
+
+    def record(prep, name, *args, **kwargs):
+        mat.stage = name
+        try:
+            return prep_evolve(prep, name, *args, **kwargs)
+        finally:
+            mat.stage = None
+
+    monkeypatch.setattr(OpticalPreparation, 'evolve', record)
+
+
 @pytest.mark.parametrize(('mode', 'stage', 'resume_stage'), [
     ('full', 'preparation/pass-0/wait-population', 'pass-0/wait-population'),
     ('full', 'preparation/pass-1/detector-0_1-1', 'pass-1/detector-0_1-1'),
@@ -82,14 +95,7 @@ class ScalarMaterial:
 def test_resuming_training_uses_the_native_cursor_and_same_weighted_frames(
         tmp_path, monkeypatch, mode, stage, resume_stage):
     mat = ScalarMaterial()
-    prep_evolve = OpticalPreparation.evolve
-    def record(prep, name, *args, **kwargs):
-        mat.stage = name
-        try:
-            return prep_evolve(prep, name, *args, **kwargs)
-        finally:
-            mat.stage = None
-    monkeypatch.setattr(OpticalPreparation, 'evolve', record)
+    _track_stages(monkeypatch, mat)
     first, second = np.asarray([.7+.4j]), np.asarray([.4-.1j])
     source = Pump(first, second, (Readout(first, second, np.ones((1, 2))),
                                   Readout(second, first, np.array([[.4, -.6]]))))
@@ -171,16 +177,7 @@ def test_resuming_partial_18e58d7_per_probe_detectors_reuses_saved_probes(tmp_pa
     (including any open per-probe cursor) finish cleanly.
     """
     mat = ScalarMaterial()
-    prep_evolve = OpticalPreparation.evolve
-
-    def record(prep, name, *args, **kwargs):
-        mat.stage = name
-        try:
-            return prep_evolve(prep, name, *args, **kwargs)
-        finally:
-            mat.stage = None
-
-    monkeypatch.setattr(OpticalPreparation, 'evolve', record)
+    _track_stages(monkeypatch, mat)
     first, second = np.asarray([.7+.4j]), np.asarray([.4-.1j])
     source = Pump(first, second, (Readout(first, second, np.ones((1, 2))),
                                   Readout(second, first, np.array([[.4, -.6]]))))
@@ -285,16 +282,8 @@ def test_per_sector_rank_dispatch_and_origin_guide_coverage(tmp_path, monkeypatc
     def record_stream(self, state, steps, ranks, **kw):
         recorded.append((self.stage, ranks, kw.get('adjoint', False)))
         return orig_stream(self, state, steps, ranks, **kw)
-    prep_evolve = OpticalPreparation.evolve
-    def tag_stage(prep, name, *args, **kwargs):
-        mat.stage = name
-        try:
-            return prep_evolve(prep, name, *args, **kwargs)
-        finally:
-            mat.stage = None
-
     monkeypatch.setattr(ScalarMaterial, 'stream', record_stream)
-    monkeypatch.setattr(OpticalPreparation, 'evolve', tag_stage)
+    _track_stages(monkeypatch, mat)
     first, second = np.asarray([.7 + .4j]), np.asarray([.4 - .1j])
     source = Pump(first, second, (Readout(first, second, np.ones((1, 2))),))
     sector_ranks = {(2, 1): (5, 7)}
@@ -355,7 +344,7 @@ def test_optical_memory_sizing_reader_bank_tiling_and_host_detectors(tmp_path):
     raw_bytes = tree_nbytes(seed)
     est_bytes = mat.state_bytes(seed, (8, 10))
     assert est_bytes > 16 * raw_bytes
-    assert pilot_batch_limit(mat, seed, (8, 10), budget_bytes=est_bytes * 5) == 5
+    assert pilot_batch_limit(mat, [seed], (8, 10), budget_bytes=est_bytes * 5) == 5
 
     # Evolve 4 frames on a 2-draw ensemble and compare host-packed detectors vs JAX prepare_bra_batch.
     det_seed = mat.apply(seed, KET_UP, np.array([0.8, -0.5]))
@@ -404,3 +393,92 @@ def test_optical_memory_sizing_reader_bank_tiling_and_host_detectors(tmp_path):
     assert not (clean_dir / 'source-0/training.npz').exists()
     replay = response_2des(ScalarMaterial(), [source], ('ordered',), 2, 2, 2, checkpoint=clean_dir, **opts)
     np.testing.assert_array_equal(replay[3]['ordered']['R1'], first_run[3]['ordered']['R1'])
+
+
+def test_step3_thin_before_kick_merged_pass1_wait_cursor_skip_batched_inner_and_real_mpo(tmp_path, monkeypatch):
+    import jax
+    from tnbt import FrenkelMaterial
+    from tnbt.optical import KET_UP
+    from tnbt.tn import comb_multi as comb
+
+    # 1. _thin runs BEFORE third-pulse kick and pass-1 (1,1) waits merge across sectors (1,0) and (2,1).
+    mat = ScalarMaterial()
+    adjoint_kicks = 0
+    orig_apply = ScalarMaterial.apply
+    def count_apply(self, state, operator, dipole, *, adjoint=False):
+        nonlocal adjoint_kicks
+        if adjoint:
+            adjoint_kicks += 1
+        return orig_apply(self, state, operator, dipole, adjoint=adjoint)
+    monkeypatch.setattr(ScalarMaterial, 'apply', count_apply)
+    _track_stages(monkeypatch, mat)
+    first, second = np.asarray([.7 + .4j]), np.asarray([.4 - .1j])
+    source = Pump(first, second, (Readout(first, second, np.ones((1, 2))),
+                                  Readout(second, first, np.array([[.4, -.6]]))))
+    response_2des(mat, [source], ('ordered',), 8, 4, 8, pathways=('R1', 'R3', 'R4', 'R6'),
+                  t1_save=[0, 8], t2_save=[0, 4], t3_save=[0, 8], t2_guide=[0, 4],
+                  observability='full', dual_iters=1, q_samples=9, t2_pilot_samples=2,
+                  t3_pilot_samples=1, t1_batch_size=2)
+    wait_streams = [name for name, _ in mat.streams if name and 'pass-1/wait-population' in name]
+    assert len(wait_streams) == 1
+    # 2 readouts x 2 sectors x 2 thinned wait seeds = 8 detector third-pulse kicks (not 2x2x9=36),
+    # plus 2 readouts x 4 pathways x 2 thinned wait times = 16 second-pulse kicks => 24 total.
+    assert adjoint_kicks == 24
+
+    # 2. build_mpo keeps float64 for real H and complex128 for complex off-diagonal H,
+    #    and real-root apply_tdvp with a real MPO still evolves complex amplitudes accurately.
+    h_real = np.array([[10., 40., -5.], [40., -15., 30.], [-5., 30., 20.]])
+    h_cplx = h_real + np.array([[0., 3j, 0.], [-3j, 0., 0.], [0., 0., 0.]])
+    mpo_real = comb.build_mpo(h_real)
+    assert mpo_real[0][0, 3].dtype == np.float64
+    assert comb.build_mpo(h_cplx)[0][0, 3].dtype == np.complex128
+    real_roots = comb.kick_ket(comb.vacuum_network(3, dtype=np.float64), np.array([1.0, 0.0, 0.0]), create=True)
+    cplx_roots = jax.tree.map(lambda x: x.astype(np.complex128), real_roots)
+    r_out = comb.apply_tdvp(real_roots, mpo_real, 2.0, 0, cap=4, probes=None, k_exp=0, krylov_dim=4)
+    c_out = comb.apply_tdvp(cplx_roots, mpo_real, 2.0, 0, cap=4, probes=None, k_exp=0, krylov_dim=4)
+    for a, b_arr in zip(jax.tree.leaves(r_out), jax.tree.leaves(c_out), strict=True):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b_arr), atol=1e-13, rtol=1e-13)
+
+    # 3. Cursor-only boundary emits state=None and skips closing electronic half-sweep while preserving resume.
+    baths = [
+        dict(freq=[140., 240.], rate=[15., 20.], hr=[.1, .05], temp=[260., 260.]),
+        dict(freq=[160.], rate=[18.], hr=[.12], temp=[260.]),
+        dict(freq=[140., 240.], rate=[15., 20.], hr=[.1, .05], temp=[260., 260.]),
+    ]
+    shifts = np.array([[0., 0., 0.], [20., -10., 5.]])
+    fm = FrenkelMaterial(h_real, baths, 2., degree=2, basis='bargmann', site_energy_shifts=shifts, k_exp=1)
+    seed = fm.apply(fm.boundary(), KET_UP, np.array([0.7, -0.4, 0.3]))
+    records = list(fm.stream(seed, (0, 4), (2, 2), cursor_steps=(2,)))
+    assert [r[0] for r in records] == [0, 2, 4]
+    assert records[1][1] is None
+    resumed = list(fm.stream(seed, (0, 4), (2, 2), resume=records[1][2]))
+    assert [r[0] for r in resumed] == [4]
+    for a, b_arr in zip(jax.tree.leaves(resumed[0][1]), jax.tree.leaves(records[2][1]), strict=True):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b_arr), atol=1e-14, rtol=0)
+
+    # 4. Batched site arm overlaps in detector_inner match sequential site-by-site contraction on heterogeneous modes.
+    det_seed = fm.apply(fm.boundary(0, adjoint=True), KET_UP, np.array([0.5, 0.6, -0.2]))
+    det_frames = fm.evolve(det_seed, [0, 1, 2], (2, 2), adjoint=True)
+    bank = fm.detectors([jax.tree.map(np.asarray, det_frames[t]) for t in range(3)])
+    ket_batch = fm.pack([records[0][1], records[2][1]])
+    batched_val = np.asarray(fm.read(bank, ket_batch, batched=True))
+    # Compute reference sequentially site by site via _scaled_arm_overlap + _root_overlap.
+    def seq_inner(det, roots, arms):
+        bra_roots, bra_arms, scales = det
+        arm_k = comb._kernel(comb._kernel(comb._scaled_arm_overlap, True, (0, None, None, None)),
+                             True, (None, 0, None, None))
+        root_k = comb._kernel(comb._kernel(comb._root_overlap, True, (0, 0, None, 0)),
+                              True, (0, None, 0, 0))
+        shape = (2, 3)
+        env = {(0, 0): jax.numpy.ones(shape + (1, 1), dtype=fm.dtype)}
+        log_s = jax.numpy.zeros(shape, dtype=np.float64)
+        for i in range(3):
+            ov, al = arm_k(bra_arms[i], arms[i], None, scales[i])
+            env, rl = root_k(env, bra_roots[i], roots[i],
+                             ov[..., :next(iter(bra_roots[i].values())).shape[-2],
+                                :next(iter(roots[i].values())).shape[-2]])
+            log_s = log_s + al + rl
+        return comb._restore_scale(sum((v[..., 0, 0] for v in env.values()),
+                                       jax.numpy.zeros(shape, dtype=fm.dtype)), log_s)
+    expected = np.asarray(jax.vmap(seq_inner)(bank, *ket_batch))
+    np.testing.assert_allclose(batched_val, expected, atol=1e-14, rtol=1e-14)

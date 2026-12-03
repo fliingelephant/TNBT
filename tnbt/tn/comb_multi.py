@@ -9,6 +9,7 @@ from jax import lax
 
 from tnbt import bath as bath_mod, bt
 from tnbt.basis import normalized_maps
+from tnbt.optical_memory import balanced_ranges, tree_nbytes
 from tnbt.tn import arm as arm_ops, comb, sector_sweep
 from tnbt.tn.comb import bond_storage as _bond_storage
 
@@ -292,9 +293,7 @@ def build_mpo(hamiltonian, tol=None, *, site_energy_shifts=None):
     if shifts is not None:
         onsite = onsite + shifts
     onsite = onsite * bath_mod.CM_TO_RAD_FS
-    dtype = jnp.result_type(onsite, 0j)
-    onsite = onsite.astype(dtype)
-    one = jnp.ones((1, 1), dtype=dtype)
+    one = jnp.ones((1, 1), dtype=energy_dtype)
     factors = comb.hopping_mpo_factors(h * bath_mod.CM_TO_RAD_FS, tol=tol)
     width = max(right for _, right, *_ in factors)
     sites = []
@@ -306,13 +305,13 @@ def build_mpo(hamiltonian, tol=None, *, site_energy_shifts=None):
             w[3, 3] = one
         w[0, 3] = onsite[..., s, None, None]
         if r_prev > 0:
-            end = jnp.asarray(np.pad(finish, ((0, width - r_prev), (0, 0))), dtype=dtype)
+            end = jnp.asarray(np.pad(finish, ((0, width - r_prev), (0, 0))), dtype=energy_dtype)
             w[2, 3], w[1, 3] = end, end.conj()
         if r_next > 0:
-            begin = jnp.asarray(np.pad(start, ((0, 0), (0, width - r_next))), dtype=dtype)
+            begin = jnp.asarray(np.pad(start, ((0, 0), (0, width - r_next))), dtype=energy_dtype)
             w[0, 2], w[0, 1] = begin, begin.conj()
             if r_prev > 0:
-                middle = jnp.asarray(np.pad(passed, ((0, width - r_prev), (0, width - r_next))), dtype=dtype)
+                middle = jnp.asarray(np.pad(passed, ((0, width - r_prev), (0, width - r_next))), dtype=energy_dtype)
                 w[2, 2], w[1, 1] = middle, middle.conj()
         sites.append(w)
     return tuple(sites)
@@ -412,18 +411,61 @@ def _root_overlap(env, bra_root, ket_root, arm_ov):
     return nxt, jnp.log(bscale) + jnp.log(kscale) + jnp.log(scale)
 
 
-def _inner(bra_roots, bra_arms, ket_roots, ket_arms, mats, scales, *, detector_batch=False, ket_batch=False):
+def _inner(bra_roots, bra_arms, ket_roots, ket_arms, mats, scales, *,
+           detector_batch=False, ket_batch=False, ensemble_size=1):
     arm_kernel = _kernel(_kernel(_scaled_arm_overlap, detector_batch, (0, None, None, None)),
                          ket_batch, (None, 0, None, None))
     root_kernel = _kernel(_kernel(_root_overlap, detector_batch, (0, 0, None, 0)),
                           ket_batch, (0, None, 0, 0))
+    n_sites = len(bra_roots)
+    arm_ovs = [None] * n_sites
+    arm_logs = [None] * n_sites
+
+    def eval_site(i):
+        arm_ovs[i], arm_logs[i] = arm_kernel(
+            bra_arms[i], ket_arms[i], None if mats is None else mats[i],
+            0. if scales is None else scales[i])
+
+    groups = {}
+    for i in range(n_sites):
+        ba, ka = bra_arms[i], ket_arms[i]
+        m = None if mats is None else mats[i]
+        if not ba.shape[-4]:
+            eval_site(i)
+            continue
+        mkey = None if m is None else (m.shape, m.dtype)
+        groups.setdefault((ba.shape, ka.shape, ba.dtype, ka.dtype, mkey), []).append(i)
+    for gkey, site_ids in groups.items():
+        ba0, ka0 = bra_arms[site_ids[0]], ket_arms[site_ids[0]]
+        per_site = max(1, ensemble_size * tree_nbytes((ba0, ka0)))
+        max_sites = max(1, int(1_000_000_000 // per_site))
+        if len(site_ids) == 1 or max_sites == 1:
+            for i in site_ids:
+                eval_site(i)
+            continue
+        has_mat = gkey[4] is not None
+        has_scales = scales is not None
+        site_vmap = _kernel(arm_kernel, True, (0, 0, 0 if has_mat else None, 0 if has_scales else None))
+        real_dtype = jnp.finfo(jnp.result_type(ba0.dtype, ka0.dtype)).dtype
+        for start, stop in balanced_ranges(len(site_ids), max_sites):
+            chunk = site_ids[start:stop]
+            if len(chunk) == 1:
+                eval_site(chunk[0])
+                continue
+            ba_stack = jnp.stack([bra_arms[i] for i in chunk])
+            ka_stack = jnp.stack([ket_arms[i] for i in chunk])
+            m_stack = jnp.stack([mats[i] for i in chunk]) if has_mat else None
+            s_stack = jnp.stack([jnp.asarray(scales[i], dtype=real_dtype) for i in chunk]) if has_scales else 0.
+            ovs, logs = site_vmap(ba_stack, ka_stack, m_stack, s_stack)
+            del ba_stack, ka_stack, m_stack, s_stack
+            for k, i in enumerate(chunk):
+                arm_ovs[i], arm_logs[i] = ovs[k], logs[k]
     local = next(iter(ket_roots[0].values()))
     shape = local.shape[:-3] + ((bra_arms[0].shape[0],) if detector_batch else ())
     env = {(0, 0): jnp.ones(shape + (1, 1), dtype=local.dtype)}
-    log_scale = jnp.zeros(shape, dtype=local.real.dtype)
+    log_scale = jnp.zeros(shape, dtype=jnp.finfo(local.dtype).dtype)
     for i, (bra, ket) in enumerate(zip(bra_roots, ket_roots, strict=True)):
-        ov, arm_log = arm_kernel(bra_arms[i], ket_arms[i], None if mats is None else mats[i],
-                                 0. if scales is None else scales[i])
+        ov, arm_log = arm_ovs[i], arm_logs[i]
         env, root_log = root_kernel(env, bra, ket, ov[..., :next(iter(bra.values())).shape[-2],
                                                      :next(iter(ket.values())).shape[-2]])
         log_scale = log_scale + arm_log + root_log
@@ -431,8 +473,8 @@ def _inner(bra_roots, bra_arms, ket_roots, ket_arms, mats, scales, *, detector_b
     return _restore_scale(total, log_scale)
 
 
-def comb_inner(bra_roots, bra_arms, ket_roots, ket_arms, pair_mats=None, log_scales=None):
-    return _inner(bra_roots, bra_arms, ket_roots, ket_arms, pair_mats, log_scales)
+def comb_inner(bra_roots, bra_arms, ket_roots, ket_arms, pair_mats=None, log_scales=None, *, ensemble_size=1):
+    return _inner(bra_roots, bra_arms, ket_roots, ket_arms, pair_mats, log_scales, ensemble_size=ensemble_size)
 
 
 def stack_states(states, arm_rank=1, *, back_rank=0):
@@ -534,10 +576,11 @@ def pack_host_bra_batch(states, log_scales, *, ensemble_shape, dtype):
     return packed_roots, tuple(packed_arms), scales
 
 
-def detector_inner(detectors, ket_roots, ket_arms, *, batched=False):
+def detector_inner(detectors, ket_roots, ket_arms, *, batched=False, ensemble_size=1):
     """Contract all detectors against one ket or a batch of pump-delay kets."""
     roots, arms, scales = detectors
-    return _inner(roots, arms, ket_roots, ket_arms, None, scales, detector_batch=True, ket_batch=batched)
+    return _inner(roots, arms, ket_roots, ket_arms, None, scales,
+                  detector_batch=True, ket_batch=batched, ensemble_size=ensemble_size)
 
 
 @jax.jit
@@ -707,7 +750,7 @@ def _panel_width(lanes):
     return 4 * ((lanes + 3) // 4) if jax.default_backend() == 'gpu' else 2
 
 
-def stream_state(roots, arms, prep, n_steps, step_fs, *, save_steps, arm_rank=16, back_rank=16,
+def stream_state(roots, arms, prep, n_steps, step_fs, *, save_steps, cursor_steps=(), arm_rank=16, back_rank=16,
                  k_exp=2, krylov_dim=6, adjoint=False, fut=None, exact='auto', batched=False,
                  canonical_arms=False, ensemble=False, resume=None):
     """Map optical histories onto compute panels and expose only their physical lanes."""
@@ -730,8 +773,9 @@ def stream_state(roots, arms, prep, n_steps, step_fs, *, save_steps, arm_rank=16
         return probes, pack(prep['mpo'], probes, backbone)
 
     options = dict(arm_rank=arm_rank, back_rank=back_rank, k_exp=k_exp, krylov_dim=krylov_dim,
-                   adjoint=adjoint, fut=fut, exact=exact, save_steps=frozenset(save_steps), prepare=prepare,
-                   canonical_arms=canonical_arms, ensemble=ensemble)
+                   adjoint=adjoint, fut=fut, exact=exact, save_steps=frozenset(save_steps),
+                   cursor_steps=frozenset(cursor_steps),
+                   prepare=prepare, canonical_arms=canonical_arms, ensemble=ensemble)
     if batched and width == panel:
         yield from _stream_panel(roots, arms, prep, n_steps, step_fs, resume=resume, **options)
         return
@@ -757,12 +801,13 @@ def stream_state(roots, arms, prep, n_steps, step_fs, *, save_steps, arm_rank=16
         panels.append(_stream_panel(r, a, prep, n_steps, step_fs, resume=cursor, **options))
     for records in zip(*panels, strict=True):
         step = records[0][0]
-        closed_roots = jax.tree.map(join, *(state[0] for _, state, _ in records))
         open_roots, saved_arms, pulled, transfers = jax.tree.map(join, *(cursor[1] for _, _, cursor in records))
-        yield step, (closed_roots, saved_arms), (step, (open_roots, saved_arms, pulled, transfers))
+        closed_state = (None if records[0][1] is None else
+                        (jax.tree.map(join, *(state[0] for _, state, _ in records)), saved_arms))
+        yield step, closed_state, (step, (open_roots, saved_arms, pulled, transfers))
 
 
-def _stream_panel(roots, arms, prep, n_steps, step_fs, *, prepare, save_steps, arm_rank, back_rank,
+def _stream_panel(roots, arms, prep, n_steps, step_fs, *, prepare, save_steps, cursor_steps, arm_rank, back_rank,
                   k_exp, krylov_dim, adjoint, fut, exact,
                   canonical_arms=False, ensemble=False, resume=None):
     """Yield (step, physical state, open Strang cursor) at the requested observations.
@@ -862,9 +907,10 @@ def _stream_panel(roots, arms, prep, n_steps, step_fs, *, prepare, save_steps, a
     advance_bath = mapped(advance_arms, (0, 0, 0, 0, 0))
     center = len(roots)-1 if start else 0
     spaces = geometry(arms) if geometry is not None else None
-    if not start and resume is None and 0 in save_steps:
+    if not start and resume is None and (0 in save_steps or 0 in cursor_steps):
         roots = state.unpack()
-        yield 0, (roots, arms), (0, (roots, arms, pullbacks, transfers))
+        closed_state = (roots, arms) if 0 in save_steps else None
+        yield 0, closed_state, (0, (roots, arms, pullbacks, transfers))
     for step in range(start + 1, n_steps + 1):
         state = advance_electronic(state, prep['mpo'], spaces, cuts, transfers, prepared,
                                    dt / 2 if step == 1 else dt, center)
@@ -872,9 +918,12 @@ def _stream_panel(roots, arms, prep, n_steps, step_fs, *, prepare, save_steps, a
         cuts = _identity_cuts([v for v, _ in pullbacks], weights) if pullbacks is not None else None
         spaces = geometry(arms) if geometry is not None else None
         center = len(state.blocks)-1
-        if step in save_steps:
-            closed = advance_electronic(state, prep['mpo'], spaces, cuts, transfers, prepared, dt / 2, center)
-            yield step, (closed.unpack(), arms), (step, (state.unpack(), arms, pullbacks, transfers))
+        if step in save_steps or step in cursor_steps:
+            closed_state = (
+                (advance_electronic(state, prep['mpo'], spaces, cuts, transfers, prepared, dt / 2, center).unpack(), arms)
+                if step in save_steps else None
+            )
+            yield step, closed_state, (step, (state.unpack(), arms, pullbacks, transfers))
 
 
 def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,

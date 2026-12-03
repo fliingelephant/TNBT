@@ -139,6 +139,13 @@ class OpticalPreparation:
         target = self.path(name)
         return False if target is None else OpticalCheckpoint(target, self.key).matches()
 
+    def has_cursor(self, name):
+        """Return True if an unchunked or chunked trajectory cursor exists under `name`."""
+        if self.directory is None:
+            return False
+        base = self.directory / name
+        return (base / 'cursor.npz').exists() or any(base.glob('chunks-*/cursor.npz'))
+
     def load(self, name, *, stage_host=False):
         target = self.path(name)
         if target is None:
@@ -187,13 +194,16 @@ class OpticalPreparation:
         if progress and progress['done']:
             return frames
 
-        # A sparse pilot can span many hours between requested samples. Closing
-        # the state at a cursor boundary leaves the open Strang evolution intact.
         boundaries = set(range(self.stride, end, self.stride)) | {end}
         cursor = progress['resume'] if progress else None
         pending = {}
-        for t, state, cursor in self.material.stream(seed, sorted(requested | boundaries), ranks,
-                                                     resume=cursor, **options):
+        if getattr(self.material, 'supports_cursor_steps', False):
+            trajectory = self.material.stream(seed, sorted(requested), ranks, resume=cursor,
+                                              cursor_steps=sorted(boundaries - requested), **options)
+        else:
+            trajectory = self.material.stream(seed, sorted(requested | boundaries), ranks,
+                                              resume=cursor, **options)
+        for t, state, cursor in trajectory:
             if t in requested:
                 saved = _host(state) if stage_host else state
                 frames[t] = pending[t] = saved

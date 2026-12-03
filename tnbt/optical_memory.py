@@ -17,11 +17,20 @@ def tree_nbytes(tree):
     return sum(int(getattr(x, 'nbytes', 0)) for x in jax.tree.leaves(tree))
 
 
-def pilot_batch_limit(material, sample_state, target_ranks, budget_bytes=None):
+def balanced_ranges(count, max_chunk):
+    """Partition `count` items into balanced `(start, stop)` slices of at most `max_chunk` items."""
+    step_cap = max(1, int(max_chunk))
+    n_chunks = (count + step_cap - 1) // step_cap
+    step = (count + n_chunks - 1) // n_chunks
+    return [(start, min(count, start + step)) for start in range(0, count, step)]
+
+
+def pilot_batch_limit(material, sample_states, target_ranks, budget_bytes=None):
     """Maximum simultaneous pilot trajectories fitting inside the GPU workspace budget."""
     budget = _budget_bytes('TNBT_GPU_BATCH_BUDGET_GB', 14.0, budget_bytes)
     sizer = getattr(material, 'state_bytes', None)
-    per_state = sizer(sample_state, target_ranks) if sizer is not None else tree_nbytes(sample_state)
+    measure = (lambda st: sizer(st, target_ranks)) if sizer is not None else tree_nbytes
+    per_state = max(measure(st) for st in sample_states)
     return max(1, int(budget // max(1, per_state)))
 
 
@@ -147,11 +156,8 @@ class ReaderBank:
                 finally:
                     del gpu_reader
             max_step = max(1, (n_t3 * self.tile_budget) // max(1, nbytes))
-            n_tiles = (n_t3 + max_step - 1) // max_step
-            step = (n_t3 + n_tiles - 1) // n_tiles
             pieces = {tag: [] for tag, _ in kets}
-            for start in range(0, n_t3, step):
-                stop = min(n_t3, start + step)
+            for start, stop in balanced_ranges(n_t3, max_step):
                 tile = self._slice_t3(reader, start, stop)
                 gpu_tile = jax.device_put(tile)
                 try:

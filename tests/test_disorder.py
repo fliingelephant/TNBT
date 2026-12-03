@@ -85,7 +85,7 @@ def test_single_precision_optical_state_and_readout():
             dict(freq=112., rate=21., hr=.09, temp=275.).items()}
     prep = comb_multi.prepare_propagator(h, bath, 2., degree=2)
     assert prep['boundaries'][0][0].dtype == np.complex64
-    assert prep['mpo'][0][0, 3].dtype == np.complex64
+    assert prep['mpo'][0][0, 3].dtype == np.float32
     t, corr, _ = linear_absorption(h, bath, mu, 1, 2., degree=2, observability='trace_only')
     shifts = np.zeros((1, 2), dtype=h.dtype)
     options = dict(degree=2, arm_rank=2, back_rank=2, pathways=('R2',))

@@ -29,7 +29,10 @@ def bond_probes(shapes, arms, cap, extra, dtype, *, arm_rank=1):
     addresses = [(i, q) for i, (left, right) in enumerate(requests) for q in sorted(set(left) | set(right))]
     bank = {}
     if addresses:
-        rank = max(cap + extra, *(max(l, r) for site in shapes for _, (l, _, r) in site))
+        init_rank = max(max(l, r) for site in shapes for _, (l, _, r) in site)
+        pinned = int(sector[0] == sector[1])
+        # Diagonal sectors pin one trace direction per uncapped sweep (move, pre, forward).
+        rank = max(cap + extra + pinned, init_rank + 3 * pinned)
         # One bond for each local channel; a hopping channel can address every
         # opposite-root occupation, bath coordinate, and incoming bond slot.
         orbitals = 2 ** sum(bool(k) for k in sector)

@@ -114,3 +114,51 @@ def test_padded_weighted_sector_cut_preserves_the_physical_objective():
     approximation = (center @ frame)[:7, :13]
     np.testing.assert_allclose(approximation, physical_left @ physical_frame, atol=1e-13)
     np.testing.assert_allclose(approximation @ trace, matrix @ trace, atol=4e-14)
+
+
+@pytest.mark.parametrize(('ar', 'br', 'extra', 'init_rank', 'center'), [
+    (4, 4, 1, None, 0),
+    (4, 4, 2, None, 0),
+    (6, 8, 1, None, 0),
+    (8, 10, 2, None, 0),
+    (8, 10, 2, None, 5),      # last-site resumed cursor
+    (8, 10, 2, 16, 0),        # pulse-admitted initial rank above cap (e.g. (2,1)->(1,1) kick)
+    (8, 10, 2, 16, 5),
+])
+def test_diagonal_sector_bond_probes_cover_pinned_sweep_capacity(ar, br, extra, init_rank, center):
+    from tnbt.tn import sector_layout
+
+    n = 6
+    sector = (1, 1)
+    _, edges = electronic.charge_edges(sector)
+    rng = np.random.default_rng(7)
+    h = rng.normal(size=(n, n))
+    mpo = multi.build_mpo(0.5 * (h + h.T) * 50.0)
+    widths = (ar,) * n
+    storage = comb.bond_storage(widths, sector, br)
+    init_cap = br if init_rank is None else init_rank
+    init_storage = comb.bond_storage(widths, sector, init_cap)
+    roots = [
+        {(l, r): jnp.ones((1 if i == 0 else min(init_cap, init_storage[i]), ar,
+                           1 if i == n - 1 else min(init_cap, init_storage[i + 1])),
+                          dtype=jnp.complex128)
+         for l, r in edges
+         if all(0 <= x <= i for x in l) and all(0 <= s - x <= n - i - 1 for x, s in zip(r, sector))}
+        for i in range(n)
+    ]
+    arms = [jnp.ones((4, ar, 6, ar), dtype=jnp.complex128) for _ in range(n)]
+    shapes = root_shapes(roots)
+    probes = sector_sweep.bond_probes(shapes, arms, br, extra, jnp.complex128, arm_rank=ar)
+    spaces = comb.physical_sides(widths, None, sector, br)
+    identities = [(jnp.ones(ar), jnp.ones(ar))] * n
+    sw = sector_layout.layout(shapes, mpo, probes, spaces, identities, sector, br, extra, center)
+    orbitals = 2 ** sum(bool(k) for k in sector)
+    channels = sum(1 + min(2, k) * orbitals * ar for k in sector if k)
+    max_samples = max(
+        getattr(sc, ph).extent[1]
+        for sc in sw.sites for ph in ('pre', 'forward', 'back')
+        if getattr(sc, ph) is not None and getattr(sc, ph).extent != (0, 0)
+    )
+    min_alloc = min(v.size for pair in probes for side in pair for v in side.values())
+    assert min_alloc >= sw.capacity * channels * max_samples
+

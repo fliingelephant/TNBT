@@ -49,6 +49,7 @@ def isotropic_linear(hamiltonian, bath, dipole_vectors, n_steps, step_fs, *, deg
 
 def solve_2des(hamiltonian, bath, dipoles, n1, n2, n3, step_fs, *,
                degree=6, arm_rank=16, back_rank=16, bundle_rank=16, dual_arm_rank=None, dual_back_rank=None,
+               sector_ranks=None, dual_sector_ranks=None,
                k_exp=2, krylov_dim=6, observability='full', backbone_bt=True, dual_iters=1, frame_freq=None,
                t2_save=None, t1_save=None, t3_save=None, t2_guide=None, pathways=tuple(PATHWAYS), q_samples=24,
                t2_pilot_samples=4, t3_pilot_samples=2, sample_stride=1, t1_batch_size=16, basis='bargmann',
@@ -71,7 +72,8 @@ def solve_2des(hamiltonian, bath, dipoles, n1, n2, n3, step_fs, *,
     sources = [source] if np.any(mu, axis=1).all() else []
     t1, t2, t3, channels, frame, *info = response_2des(material, sources, ('oriented',), n1, n2, n3,
         arm_rank=arm_rank, back_rank=back_rank, bundle_rank=bundle_rank, dual_arm_rank=dual_arm_rank,
-        dual_back_rank=dual_back_rank, observability=observability, backbone_bt=backbone_bt, dual_iters=dual_iters,
+        dual_back_rank=dual_back_rank, sector_ranks=sector_ranks, dual_sector_ranks=dual_sector_ranks,
+        observability=observability, backbone_bt=backbone_bt, dual_iters=dual_iters,
         t2_save=t2_save, t1_save=t1_save, t3_save=t3_save, t2_guide=t2_guide, pathways=pathways, q_samples=q_samples,
         t2_pilot_samples=t2_pilot_samples, t3_pilot_samples=t3_pilot_samples, sample_stride=sample_stride,
         t1_batch_size=t1_batch_size, checkpoint=checkpoint, checkpoint_stride=checkpoint_stride, return_info=return_info)

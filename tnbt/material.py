@@ -48,7 +48,7 @@ class FrenkelMaterial:
 
     @cached_property
     def fingerprint(self):
-        return provenance('frenkel-comb/v1', self.h, self.bath, self.shifts, self.frame, self.prep['leg_metrics'],
+        return provenance('frenkel-comb/v2', self.h, self.bath, self.shifts, self.frame, self.prep['leg_metrics'],
                           self.step_fs, str(self.dtype), self.options)
 
     def with_observability(self, mode):
@@ -97,7 +97,10 @@ class FrenkelMaterial:
         return self._draws(comb.stack_states, states)
 
     def unpack(self, state, count):
-        lead = (slice(None),) * len(self.ensemble_shape)
+        axis = len(self.ensemble_shape)
+        if any(x.shape[axis] != count for x in jax.tree.leaves(state)):
+            raise ValueError(f'Packed state batch width does not match expected count {count}.')
+        lead = (slice(None),) * axis
         return [jax.tree.map(lambda x: x[(*lead, i)], state) for i in range(count)]
 
     def evolve(self, state, steps, ranks, *, adjoint=False, guide=None, batched=False):

@@ -75,8 +75,8 @@ class ScalarMaterial:
 
 @pytest.mark.parametrize(('mode', 'stage', 'resume_stage'), [
     ('full', 'preparation/pass-0/wait-population', 'pass-0/wait-population'),
-    ('full', 'preparation/pass-1/detector-1', 'pass-1/detector-1'),
-    ('trace_only', 'preparation/detector-0', 'detector-0'),
+    ('full', 'preparation/pass-1/detector-0_1-1', 'pass-1/detector-0_1-1'),
+    ('trace_only', 'preparation/detector-0_1-0', 'detector-0_1-0'),
     ('full', 'prepared/pump', 'pump'),
 ])
 def test_resuming_training_uses_the_native_cursor_and_same_weighted_frames(
@@ -229,3 +229,105 @@ def test_resuming_partial_18e58d7_per_probe_detectors_reuses_saved_probes(tmp_pa
     assert mat.banks == 1
     for path, value in reference[3]['ordered'].items():
         np.testing.assert_allclose(resumed_partial[3]['ordered'][path], value, atol=1e-15, rtol=1e-14)
+
+
+@pytest.mark.parametrize('mode', ['trace_only', 'full'])
+@pytest.mark.parametrize('stop_probe', [0, 1])
+def test_interrupted_three_probe_detector_batch_preserves_lane_identity(tmp_path, monkeypatch, mode, stop_probe):
+    """Interrupting a 3-probe batch after probe 0 or 1 commits must never misassign remaining lanes."""
+    first, second = np.asarray([.7 + .4j]), np.asarray([.4 - .1j])
+    wt = np.ones((1, 2))
+    source = Pump(first, second, tuple(
+        Readout(first * (j + .3j), second * (j + .1 - .2j), wt) for j in (1, 2, 3)
+    ))
+    opts = dict(pathways=('R1', 'R3'), t1_save=[0, 1], t2_save=[0, 1], t3_save=[0, 1], t2_guide=[0, 1],
+                observability=mode, dual_iters=1, q_samples=2, t2_pilot_samples=2,
+                t3_pilot_samples=1, t1_batch_size=1)
+    plain = response_2des(ScalarMaterial(), [source], ('ordered',), 1, 1, 1, **opts)[3]['ordered']
+
+    save = OpticalCheckpoint.save
+    def interrupt(journal, payload):
+        save(journal, payload)
+        if journal.path.name == f'detector-{stop_probe}-0.npz' and 'preparation' in journal.path.parts:
+            raise InterruptedError(journal.path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(OpticalCheckpoint, 'save', interrupt)
+        with pytest.raises(InterruptedError):
+            response_2des(ScalarMaterial(), [source], ('ordered',), 1, 1, 1,
+                          checkpoint=tmp_path, checkpoint_stride=1, **opts)
+    resumed = response_2des(ScalarMaterial(), [source], ('ordered',), 1, 1, 1,
+                            checkpoint=tmp_path, checkpoint_stride=1, **opts)[3]['ordered']
+    for k, expected in plain.items():
+        np.testing.assert_allclose(resumed[k], expected, atol=1e-15, rtol=1e-14)
+
+
+def test_frenkel_unpack_rejects_mismatched_batch_width():
+    from tnbt import FrenkelMaterial
+    material = FrenkelMaterial(np.zeros((2, 2)), None, 2., k_exp=0)
+    packed = material.pack([material.boundary() for _ in range(3)])
+    assert len(material.unpack(packed, 3)) == 3
+    with pytest.raises(ValueError, match='batch width'):
+        material.unpack(packed, 2)
+
+
+def test_per_sector_rank_dispatch_and_origin_guide_coverage(tmp_path, monkeypatch):
+    """Per-sector ranks route to each sector cleanly, and _thin covers the (t1=0, T2=0) origin."""
+    mat = ScalarMaterial()
+    recorded = []
+    orig_stream = ScalarMaterial.stream
+    def record_stream(self, state, steps, ranks, **kw):
+        recorded.append((self.stage, ranks, kw.get('adjoint', False)))
+        return orig_stream(self, state, steps, ranks, **kw)
+    prep_evolve = OpticalPreparation.evolve
+    def tag_stage(prep, name, *args, **kwargs):
+        mat.stage = name
+        try:
+            return prep_evolve(prep, name, *args, **kwargs)
+        finally:
+            mat.stage = None
+
+    monkeypatch.setattr(ScalarMaterial, 'stream', record_stream)
+    monkeypatch.setattr(OpticalPreparation, 'evolve', tag_stage)
+    first, second = np.asarray([.7 + .4j]), np.asarray([.4 - .1j])
+    source = Pump(first, second, (Readout(first, second, np.ones((1, 2))),))
+    sector_ranks = {(2, 1): (5, 7)}
+    dual_sector_ranks = {(1, 1): (4, 6), (2, 1): (3, 5)}
+    *_, info = response_2des(
+        mat, [source], ('ordered',), 20, 20, 20,
+        arm_rank=2, back_rank=3, sector_ranks=sector_ranks, dual_sector_ranks=dual_sector_ranks,
+        pathways=('R1', 'R3'), t1_save=[0, 20], t2_save=[0, 1, 5, 10, 20], t3_save=[0, 20],
+        t2_guide=[0, 1, 5, 10, 20], observability='full', dual_iters=2,
+        q_samples=10, t2_pilot_samples=4, t3_pilot_samples=2, t1_batch_size=2, return_info=True,
+    )
+    by_stage = {stage: ranks for stage, ranks, _ in recorded if stage is not None}
+    assert by_stage['pass-0/pump'] == (2, 3)
+    assert by_stage['pass-0/wait-population'] == (4, 6)
+    assert by_stage['pass-0/detection-0'] == (2, 3)
+    assert by_stage['pass-0/detection-1'] == (3, 5)
+    assert by_stage['pass-1/detector-0-0'] == (2, 3)
+    assert by_stage['pass-1/detector-0-1'] == (3, 5)
+    assert by_stage['pass-3/detector-0-0'] == (2, 3)
+    assert by_stage['pass-3/detector-0-1'] == (5, 7)
+    assert by_stage['pump'] == (2, 3)
+    # Wait production stream has stage=None, adjoint=False, and uses (1, 1) production rank (2, 3).
+    assert any(stage is None and ranks == (2, 3) and not adj for stage, ranks, adj in recorded)
+
+    # Origin (t1=0, T2=0) must be included in detection_2_1 guide segments on nonuniform waiting grids.
+    det_2_1 = info[0]['passes'][0]['segments']['detection_2_1']
+    assert any(t[0] == 0. and t[1] == 0. for t in det_2_1['times_fs'])
+    assert min(det_2_1['weights']) > 0.
+    assert info[0]['passes'][0]['sector_ranks'] == {'1_0': [2, 3], '1_1': [2, 3], '2_1': [5, 7]}
+
+    # Detector-only (2, 1) refinement in trace_only preserves (1, 0) readouts identically and changes checkpoint key.
+    h = np.array([[18., 71.], [71., -31.]])
+    b = dict(freq=[160.], rate=[17.], hr=[.13], temp=[260.])
+    mu = np.array([.7 + .2j, -.4])
+    kw = dict(degree=2, arm_rank=2, back_rank=2, k_exp=1, basis='wh', observability='trace_only',
+              pathways=('R1', 'R2', 'R3', 'R4', 'R5', 'R6'), t1_batch_size=2)
+    base = solve_2des(h, b, mu, 2, 2, 2, 3., checkpoint=tmp_path, **kw)[3]
+    refined = solve_2des(h, b, mu, 2, 2, 2, 3., sector_ranks={(2, 1): (4, 4)}, **kw)[3]
+    for path in ('R1', 'R2', 'R4', 'R5'):
+        np.testing.assert_array_equal(refined[path], base[path])
+    with pytest.raises(ValueError, match='different optical'):
+        solve_2des(h, b, mu, 2, 2, 2, 3., checkpoint=tmp_path, sector_ranks={(2, 1): (4, 4)}, **kw)

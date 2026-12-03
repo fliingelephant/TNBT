@@ -51,15 +51,29 @@ class _Sample(NamedTuple):
     readout: int = -1
 
 
+_SECTORS = ((1, 0), (1, 1), (2, 1))
+
+
 def _thin(samples, count):
-    """Equal-mass strata of a prefix or suffix ensemble."""
+    """Closed-endpoint mass-preserving strata of a prefix or suffix ensemble."""
     if len(samples) <= count:
         return samples
     cumulative = np.cumsum([s.weight for s in samples])
-    mass = cumulative[-1] / count
-    indices = np.searchsorted(cumulative, (np.arange(count) + .5) * mass)
-    indices, multiplicity = np.unique(indices, return_counts=True)
-    return [samples[i]._replace(weight=float(n * mass)) for i, n in zip(indices, multiplicity)]
+    total = float(cumulative[-1])
+    if count == 1:
+        index = int(np.searchsorted(cumulative, 0.5 * total))
+        return [samples[min(index, len(samples) - 1)]._replace(weight=total)]
+    targets = np.linspace(0., total, count)
+    indices = np.searchsorted(cumulative, targets, side='left')
+    indices[0] = np.searchsorted(cumulative, 0., side='right')
+    indices = np.minimum(indices, len(samples) - 1)
+    step = total / (count - 1)
+    masses = np.full(count, step)
+    masses[0] = masses[-1] = 0.5 * step
+    pooled = {}
+    for i, m in zip(indices.tolist(), masses.tolist()):
+        pooled[i] = pooled.get(i, 0.) + m
+    return [samples[i]._replace(weight=w) for i, w in pooled.items()]
 
 
 def stream_measurements(trajectory, observe):
@@ -145,7 +159,8 @@ def linear_response(material, dipole, n_steps, *, arm_rank=16, back_rank=16, obs
 
 
 def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_rank=16, bundle_rank=16,
-                  dual_arm_rank=None, dual_back_rank=None, observability='full', backbone_bt=True, dual_iters=1,
+                  dual_arm_rank=None, dual_back_rank=None, sector_ranks=None, dual_sector_ranks=None,
+                  observability='full', backbone_bt=True, dual_iters=1,
                   t2_save=None, t1_save=None, t3_save=None, t2_guide=None, pathways=tuple(PATHWAYS),
                   q_samples=24, t2_pilot_samples=4, t3_pilot_samples=2, sample_stride=1, t1_batch_size=16,
                   checkpoint=None, checkpoint_stride=32, return_info=False):
@@ -192,9 +207,29 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
     wait_index = {step: index for index, step in enumerate(t2)}
     wg = t2 if t2_guide is None else select(t2_guide, range(n2+1))
     dt = material.step_fs
-    ranks = (arm_rank, back_rank)
-    pilots = (arm_rank if dual_arm_rank is None else dual_arm_rank,
-              back_rank if dual_back_rank is None else dual_back_rank)
+    default_ranks = (arm_rank, back_rank)
+    default_pilots = (arm_rank if dual_arm_rank is None else dual_arm_rank,
+                      back_rank if dual_back_rank is None else dual_back_rank)
+    if min(*default_ranks, *default_pilots, bundle_rank) < 1:
+        raise ValueError('Optical arm, backbone, and bundle ranks must be positive.')
+
+    def resolve_sector_ranks(overrides, fallback):
+        resolved = {sec: fallback(sec) for sec in _SECTORS}
+        if overrides is not None:
+            for sec, pair in overrides.items():
+                if (sec not in resolved or not isinstance(pair, (tuple, list)) or len(pair) != 2
+                        or min(pair) < 1 or any(int(v) != v for v in pair)):
+                    raise ValueError(f'Invalid sector rank override {sec!r}: {pair!r}.')
+                resolved[sec] = (int(pair[0]), int(pair[1]))
+        return resolved
+
+    ranks = resolve_sector_ranks(sector_ranks, lambda _: default_ranks)
+    pilots = resolve_sector_ranks(
+        dual_sector_ranks,
+        lambda sec: (ranks[sec][0] if dual_arm_rank is None else dual_arm_rank,
+                     ranks[sec][1] if dual_back_rank is None else dual_back_rank),
+    )
+    custom_ranks = any(v != default_ranks for v in ranks.values()) or any(v != default_pilots for v in pilots.values())
     active = {p: k for k, p in PATHWAYS.items() if k in pathways and material.supports_sector(p.detector+1, p.detector)}
     families = [[p for p in active if p.ground_wait == g] for g in (False, True)]
     sectors = sorted({p.detector for p in active})
@@ -220,14 +255,15 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
     def _stage_host(samples, times_list):
         return on_gpu and bool(samples) and times_list != [0]
 
-    def pilot_frames(prep, name, samples, times, axis, guide, *, adjoint=False, ground=False, stage_host=False):
+    def pilot_frames(prep, name, samples, times, axis, guide, sector_rank, *,
+                     adjoint=False, ground=False, stage_host=False):
         times = sorted(times)
         host = stage_host and _stage_host(samples, times)
 
         def run_batch(tag, batch):
             batched = len(batch) > 1
             seed = material.pack([s.state for s in batch]) if batched else batch[0].state
-            raw = prep.evolve(tag, seed, times, pilots, adjoint=adjoint, guide=guide, batched=batched,
+            raw = prep.evolve(tag, seed, times, sector_rank, adjoint=adjoint, guide=guide, batched=batched,
                               stage_host=host)
             del seed
             if not batched:
@@ -312,10 +348,11 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 prep.clear(f'{prefix}-{j}-{sector}')
                 frames_by_probe[j] = sample_frames
 
+            det_ranks = ranks[sector + 1, sector] if save_reader else pilots[sector + 1, sector]
             for j in resumed:
                 seed = material.apply(material.boundary(sector, adjoint=True), KET_UP, readouts[j].fourth)
                 host_det = on_gpu and _nbytes(seed) * len(times) > 1_000_000_000
-                probe_frames = prep.evolve(f'{prefix}-{j}-{sector}', seed, times, ranks,
+                probe_frames = prep.evolve(f'{prefix}-{j}-{sector}', seed, times, det_ranks,
                                            adjoint=True, guide=guide, stage_host=host_det)
                 commit_probe(j, probe_frames)
                 del probe_frames, seed
@@ -326,14 +363,14 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 host_det = on_gpu and _nbytes(seeds[0]) * len(seeds) * len(times) > 1_000_000_000
                 if len(batched_missing) == 1:
                     j = batched_missing[0]
-                    probe_frames = prep.evolve(f'{prefix}-{j}-{sector}', seeds[0], times, ranks,
+                    probe_frames = prep.evolve(f'{prefix}-{j}-{sector}', seeds[0], times, det_ranks,
                                                adjoint=True, guide=guide, stage_host=host_det)
                     commit_probe(j, probe_frames)
                     del probe_frames, seeds
                 else:
-                    batch_name = f'{prefix}-{sector}'
+                    batch_name = f'{prefix}-{"_".join(map(str, sorted(batched_missing)))}-{sector}'
                     packed = material.pack(seeds)
-                    traj = prep.evolve(batch_name, packed, times, ranks, adjoint=True, guide=guide,
+                    traj = prep.evolve(batch_name, packed, times, det_ranks, adjoint=True, guide=guide,
                                        batched=True, stage_host=host_det)
                     by_probe = [{t: None for t in times} for _ in batched_missing]
                     for t in list(traj):
@@ -365,10 +402,13 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                     [s.state for s in samples], weights, bundle_rank, backbone_bt=backbone_bt,
                     adjoint_guide=not adjoint)), stage_host=on_gpu)
 
-            info = dict(segments=segments, pilot_ranks=list(pilots), detector_ranks=list(ranks),
+            info = dict(segments=segments, pilot_ranks=list(default_pilots), detector_ranks=list(default_ranks),
                         bundle_rank=bundle_rank, pooled_readouts=len(readouts))
+            if custom_ranks:
+                info['sector_ranks'] = {f'{k}_{b}': list(ranks[k, b]) for k, b in _SECTORS}
+                info['dual_sector_ranks'] = {f'{k}_{b}': list(pilots[k, b]) for k, b in _SECTORS}
             if not adjoint:
-                pump_frames = prep.evolve(f'{name}/pump', pump_seed, sorted(pump_times), pilots,
+                pump_frames = prep.evolve(f'{name}/pump', pump_seed, sorted(pump_times), pilots[1, 0],
                                           guide=previous.get('pump'), stage_host=on_gpu)
                 p1 = [_Sample(pump_frames[t], (t, None, None), w) for t, w in pump_times.items()]
                 del pump_frames
@@ -383,7 +423,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                     times = wait_times.keys() if ref.ground_wait else wait_times.keys() | wait_interior.keys()
                     branch = 'ground' if ref.ground_wait else 'population'
                     frames = pilot_frames(prep, f'{name}/wait-{branch}', seeds, times, 1,
-                                          previous.get('wait'), ground=ref.ground_wait, stage_host=True)
+                                          previous.get('wait'), pilots[1, 1], ground=ref.ground_wait, stage_host=True)
                     flipped = ({t: [s._replace(state=_to_host(material.dagger(s.state))) for s in xs]
                                 for t, xs in frames.items()}
                                if any(p.pump != ref.pump for p in paths) else None)
@@ -406,7 +446,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 for s in sectors:
                     seeds = incoming.pop(s)
                     df = pilot_frames(prep, f'{name}/detection-{s}', seeds, detect_interior, 2,
-                                      previous.get('detection', {}).get(s), stage_host=True)
+                                      previous.get('detection', {}).get(s), pilots[s + 1, s], stage_host=True)
                     del seeds
                     det_w = weighted(df, detect_interior)
                     del df
@@ -460,12 +500,14 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 pop_times = sorted(wait_times.keys() | wait_interior.keys())
                 for key_w, (legacy, seeds) in pop_single.items():
                     pop_frames[key_w] = pilot_frames(
-                        prep, legacy, seeds, pop_times, 1, previous.get('wait'), adjoint=True, stage_host=True)
+                        prep, legacy, seeds, pop_times, 1, previous.get('wait'), pilots[1, 1],
+                        adjoint=True, stage_host=True)
                 pop_single.clear()
                 for (s, f_idx, pulse), grp in pop_groups.items():
                     tag = f'{name}/wait-{s}-population-{pulse.side}-{int(pulse.raise_excitation)}'
                     pop_frames[s, f_idx, pulse] = pilot_frames(
-                        prep, tag, grp, pop_times, 1, previous.get('wait'), adjoint=True, stage_host=True)
+                        prep, tag, grp, pop_times, 1, previous.get('wait'), pilots[1, 1],
+                        adjoint=True, stage_host=True)
                 pop_groups.clear()
 
             q2, pump_suffixes = [], []
@@ -478,7 +520,8 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                             if ground:
                                 suffix_name = f'{name}/wait-{j}-{s}-ground-{pulse.side}-{int(pulse.raise_excitation)}'
                                 suffix = pilot_frames(prep, suffix_name, wait_seeds.pop(key_w), wait_times.keys(), 1,
-                                                      previous.get('wait'), adjoint=True, ground=True, stage_host=True)
+                                                      previous.get('wait'), pilots[1, 1],
+                                                      adjoint=True, ground=True, stage_host=True)
                             elif key_w in pop_frames:
                                 suffix = pop_frames[key_w]
                             else:
@@ -511,7 +554,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                     legacy = f'{name}/pump-{j}'
                     if prep.directory is not None and (prep.directory / legacy / 'cursor.npz').exists():
                         pump_single[j] = pilot_frames(prep, legacy, subset, pump_interior, 0,
-                                                      previous.get('pump'), adjoint=True, stage_host=True)
+                                                      previous.get('pump'), pilots[1, 0], adjoint=True, stage_host=True)
                     else:
                         lo = len(ordered)
                         ordered.extend(subset)
@@ -519,7 +562,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 pump_suffixes.clear()
                 if ordered:
                     frames = pilot_frames(prep, f'{name}/pump', ordered, pump_interior, 0,
-                                          previous.get('pump'), adjoint=True, stage_host=True)
+                                          previous.get('pump'), pilots[1, 0], adjoint=True, stage_host=True)
                     ordered.clear()
                     for j, lo, hi in pump_slices:
                         pump_single[j] = {t: xs[lo:hi] for t, xs in frames.items()}
@@ -538,10 +581,12 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
         # trajectories. Checkpoint cadence only decides how much work a retry repeats.
         journal = directory = key = None
         if checkpoint is not None:
-            key = provenance('optical-2des/v3', material.fingerprint, source, channels, (n1, n2, n3),
-                             t1, t2, t3, wg, ranks, pilots, pathways, bundle_rank, observability, backbone_bt,
-                             dual_iters if observability == 'full' else 0, q_samples,
-                             t2_pilot_samples, t3_pilot_samples, sample_stride, t1_batch_size)
+            extra_key = ((tuple((s, ranks[s]) for s in _SECTORS), tuple((s, pilots[s]) for s in _SECTORS))
+                         if custom_ranks else ())
+            key = provenance('optical-2des/v4', material.fingerprint, source, channels, (n1, n2, n3),
+                             t1, t2, t3, wg, default_ranks, default_pilots, pathways, bundle_rank, observability,
+                             backbone_bt, dual_iters if observability == 'full' else 0, q_samples,
+                             t2_pilot_samples, t3_pilot_samples, sample_stride, t1_batch_size, *extra_key)
             directory = Path(checkpoint) / f'source-{group}'
             journal = OpticalCheckpoint(directory / 'cursor.npz', key)
 
@@ -585,7 +630,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
             for j, s in detector_keys:
                 if (j, s) not in readers:
                     readers[j, s] = products.result(f'detector-{j}-{s}', stage_host=on_gpu)
-            pump = products.evolve('pump', pump_seed, t1, ranks, guide=guides.get('pump'), stage_host=on_gpu)
+            pump = products.evolve('pump', pump_seed, t1, ranks[1, 0], guide=guides.get('pump'), stage_host=on_gpu)
             if training and saved is None:
                 training.save(dict(guides=guides, detector_keys=detector_keys))
             prep.clear()
@@ -609,7 +654,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 def waiting_states():
                     ground_seed = incoming.get(True)
                     if False in incoming:
-                        steps = material.stream(incoming[False], t2, ranks, guide=guides.get('wait'),
+                        steps = material.stream(incoming[False], t2, ranks[1, 1], guide=guides.get('wait'),
                                                 batched=batched, resume=None if resume is None else resume[1])
                     else:
                         steps = ((t, None, None) for t in t2 if resume is None or t > resume[0])

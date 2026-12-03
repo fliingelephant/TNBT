@@ -8,6 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from tnbt import bt
 from tnbt.evolve import tdvp
 
 
@@ -146,10 +147,15 @@ def pack_mpo(site, width=None):
     return op
 
 
+def absorb_left(bond, root, plan):
+    """Contract a bond matrix onto the left virtual leg of each charge block."""
+    return jnp.einsum('exy,eyar->exar', bond[plan.edges[:, 0]], root)
+
+
 def empty_env(root, op, plan):
     """The outer environment is empty. Boundary identity channels enter implicitly."""
     return jnp.zeros((*root.shape[:-4], 4, len(plan.charges), root.shape[-1], op.shape[-1], root.shape[-1]),
-                     dtype=jnp.result_type(root, op))
+                     dtype=jnp.result_type(root, op, 0j))
 
 
 def transfer(env, root, op, plan, leg, *, reverse=False):
@@ -161,10 +167,10 @@ def transfer(env, root, op, plan, leg, *, reverse=False):
     if leg:
         op = op.conj()
     paths = plan.legs[leg]
-    out = jnp.zeros_like(env)
+    out = jnp.zeros(env.shape, dtype=jnp.result_type(env, root, op))
     dst, src, _, qr, mr = paths.starts
     cross = jnp.einsum('txia,txib->tab', root[dst].conj(), root[src])
-    terms = jnp.einsum('tab,th->tahb', cross, op[0, mr, 0, :])
+    terms = bt.contract('tab,th->tahb', cross, op[0, mr, 0, :])
     out = add_terms(out, (mr, qr), terms, paths.env_rows[0])
     for group in (1, 2):
         dst, src, ql, qr, ml = paths.site[group]
@@ -174,11 +180,11 @@ def transfer(env, root, op, plan, leg, *, reverse=False):
         work = jnp.einsum('txhy,tyib->txhib', left, root[src])
         cross = jnp.einsum('txia,txhib->tahb', root[dst].conj(), work)
         if group == 1:
-            closed = jnp.einsum('tahb,th->tab', cross, op[ml, 3, :, 0])
+            closed = bt.contract('tahb,th->tab', cross, op[ml, 3, :, 0])
             channel = add_terms(out[3, :, :, 0, :], qr, closed, paths.env_rows[1])
             out = out.at[3, :, :, 0, :].set(channel)
         else:
-            passed = jnp.einsum('tahb,thv->tavb', cross, op[ml, ml])
+            passed = bt.contract('tahb,thv->tavb', cross, op[ml, ml])
             out = add_terms(out, (ml, qr), passed, paths.env_rows[2])
     return out[::-1, ::-1] if reverse else out
 
@@ -230,13 +236,13 @@ def _evolve(state, left, op, right, dt, plan, mask, krylov_dim, conserve):
             w = op.conj() if site and leg else op
             if kind == 'right':
                 r = er[ch, qr]
-                a = jnp.einsum('tv,tzvb->tzb', w[0, ch, 0], r) if site else r[:, :, 0, :]
+                a = bt.contract('tv,tzvb->tzb', w[0, ch, 0], r) if site else r[:, :, 0, :]
             elif kind == 'left':
                 l = el[ch, ql]
-                a = jnp.einsum('txhy,th->txy', l, w[ch, 3, :, 0]) if site else l[:, :, 0, :]
+                a = bt.contract('txhy,th->txy', l, w[ch, 3, :, 0]) if site else l[:, :, 0, :]
             else:
                 a, r = el[ch, ql], er[ch, qr]
-                second.append(jnp.einsum('thv,tzvb->tzhb', w[ch, ch], r) if site else r)
+                second.append(bt.contract('thv,tzvb->tzhb', w[ch, ch], r) if site else r)
             sources.append(src)
             targets.append(dst)
             active = mask[dst].reshape((-1,) + (1,) * (a.ndim - 1))

@@ -10,7 +10,7 @@ import numpy as np
 
 from tnbt import bt
 from tnbt.evolve import tdvp
-from tnbt.tn.sector_electronic import add_terms, charge_edges, electronic_plan
+from tnbt.tn.sector_electronic import absorb_left, add_terms, charge_edges, electronic_plan
 
 
 class CutSide(NamedTuple):
@@ -255,18 +255,18 @@ def _factors(left, right, wl, wr, el, er, plan, parents, children):
         prefix = jnp.zeros((4, e, b, a, h, b), left.dtype)
         suffix = jnp.zeros((4, e, h, b, a, b), right.dtype)
         dst, src, _, _, m = paths.starts
-        terms = jnp.einsum('txib,th->txihb', left[src], w[0, m, 0])
+        terms = bt.contract('txib,th->txihb', left[src], w[0, m, 0])
         prefix = prefix.at[m, dst].set(terms, unique_indices=True)
         dst, src, ql, _, m = paths.site[1]
-        tensors = jnp.einsum('txhy,th,tyib->txib', le[m, ql], w[m, 3, :, 0], left[src])
+        tensors = jnp.einsum('txy,tyib->txib', bt.contract('txhy,th->txy', le[m, ql], w[m, 3, :, 0]), left[src])
         direct_terms = add_terms(prefix[3, :, :, :, 0], dst, tensors, paths.closing_edges)
         prefix = prefix.at[3, :, :, :, 0].set(direct_terms)
-        closed = jnp.einsum('th,tbiz->thbiz', v[m, 3, :, 0], right[src])
+        closed = bt.contract('th,tbiz->thbiz', v[m, 3, :, 0], right[src])
         suffix = suffix.at[m, dst].set(closed, unique_indices=True)
         dst, src, ql, qr, m = paths.site[2]
-        passed = jnp.einsum('txhy,thv,tyib->txivb', le[m, ql], w[m, m], left[src])
+        passed = jnp.einsum('txvy,tyib->txivb', bt.contract('txhy,thv->txvy', le[m, ql], w[m, m]), left[src])
         prefix = prefix.at[m, dst].add(passed, unique_indices=True)
-        passed = jnp.einsum('thv,tzvu,tbiu->thbiz', v[m, m], re[m, qr], right[src])
+        passed = jnp.einsum('tzhu,tbiu->thbiz', bt.contract('thv,tzvu->tzhu', v[m, m], re[m, qr]), right[src])
         suffix = suffix.at[m, dst].add(passed, unique_indices=True)
         # Parents/children are lexicographic. For fixed q the source charge
         # of channel 2 precedes q, and the source of channel 1 follows q.
@@ -286,9 +286,11 @@ def expand(iso, bond, left, right, wl, wr, el, er, side, probes, extent, *,
     if not any(sector) or probes.shape[-1] == 0:
         return iso, bond
     plan = electronic_plan(sector)
+    iso_raw = iso
+    rebuild_return = reverse and right is None
     # Reverse charge index is Q-1-i in the rectangular lexicographic lattice.
     if reverse:
-        left, right = (r[plan.mirror].swapaxes(1, 3) for r in (right, left))
+        left, right = (None if rebuild_return else right[plan.mirror].swapaxes(1, 3)), left[plan.mirror].swapaxes(1, 3)
         iso = iso[plan.mirror].swapaxes(1, 3)
         wl, wr = (w[::-1, ::-1].transpose(1, 0, 3, 2) for w in (wr, wl))
         el, er = (tuple(None if e is None else e[::-1, ::-1] for e in pair) for pair in (er, el))
@@ -309,7 +311,8 @@ def expand(iso, bond, left, right, wl, wr, el, er, side, probes, extent, *,
             (counts > side.budget) & jnp.any(probes != 0, axis=1))
 
     def enrich(_):
-        direct, lhs, rhs = _factors(left, right, wl, wr, el, er, plan, parents, children)
+        local_left = absorb_left(bond, iso_raw, plan)[plan.mirror].swapaxes(1, 3) if rebuild_return else left
+        direct, lhs, rhs = _factors(local_left, right, wl, wr, el, er, plan, parents, children)
         count = min(capacity, frame.shape[1], direct.shape[-1] + lhs.shape[1]*rhs.shape[-1])
         samples = min(count + tdvp._CBE_OVERSAMPLE, direct.shape[-1] + lhs.shape[1]*rhs.shape[-1])
         return tdvp._grow_cbe(frame, direct * mask[:, :, None], lhs * mask[:, None, :, None], rhs,

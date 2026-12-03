@@ -68,15 +68,32 @@ class OpticalCheckpoint:
             finally:
                 Path(tmp.name).unlink(missing_ok=True)
 
+    def clear(self):
+        self.path.unlink(missing_ok=True)
+
+    def _read_manifest(self, data):
+        version, key, tree = json.loads(str(data['manifest']))
+        if version != _FORMAT or key != self.key:
+            raise ValueError('Checkpoint belongs to a different optical calculation or format.')
+        return tree
+
+    def matches(self):
+        """Verify that this checkpoint exists and matches the current experiment key without loading arrays."""
+        try:
+            archive = np.load(self.path, allow_pickle=False)
+        except FileNotFoundError:
+            return False
+        with archive as data:
+            self._read_manifest(data)
+            return True
+
     def load(self, *, array=np.asarray):
         try:
             archive = np.load(self.path, allow_pickle=False)
         except FileNotFoundError:
             return None
         with archive as data:
-            version, key, tree = json.loads(str(data['manifest']))
-            if version != _FORMAT or key != self.key:
-                raise ValueError('Checkpoint belongs to a different optical calculation or format.')
+            tree = self._read_manifest(data)
 
             arrays = {}
 
@@ -109,16 +126,31 @@ class OpticalPreparation:
         self.material = material
         self.stride = stride
 
+    def path(self, name):
+        return None if self.directory is None else self.directory / f'{name}.npz'
+
+    def size(self, name):
+        target = self.path(name)
+        if target is None:
+            raise FileNotFoundError(f'Missing prepared optical result {name}.')
+        return target.stat().st_size
+
+    def exists(self, name):
+        target = self.path(name)
+        return False if target is None else OpticalCheckpoint(target, self.key).matches()
+
     def load(self, name, *, stage_host=False):
-        if self.directory is None:
+        target = self.path(name)
+        if target is None:
             return None
-        stored = OpticalCheckpoint(self.directory / f'{name}.npz', self.key).load(
+        stored = OpticalCheckpoint(target, self.key).load(
             array=np.asarray if stage_host else self.material.restore_array)
         return None if stored is None else stored['result']
 
     def save(self, name, value):
-        if self.directory is not None:
-            OpticalCheckpoint(self.directory / f'{name}.npz', self.key).save(dict(result=value))
+        target = self.path(name)
+        if target is not None:
+            OpticalCheckpoint(target, self.key).save(dict(result=value))
 
     def result(self, name, compute=None, *, stage_host=False):
         stored = self.load(name, stage_host=stage_host)

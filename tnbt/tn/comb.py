@@ -525,7 +525,7 @@ def _fit_gaussian_arms_gpu(arms, grams, arm_rank, *, metrics, primal, seed):
                 data = jnp.asarray(np.stack([
                     np.stack([bt.pad_chain(c, width) for c in arms[i]], axis=1) for i in chunk
                 ]))
-                gram_arr = jnp.asarray(np.stack([np.stack(grams[i]) for i in chunk]))
+                gram_arr = jnp.stack([jnp.stack(grams[i]) for i in chunk])
             else:
                 data = jnp.stack([
                     jnp.stack([bt.pad_chain(c, width) for c in arms[i]], axis=1) for i in chunk

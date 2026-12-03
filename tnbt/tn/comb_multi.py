@@ -482,6 +482,58 @@ def prepare_bra_batch(states, pair_mats=None, log_scales=None):
     return roots, arms, scales
 
 
+def pack_host_bra_batch(states, log_scales, *, ensemble_shape, dtype):
+    """Pack orthonormal-metric host detector frames directly in NumPy (1x host RAM, zero GPU traffic)."""
+    e_ndim = len(ensemble_shape)
+    n_t3 = len(states)
+    n_sites = len(states[0][0])
+    lead = (slice(None),) * e_ndim
+    physical = tuple(
+        max((core.shape[-2] for r, _ in states for core in r[s].values()), default=1)
+        for s in range(n_sites)
+    )
+    widths = tuple(
+        max(1, *(max(a[s].shape[-3], a[s].shape[-1]) for _, a in states))
+        for s in range(n_sites)
+    )
+    bonds = [{(0, 0): 1}] + [{} for _ in range(n_sites)]
+    for roots, _ in states:
+        for s, root in enumerate(roots):
+            for (l, r), core in root.items():
+                bonds[s][l] = max(bonds[s].get(l, 0), core.shape[-3])
+                bonds[s + 1][r] = max(bonds[s + 1].get(r, 0), core.shape[-1])
+    packed_roots, packed_arms = [], []
+    for s in range(n_sites):
+        packed = {}
+        keys = sorted(set.union(*(set(roots[s]) for roots, _ in states)))
+        for l, r in keys:
+            target = (bonds[s][l], physical[s], bonds[s + 1][r])
+            full = all((l, r) in roots[s] and roots[s][l, r].shape[-3:] == target for roots, _ in states)
+            buf = (np.empty if full else np.zeros)((*ensemble_shape, n_t3, *target), dtype=dtype)
+            for t, (roots, _) in enumerate(states):
+                core = roots[s].get((l, r))
+                if core is not None:
+                    buf[(*lead, t, slice(None, core.shape[-3]), slice(None, core.shape[-2]),
+                         slice(None, core.shape[-1]))] = core
+            packed[l, r] = buf
+        packed_roots.append(packed)
+        a0 = states[0][1][s]
+        w = widths[s]
+        shape = (*ensemble_shape, n_t3, a0.shape[-4], w, a0.shape[-2], w)
+        if a0.shape[-4] == 0:
+            abuf = np.empty(shape, dtype=a0.dtype)
+        else:
+            full = all(arms[s].shape[-3] == w and arms[s].shape[-1] == w for _, arms in states)
+            abuf = (np.empty if full else np.zeros)(shape, dtype=a0.dtype)
+            for t, (_, arms) in enumerate(states):
+                a = arms[s]
+                abuf[(*lead, t, slice(None), slice(None, a.shape[-3]),
+                      slice(None), slice(None, a.shape[-1]))] = a
+        packed_arms.append(abuf)
+    scales = tuple(np.broadcast_to(np.asarray(sc), ensemble_shape).copy() for sc in log_scales)
+    return packed_roots, tuple(packed_arms), scales
+
+
 def detector_inner(detectors, ket_roots, ket_arms, *, batched=False):
     """Contract all detectors against one ket or a batch of pump-delay kets."""
     roots, arms, scales = detectors

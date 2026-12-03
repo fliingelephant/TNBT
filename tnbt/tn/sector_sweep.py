@@ -383,6 +383,9 @@ def apply(state, mpo, duration, center, cap, *, probes, k_exp, krylov_dim, space
     operators, streams, guide = prepared
     arm = max(site[0][1][1] for site in state.shapes)
     packed = state.resized(width, arm)
+    work_dtype = jnp.result_type(packed[0], operators[0], 0j)
+    if packed[0].dtype != work_dtype:
+        packed = tuple(block.astype(work_dtype) for block in packed)
     lanes = packed[0].shape[0]
     physical = _physical(spaces, identities, sector=sector, arm=arm, budget=cap, lanes=lanes, length=len(packed))
     sites = []

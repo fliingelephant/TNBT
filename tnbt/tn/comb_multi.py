@@ -524,7 +524,7 @@ def prepare_bra_batch(states, pair_mats=None, log_scales=None):
     return roots, arms, scales
 
 
-def pack_host_bra_batch(states, log_scales, *, ensemble_shape, dtype):
+def pack_host_bra_batch(states, log_scales, *, ensemble_shape, dtype=None):
     """Pack orthonormal-metric host detector frames directly in NumPy (1x host RAM, zero GPU traffic)."""
     e_ndim = len(ensemble_shape)
     n_t3 = len(states)
@@ -550,8 +550,10 @@ def pack_host_bra_batch(states, log_scales, *, ensemble_shape, dtype):
         keys = sorted(set.union(*(set(roots[s]) for roots, _ in states)))
         for l, r in keys:
             target = (bonds[s][l], physical[s], bonds[s + 1][r])
-            full = all((l, r) in roots[s] and roots[s][l, r].shape[-3:] == target for roots, _ in states)
-            buf = (np.empty if full else np.zeros)((*ensemble_shape, n_t3, *target), dtype=dtype)
+            present = [roots[s][l, r] for roots, _ in states if (l, r) in roots[s]]
+            block_dtype = np.result_type(*(c.dtype for c in present)) if present else dtype
+            full = len(present) == n_t3 and all(c.shape[-3:] == target for c in present)
+            buf = (np.empty if full else np.zeros)((*ensemble_shape, n_t3, *target), dtype=block_dtype)
             for t, (roots, _) in enumerate(states):
                 core = roots[s].get((l, r))
                 if core is not None:
@@ -561,12 +563,13 @@ def pack_host_bra_batch(states, log_scales, *, ensemble_shape, dtype):
         packed_roots.append(packed)
         a0 = states[0][1][s]
         w = widths[s]
+        arm_dtype = np.result_type(*(arms[s].dtype for _, arms in states))
         shape = (*ensemble_shape, n_t3, a0.shape[-4], w, a0.shape[-2], w)
         if a0.shape[-4] == 0:
-            abuf = np.empty(shape, dtype=a0.dtype)
+            abuf = np.empty(shape, dtype=arm_dtype)
         else:
             full = all(arms[s].shape[-3] == w and arms[s].shape[-1] == w for _, arms in states)
-            abuf = (np.empty if full else np.zeros)(shape, dtype=a0.dtype)
+            abuf = (np.empty if full else np.zeros)(shape, dtype=arm_dtype)
             for t, (_, arms) in enumerate(states):
                 a = arms[s]
                 abuf[(*lead, t, slice(None), slice(None, a.shape[-3]),

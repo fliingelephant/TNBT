@@ -104,11 +104,11 @@ class FrenkelMaterial:
         if any(x.shape[axis] != count for x in jax.tree.leaves(state)):
             raise ValueError(f'Packed state batch width does not match expected count {count}.')
         lead = (slice(None),) * axis
-        # Materialize owned contiguous copies for host NumPy arrays so slices do not pin
-        # the full K-wide packed buffer across later passes or thinning.
+        # Always copy host NumPy slices into owned C-order buffers so single-draw
+        # or thinned lanes never pin the full K-wide packed parent array.
         def take(x, i):
             part = x[(*lead, i)]
-            return np.ascontiguousarray(part) if isinstance(x, np.ndarray) else part
+            return np.array(part, order='C', copy=True) if isinstance(x, np.ndarray) else part
         return [jax.tree.map(lambda x, i=i: take(x, i), state) for i in range(count)]
 
     def state_bytes(self, state, target_ranks):

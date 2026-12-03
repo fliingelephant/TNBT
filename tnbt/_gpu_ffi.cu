@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cuda_runtime.h>
 #include <cuComplex.h>
 #include <math.h>
@@ -244,10 +245,17 @@ __global__ void svd_left_z128_kernel(
 }
 
 // ============================================================================
-// 2. Scale-safe 128-thread SMEM Householder QR (C128, M<=256, N<=8, M>=N)
-//    Templated NEED_Q=true (Q, R) and NEED_Q=false (R-only, skips Q accumulation)
+// 2. Scale-safe Warp-Parallel Householder QR (C128, M >= N >= 1)
+//    - Templated NEED_Q=true (Q, R) and NEED_Q=false (R-only, skips Q accum).
+//    - Templated USE_SMEM=true (exact dynamic SMEM, 0 wasted padding, odd stride
+//      for 0 bank conflicts) and USE_SMEM=false (column-major L2/global workspace
+//      with vr/vi/taus in SMEM for very tall matrices).
+//    - R written directly to R_out (strict lower triangle zeroed up front,
+//      upper triangle written once per column j) so R consumes 0 SMEM.
+//    - Trailing column updates and Q accumulation are warp-parallel across
+//      columns with pure warp-shuffle reductions (0 barriers inside column loop).
 // ============================================================================
-__device__ inline double block_reduce_max(double val, double* warp_buf, int tid) {
+__device__ inline double block_reduce_max(double val, double* warp_buf, int tid, int nwarps) {
     for (int off = 16; off > 0; off >>= 1) {
         double o = __shfl_down_sync(0xffffffff, val, off);
         if (o > val) val = o;
@@ -255,204 +263,438 @@ __device__ inline double block_reduce_max(double val, double* warp_buf, int tid)
     if ((tid & 31) == 0) warp_buf[tid >> 5] = val;
     __syncthreads();
     double mx = warp_buf[0];
-    for (int w = 1; w < 4; ++w) if (warp_buf[w] > mx) mx = warp_buf[w];
+    for (int w = 1; w < nwarps; ++w) {
+        if (warp_buf[w] > mx) mx = warp_buf[w];
+    }
     __syncthreads();
     return mx;
 }
 
-__device__ inline double block_reduce_sum(double val, double* warp_buf, int tid) {
+__device__ inline double block_reduce_sum(double val, double* warp_buf, int tid, int nwarps) {
     for (int off = 16; off > 0; off >>= 1)
         val += __shfl_down_sync(0xffffffff, val, off);
     if ((tid & 31) == 0) warp_buf[tid >> 5] = val;
     __syncthreads();
-    double s = warp_buf[0] + warp_buf[1] + warp_buf[2] + warp_buf[3];
+    double s = warp_buf[0];
+    for (int w = 1; w < nwarps; ++w) s += warp_buf[w];
     __syncthreads();
     return s;
 }
 
-template <bool NEED_Q>
-__global__ void hh_qr_z128_kernel(
+template <bool NEED_Q, bool USE_SMEM>
+__global__ __launch_bounds__(512, 1) void hh_qr_z128_kernel(
     const cuDoubleComplex* __restrict__ A_in,
     cuDoubleComplex* __restrict__ Q_out,
     cuDoubleComplex* __restrict__ R_out,
+    cuDoubleComplex* __restrict__ W_buf,
     int M, int N)
 {
     int b = blockIdx.x;
     int tid = threadIdx.x;
+    int nthreads = blockDim.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int nwarps = nthreads >> 5;
 
-    __shared__ double Ar[256][9];
-    __shared__ double Ai[256][9];
-    __shared__ double Rr[8][9];
-    __shared__ double Ri[8][9];
-    __shared__ double vr[256];
-    __shared__ double vi[256];
-    __shared__ double taus[8];
-    __shared__ double wbuf[4];
+    extern __shared__ double smem[];
+    __shared__ double wbuf[16];
+    __shared__ double s_tau, s_half;
+
+    int stride = N | 1; // Odd stride => gcd(stride, 16) == 1 => 0 SMEM bank conflicts
+    double* Ar = nullptr;
+    double* Ai = nullptr;
+    double* vr = nullptr;
+    double* vi = nullptr;
+    double* taus = nullptr;
+    cuDoubleComplex* Wb = nullptr;
+
+    if constexpr (USE_SMEM) {
+        Ar = smem;
+        Ai = Ar + (size_t)M * stride;
+        vr = Ai + (size_t)M * stride;
+        vi = vr + M;
+        if constexpr (NEED_Q) taus = vi + M;
+    } else {
+        Wb = W_buf + (size_t)b * N * M;
+        vr = smem;
+        vi = vr + M;
+        if constexpr (NEED_Q) taus = vi + M;
+    }
+
+    auto get_a = [&](int i, int c, double& xr, double& xi) {
+        if constexpr (USE_SMEM) {
+            size_t idx = (size_t)i * stride + c;
+            xr = Ar[idx];
+            xi = Ai[idx];
+        } else {
+            cuDoubleComplex z = Wb[(size_t)c * M + i];
+            xr = z.x;
+            xi = z.y;
+        }
+    };
+    auto set_a = [&](int i, int c, double xr, double xi) {
+        if constexpr (USE_SMEM) {
+            size_t idx = (size_t)i * stride + c;
+            Ar[idx] = xr;
+            Ai[idx] = xi;
+        } else {
+            Wb[(size_t)c * M + i] = make_cuDoubleComplex(xr, xi);
+        }
+    };
 
     const cuDoubleComplex* Ab = A_in + (size_t)b * M * N;
+    cuDoubleComplex* Rb = R_out + (size_t)b * N * N;
     int total = M * N;
     int any_bad = 0;
-    for (int e = tid; e < total; e += 128) {
+    for (int e = tid; e < total; e += nthreads) {
         int i = e / N, j = e - i * N;
         cuDoubleComplex z = Ab[e];
         if (!isfinite(z.x) || !isfinite(z.y)) any_bad = 1;
-        Ar[i][j] = z.x; Ai[i][j] = z.y;
-    }
-    if (tid < 64) {
-        int r = tid >> 3, c = tid & 7;
-        Rr[r][c] = 0.0; Ri[r][c] = 0.0;
+        set_a(i, j, z.x, z.y);
     }
     if (__syncthreads_or(any_bad)) {
         if constexpr (NEED_Q) {
             cuDoubleComplex* Qb = Q_out + (size_t)b * M * N;
-            for (int e = tid; e < total; e += 128) Qb[e] = make_cuDoubleComplex(NAN, NAN);
+            for (int e = tid; e < total; e += nthreads) Qb[e] = make_cuDoubleComplex(NAN, NAN);
         }
-        cuDoubleComplex* Rb = R_out + (size_t)b * N * N;
-        for (int e = tid; e < N * N; e += 128) Rb[e] = make_cuDoubleComplex(NAN, NAN);
+        for (int e = tid; e < N * N; e += nthreads) Rb[e] = make_cuDoubleComplex(NAN, NAN);
         return;
     }
 
-    const double headroom = 1024.0;
+    // Zero strict lower triangle of R_out up front (disjoint from upper triangle i <= j written below).
+    for (int e = tid; e < N * N; e += nthreads) {
+        int i = e / N, j = e - i * N;
+        if (i > j) Rb[e] = make_cuDoubleComplex(0.0, 0.0);
+    }
+
+    // Exact match to bt._householder_qr: headroom = 2 ** ceil(log2(4 * M)).
+    const double headroom = ldexp(1.0, 32 - __clz((unsigned int)(4 * M - 1)));
+    const double inv_headroom = 1.0 / headroom;
     const double dmax = 1.7976931348623157e+308;
     const double dtiny = 2.2250738585072014e-308;
+    const double inv_dtiny = 1.0 / dtiny; // Exact power of 2 (2^+1022)
     const double limit = dmax / headroom;
+    const double half_limit = 0.5 * limit;
     const double small_thr = dtiny * headroom;
 
     for (int j = 0; j < N; ++j) {
         double lmax = 0.0;
         int has_sub = 0;
-        for (int i = j + tid; i < M; i += 128) {
-            double xr = Ar[i][j], xi = Ai[i][j];
+        for (int i = j + tid; i < M; i += nthreads) {
+            double xr, xi;
+            get_a(i, j, xr, xi);
             double mx = fmax(fabs(xr), fabs(xi));
             if (mx > lmax) lmax = mx;
             if (i > j && (xr != 0.0 || xi != 0.0)) has_sub = 1;
         }
         int active_col = __syncthreads_or(has_sub);
-        double peak = block_reduce_max(lmax, wbuf, tid);
-        if (tid < j) { Rr[tid][j] = Ar[tid][j]; Ri[tid][j] = Ai[tid][j]; }
+        double peak = block_reduce_max(lmax, wbuf, tid, nwarps);
+
+        for (int i = tid; i < j; i += nthreads) {
+            double xr, xi;
+            get_a(i, j, xr, xi);
+            Rb[(size_t)i * N + j] = make_cuDoubleComplex(xr, xi);
+        }
+
         if (!active_col || peak == 0.0) {
-            if (tid == 0) { Rr[j][j] = Ar[j][j]; Ri[j][j] = Ai[j][j]; taus[j] = 0.0; }
+            if (tid == 0) {
+                double xr, xi;
+                get_a(j, j, xr, xi);
+                Rb[(size_t)j * N + j] = make_cuDoubleComplex(xr, xi);
+                if constexpr (NEED_Q) taus[j] = 0.0;
+            }
             if constexpr (NEED_Q) {
-                for (int i = j + tid; i < M; i += 128) { Ar[i][j] = 0.0; Ai[i][j] = 0.0; }
+                for (int i = j + tid; i < M; i += nthreads) set_a(i, j, 0.0, 0.0);
             }
             __syncthreads();
             continue;
         }
+
         double pre = (peak < 1e-300) ? 1e300 : 1.0;
         double pk_eff = peak * pre;
         double lsum = 0.0;
-        for (int i = j + tid; i < M; i += 128) {
-            double sr = (Ar[i][j] * pre) / pk_eff, si = (Ai[i][j] * pre) / pk_eff;
-            vr[i] = sr; vi[i] = si;
+        for (int i = j + tid; i < M; i += nthreads) {
+            double xr, xi;
+            get_a(i, j, xr, xi);
+            double sr = (xr * pre) / pk_eff;
+            double si = (xi * pre) / pk_eff;
+            vr[i] = sr;
+            vi[i] = si;
             lsum = fma(sr, sr, fma(si, si, lsum));
         }
-        double s2_tot = block_reduce_sum(lsum, wbuf, tid);
+        double s2_tot = block_reduce_sum(lsum, wbuf, tid, nwarps);
         double inv_n = fast_rsqrt_f64(s2_tot);
         double norm = s2_tot * inv_n;
-        __shared__ double s_tau, s_half;
+
         if (tid == 0) {
             double ar = vr[j] * inv_n, ai = vi[j] * inv_n;
             double mod = hypot(ar, ai);
             double pr = (mod > 0.0) ? (ar / mod) : 1.0;
             double pi = (mod > 0.0) ? (ai / mod) : 0.0;
             double tau = 1.0 + mod;
-            s_tau = tau; s_half = 0.5 * tau; taus[j] = tau;
-            Rr[j][j] = (-pr * norm) * peak; Ri[j][j] = (-pi * norm) * peak;
-            vr[j] = (ar + pr) / tau; vi[j] = (ai + pi) / tau;
-            if constexpr (NEED_Q) { Ar[j][j] = vr[j]; Ai[j][j] = vi[j]; }
+            s_tau = tau;
+            s_half = 0.5 * tau;
+            if constexpr (NEED_Q) taus[j] = tau;
+            Rb[(size_t)j * N + j] = make_cuDoubleComplex((-pr * norm) * peak, (-pi * norm) * peak);
+            double vj_r = (ar + pr) / tau, vj_i = (ai + pi) / tau;
+            vr[j] = vj_r;
+            vi[j] = vj_i;
+            if constexpr (NEED_Q) set_a(j, j, vj_r, vj_i);
         }
         __syncthreads();
+
         double inv_nt = inv_n / s_tau;
-        for (int i = j + 1 + tid; i < M; i += 128) {
+        for (int i = j + 1 + tid; i < M; i += nthreads) {
             double xr = vr[i] * inv_nt, xi = vi[i] * inv_nt;
-            vr[i] = xr; vi[i] = xi;
-            if constexpr (NEED_Q) { Ar[i][j] = xr; Ai[i][j] = xi; }
+            vr[i] = xr;
+            vi[i] = xi;
+            if constexpr (NEED_Q) set_a(i, j, xr, xi);
         }
         __syncthreads();
+
+        // Warp-parallel trailing update: independent columns per warp, 0 inner barriers.
         double half = s_half;
-        for (int c = j + 1; c < N; ++c) {
-            double c_amp = 0.0, c_lterm = 0.0;
-            for (int i = j + tid; i < M; i += 128) {
+        for (int c = j + 1 + warp; c < N; c += nwarps) {
+            double c_amp = 0.0, dr = 0.0, di = 0.0;
+            for (int i = j + lane; i < M; i += 32) {
                 double vr_i = vr[i], vi_i = vi[i];
                 if (vr_i != 0.0 || vi_i != 0.0) {
-                    double amp = fmax(fabs(Ar[i][c]), fabs(Ai[i][c]));
+                    double xr, xi;
+                    get_a(i, c, xr, xi);
+                    double amp = fmax(fabs(xr), fabs(xi));
                     if (amp > c_amp) c_amp = amp;
-                    double lt = sqrt(vr_i * vr_i + vi_i * vi_i) * amp;
-                    if (lt > c_lterm) c_lterm = lt;
+                    dr = fma(vr_i, xr, fma(vi_i, xi, dr));
+                    di = fma(vr_i, xi, fma(-vi_i, xr, di));
                 }
             }
-            double max_amp = block_reduce_max(c_amp, wbuf, tid);
-            double max_lt  = block_reduce_max(c_lterm, wbuf, tid);
-            int is_small = (max_amp < small_thr);
-            double sc = is_small ? dtiny : ((max_lt > limit) ? headroom : 1.0);
-            double dr = 0.0, di = 0.0;
-            for (int i = j + tid; i < M; i += 128) {
-                double vr_i = vr[i], vi_i = vi[i];
-                if (vr_i != 0.0 || vi_i != 0.0) {
-                    double sr = Ar[i][c] / sc, si = Ai[i][c] / sc;
-                    dr = fma(vr_i, sr, fma(vi_i, si, dr));
-                    di = fma(vr_i, si, fma(-vi_i, sr, di));
+            for (int off = 16; off > 0; off >>= 1) {
+                double oa = __shfl_xor_sync(0xffffffff, c_amp, off);
+                if (oa > c_amp) c_amp = oa;
+            }
+            if (c_amp == 0.0) continue;
+
+            int is_small = 0;
+            double sc = 1.0, inv_sc = 1.0;
+            if (c_amp >= small_thr && c_amp <= half_limit) {
+                // Normal-scale fast path: |v_i| <= 1 so |v_i|*amp <= half_limit < limit,
+                // and sc == 1.0 identically; dr/di from Pass 1 are exact and overflow-free.
+                for (int off = 16; off > 0; off >>= 1) {
+                    dr += __shfl_xor_sync(0xffffffff, dr, off);
+                    di += __shfl_xor_sync(0xffffffff, di, off);
+                }
+            } else {
+                is_small = (c_amp < small_thr);
+                if (is_small) {
+                    sc = dtiny;
+                    inv_sc = inv_dtiny;
+                } else {
+                    double c_lterm = 0.0;
+                    for (int i = j + lane; i < M; i += 32) {
+                        double vr_i = vr[i], vi_i = vi[i];
+                        if (vr_i != 0.0 || vi_i != 0.0) {
+                            double xr, xi;
+                            get_a(i, c, xr, xi);
+                            double lt = sqrt(vr_i * vr_i + vi_i * vi_i) * fmax(fabs(xr), fabs(xi));
+                            if (lt > c_lterm) c_lterm = lt;
+                        }
+                    }
+                    for (int off = 16; off > 0; off >>= 1) {
+                        double ol = __shfl_xor_sync(0xffffffff, c_lterm, off);
+                        if (ol > c_lterm) c_lterm = ol;
+                    }
+                    if (c_lterm > limit) {
+                        sc = headroom;
+                        inv_sc = inv_headroom;
+                    }
+                }
+                dr = 0.0;
+                di = 0.0;
+                for (int i = j + lane; i < M; i += 32) {
+                    double vr_i = vr[i], vi_i = vi[i];
+                    if (vr_i != 0.0 || vi_i != 0.0) {
+                        double xr, xi;
+                        get_a(i, c, xr, xi);
+                        double sr = xr * inv_sc, si = xi * inv_sc;
+                        dr = fma(vr_i, sr, fma(vi_i, si, dr));
+                        di = fma(vr_i, si, fma(-vi_i, sr, di));
+                    }
+                }
+                for (int off = 16; off > 0; off >>= 1) {
+                    dr += __shfl_xor_sync(0xffffffff, dr, off);
+                    di += __shfl_xor_sync(0xffffffff, di, off);
                 }
             }
-            double dot_r = block_reduce_sum(dr, wbuf, tid) * half;
-            double dot_i = block_reduce_sum(di, wbuf, tid) * half;
-            for (int i = j + tid; i < M; i += 128) {
+
+            double dot_r = dr * half;
+            double dot_i = di * half;
+            for (int i = j + lane; i < M; i += 32) {
                 double vr_i = vr[i], vi_i = vi[i];
                 if (vr_i != 0.0 || vi_i != 0.0) {
+                    double xr, xi;
+                    get_a(i, c, xr, xi);
                     double pr = vr_i * dot_r - vi_i * dot_i;
                     double pi = vr_i * dot_i + vi_i * dot_r;
                     if (is_small) {
-                        double sr = Ar[i][c] / sc, si = Ai[i][c] / sc;
-                        Ar[i][c] = ((sr - pr) - pr) * sc; Ai[i][c] = ((si - pi) - pi) * sc;
+                        double sr = xr * inv_sc, si = xi * inv_sc;
+                        set_a(i, c, ((sr - pr) - pr) * sc, ((si - pi) - pi) * sc);
                     } else {
                         double cr = pr * sc, ci = pi * sc;
-                        Ar[i][c] = (Ar[i][c] - cr) - cr; Ai[i][c] = (Ai[i][c] - ci) - ci;
+                        set_a(i, c, (xr - cr) - cr, (xi - ci) - ci);
                     }
                 }
             }
-            __syncthreads();
         }
+        __syncthreads();
     }
 
     if constexpr (NEED_Q) {
         for (int j = N - 1; j >= 0; --j) {
             double tau = taus[j];
-            for (int i = j + tid; i < M; i += 128) { vr[i] = Ar[i][j]; vi[i] = Ai[i][j]; }
-            __syncthreads();
-            for (int i = tid; i < M; i += 128) { Ar[i][j] = (i == j) ? 1.0 : 0.0; Ai[i][j] = 0.0; }
+            for (int i = j + tid; i < M; i += nthreads) {
+                double xr, xi;
+                get_a(i, j, xr, xi);
+                vr[i] = xr;
+                vi[i] = xi;
+            }
+            __syncthreads(); // WAR barrier before overwriting column j with e_j
+            for (int i = tid; i < M; i += nthreads) {
+                set_a(i, j, (i == j) ? 1.0 : 0.0, 0.0);
+            }
             __syncthreads();
             if (tau > 0.0) {
-                for (int c = j; c < N; ++c) {
+                for (int c = j + warp; c < N; c += nwarps) {
                     double dr = 0.0, di = 0.0;
-                    for (int i = j + tid; i < M; i += 128) {
+                    for (int i = j + lane; i < M; i += 32) {
                         double vr_i = vr[i], vi_i = vi[i];
-                        double qr = Ar[i][c], qi = Ai[i][c];
+                        double qr, qi;
+                        get_a(i, c, qr, qi);
                         dr = fma(vr_i, qr, fma(vi_i, qi, dr));
                         di = fma(vr_i, qi, fma(-vi_i, qr, di));
                     }
-                    double wr = block_reduce_sum(dr, wbuf, tid) * tau;
-                    double wi = block_reduce_sum(di, wbuf, tid) * tau;
-                    for (int i = j + tid; i < M; i += 128) {
-                        double vr_i = vr[i], vi_i = vi[i];
-                        Ar[i][c] -= (vr_i * wr - vi_i * wi);
-                        Ai[i][c] -= (vr_i * wi + vi_i * wr);
+                    for (int off = 16; off > 0; off >>= 1) {
+                        dr += __shfl_xor_sync(0xffffffff, dr, off);
+                        di += __shfl_xor_sync(0xffffffff, di, off);
                     }
-                    __syncthreads();
+                    double wr = dr * tau, wi = di * tau;
+                    for (int i = j + lane; i < M; i += 32) {
+                        double vr_i = vr[i], vi_i = vi[i];
+                        double qr, qi;
+                        get_a(i, c, qr, qi);
+                        set_a(i, c, qr - (vr_i * wr - vi_i * wi), qi - (vr_i * wi + vi_i * wr));
+                    }
                 }
+                __syncthreads();
             }
         }
         cuDoubleComplex* Qb = Q_out + (size_t)b * M * N;
-        for (int e = tid; e < total; e += 128) {
+        for (int e = tid; e < total; e += nthreads) {
             int i = e / N, j = e - i * N;
-            Qb[e] = make_cuDoubleComplex(Ar[i][j], Ai[i][j]);
+            double qr, qi;
+            get_a(i, j, qr, qi);
+            Qb[e] = make_cuDoubleComplex(qr, qi);
         }
     }
+}
 
-    cuDoubleComplex* Rb = R_out + (size_t)b * N * N;
-    for (int e = tid; e < N * N; e += 128) {
-        int i = e / N, j = e - i * N;
-        Rb[e] = (i <= j) ? make_cuDoubleComplex(Rr[i][j], Ri[i][j]) : make_cuDoubleComplex(0.0, 0.0);
+struct HhQrLimits {
+    size_t max_dyn_smem;
+    int max_threads;
+};
+
+template <bool NEED_Q, bool USE_SMEM>
+static HhQrLimits hh_qr_limits() {
+    static std::atomic<size_t> cached_smem[64] = {};
+    static std::atomic<int> cached_threads[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        cudaGetLastError();
+        return {0, 0};
     }
+    size_t v = cached_smem[dev].load(std::memory_order_acquire);
+    if (v != 0) {
+        return {v - 1, cached_threads[dev].load(std::memory_order_relaxed)};
+    }
+
+    int optin = 0;
+    if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess || optin <= 0) {
+        cudaGetLastError();
+        if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlock, dev) != cudaSuccess || optin <= 0) {
+            cudaGetLastError();
+            return {0, 0};
+        }
+    }
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr, hh_qr_z128_kernel<NEED_Q, USE_SMEM>) != cudaSuccess) {
+        cudaGetLastError();
+        return {0, 0};
+    }
+    size_t static_smem = attr.sharedSizeBytes;
+    size_t max_dyn = ((size_t)optin > static_smem) ? ((size_t)optin - static_smem) : 0;
+    if (max_dyn > 49152) {
+        if (cudaFuncSetAttribute(hh_qr_z128_kernel<NEED_Q, USE_SMEM>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int)max_dyn) != cudaSuccess) {
+            cudaGetLastError();
+            max_dyn = (49152 > static_smem) ? (49152 - static_smem) : 0;
+        }
+    }
+    int max_thr = attr.maxThreadsPerBlock;
+    cached_threads[dev].store(max_thr, std::memory_order_relaxed);
+    cached_smem[dev].store(max_dyn + 1, std::memory_order_release);
+    return {max_dyn, max_thr};
+}
+
+extern "C" size_t tnbt_hh_qr_max_dyn_smem(int need_q, int use_smem) {
+    if (need_q && use_smem) return hh_qr_limits<true, true>().max_dyn_smem;
+    if (!need_q && use_smem) return hh_qr_limits<false, true>().max_dyn_smem;
+    if (need_q && !use_smem) return hh_qr_limits<true, false>().max_dyn_smem;
+    return hh_qr_limits<false, false>().max_dyn_smem;
+}
+
+static inline size_t hh_qr_smem_bytes(int64_t M, int64_t N, bool need_q, bool use_smem) {
+    size_t elems = 2 * (size_t)M + (need_q ? (size_t)N : 0);
+    if (use_smem) {
+        size_t stride = (size_t)(N | 1);
+        elems += 2 * (size_t)M * stride;
+    }
+    return elems * sizeof(double);
+}
+
+static inline int hh_qr_threads(int64_t M, int64_t N, int max_threads) {
+    int nwarps = (N > 16) ? 16 : ((N > 4 || M > 128) ? 8 : 4);
+    int max_warps = max_threads >> 5;
+    if (max_warps < 1) max_warps = 1;
+    if (nwarps > max_warps) nwarps = max_warps;
+    if (nwarps > 16) nwarps = 16;
+    return nwarps * 32;
+}
+
+template <bool NEED_Q, bool USE_SMEM>
+static ffi::Error LaunchHhQr(cudaStream_t stream,
+                             ffi::Buffer<ffi::C128> A,
+                             cuDoubleComplex* Q_ptr,
+                             cuDoubleComplex* R_ptr,
+                             cuDoubleComplex* W_ptr) {
+    auto dims = A.dimensions();
+    int64_t ndim = dims.size();
+    int64_t M = dims[ndim - 2], N = dims[ndim - 1], batch = 1;
+    for (int64_t i = 0; i < ndim - 2; ++i) batch *= dims[i];
+    if (M < N || N < 0 || M < 0) {
+        return ffi::Error::InvalidArgument("hh_qr requires M >= N >= 0.");
+    }
+    if (batch > 0 && M > 0 && N > 0) {
+        HhQrLimits lim = hh_qr_limits<NEED_Q, USE_SMEM>();
+        size_t smem_bytes = hh_qr_smem_bytes(M, N, NEED_Q, USE_SMEM);
+        if (smem_bytes > lim.max_dyn_smem || lim.max_threads < 32) {
+            return ffi::Error::InvalidArgument("hh_qr shape exceeds device dynamic shared memory limit.");
+        }
+        int nthreads = hh_qr_threads(M, N, lim.max_threads);
+        hh_qr_z128_kernel<NEED_Q, USE_SMEM><<<(int)batch, nthreads, smem_bytes, stream>>>(
+            reinterpret_cast<const cuDoubleComplex*>(A.typed_data()),
+            Q_ptr, R_ptr, W_ptr, (int)M, (int)N);
+    }
+    cudaError_t err = cudaGetLastError();
+    return (err != cudaSuccess) ? ffi::Error::Internal(cudaGetErrorString(err)) : ffi::Error::Success();
 }
 
 ffi::Error SvdLeftImpl(cudaStream_t stream,
@@ -478,37 +720,44 @@ ffi::Error HhQrImpl(cudaStream_t stream,
                     ffi::Buffer<ffi::C128> A,
                     ffi::ResultBuffer<ffi::C128> Q,
                     ffi::ResultBuffer<ffi::C128> R) {
-    auto dims = A.dimensions();
-    int64_t ndim = dims.size();
-    int64_t M = dims[ndim - 2], N = dims[ndim - 1], batch = 1;
-    for (int64_t i = 0; i < ndim - 2; ++i) batch *= dims[i];
-    if (batch > 0 && M > 0 && N > 0) {
-        hh_qr_z128_kernel<true><<<(int)batch, 128, 0, stream>>>(
-            reinterpret_cast<const cuDoubleComplex*>(A.typed_data()),
-            reinterpret_cast<cuDoubleComplex*>(Q->typed_data()),
-            reinterpret_cast<cuDoubleComplex*>(R->typed_data()),
-            (int)M, (int)N);
-    }
-    cudaError_t err = cudaGetLastError();
-    return (err != cudaSuccess) ? ffi::Error::Internal(cudaGetErrorString(err)) : ffi::Error::Success();
+    return LaunchHhQr<true, true>(
+        stream, A,
+        reinterpret_cast<cuDoubleComplex*>(Q->typed_data()),
+        reinterpret_cast<cuDoubleComplex*>(R->typed_data()),
+        nullptr);
 }
 
 ffi::Error HhQrRImpl(cudaStream_t stream,
                      ffi::Buffer<ffi::C128> A,
                      ffi::ResultBuffer<ffi::C128> R) {
-    auto dims = A.dimensions();
-    int64_t ndim = dims.size();
-    int64_t M = dims[ndim - 2], N = dims[ndim - 1], batch = 1;
-    for (int64_t i = 0; i < ndim - 2; ++i) batch *= dims[i];
-    if (batch > 0 && M > 0 && N > 0) {
-        hh_qr_z128_kernel<false><<<(int)batch, 128, 0, stream>>>(
-            reinterpret_cast<const cuDoubleComplex*>(A.typed_data()),
-            nullptr,
-            reinterpret_cast<cuDoubleComplex*>(R->typed_data()),
-            (int)M, (int)N);
-    }
-    cudaError_t err = cudaGetLastError();
-    return (err != cudaSuccess) ? ffi::Error::Internal(cudaGetErrorString(err)) : ffi::Error::Success();
+    return LaunchHhQr<false, true>(
+        stream, A,
+        nullptr,
+        reinterpret_cast<cuDoubleComplex*>(R->typed_data()),
+        nullptr);
+}
+
+ffi::Error HhQrLargeImpl(cudaStream_t stream,
+                         ffi::Buffer<ffi::C128> A,
+                         ffi::ResultBuffer<ffi::C128> Q,
+                         ffi::ResultBuffer<ffi::C128> R,
+                         ffi::ResultBuffer<ffi::C128> W) {
+    return LaunchHhQr<true, false>(
+        stream, A,
+        reinterpret_cast<cuDoubleComplex*>(Q->typed_data()),
+        reinterpret_cast<cuDoubleComplex*>(R->typed_data()),
+        reinterpret_cast<cuDoubleComplex*>(W->typed_data()));
+}
+
+ffi::Error HhQrRLargeImpl(cudaStream_t stream,
+                          ffi::Buffer<ffi::C128> A,
+                          ffi::ResultBuffer<ffi::C128> R,
+                          ffi::ResultBuffer<ffi::C128> W) {
+    return LaunchHhQr<false, false>(
+        stream, A,
+        nullptr,
+        reinterpret_cast<cuDoubleComplex*>(R->typed_data()),
+        reinterpret_cast<cuDoubleComplex*>(W->typed_data()));
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
@@ -532,4 +781,21 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<ffi::Buffer<ffi::C128>>()
+        .Ret<ffi::Buffer<ffi::C128>>());
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    HhQrLargeHandler, HhQrLargeImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::C128>>()
+        .Ret<ffi::Buffer<ffi::C128>>()
+        .Ret<ffi::Buffer<ffi::C128>>()
+        .Ret<ffi::Buffer<ffi::C128>>());
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    HhQrRLargeHandler, HhQrRLargeImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::C128>>()
+        .Ret<ffi::Buffer<ffi::C128>>()
         .Ret<ffi::Buffer<ffi::C128>>());

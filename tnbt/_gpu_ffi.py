@@ -20,6 +20,7 @@ import jax.numpy as jnp
 
 _STATE = None
 _LIB = None
+_MAX_QR_DYN_SMEM = ((0, 0), (0, 0))
 
 
 def _find_nvcc():
@@ -74,7 +75,7 @@ def _env_disabled():
 
 def available():
     """Return True if CUDA FFI kernels are compiled and registered for this process."""
-    global _STATE, _LIB
+    global _STATE, _LIB, _MAX_QR_DYN_SMEM
     if _STATE is not None:
         return _STATE
     if _env_disabled() or jax.default_backend() != 'gpu':
@@ -113,9 +114,17 @@ def available():
             finally:
                 tmp.unlink(missing_ok=True)
         lib = ctypes.CDLL(str(target))
+        lib.tnbt_hh_qr_max_dyn_smem.argtypes = [ctypes.c_int, ctypes.c_int]
+        lib.tnbt_hh_qr_max_dyn_smem.restype = ctypes.c_size_t
         jax.ffi.register_ffi_target('tnbt_svd_left_z128', jax.ffi.pycapsule(lib.SvdLeftHandler), platform='CUDA')
         jax.ffi.register_ffi_target('tnbt_hh_qr_z128', jax.ffi.pycapsule(lib.HhQrHandler), platform='CUDA')
         jax.ffi.register_ffi_target('tnbt_hh_qr_r_z128', jax.ffi.pycapsule(lib.HhQrRHandler), platform='CUDA')
+        jax.ffi.register_ffi_target('tnbt_hh_qr_large_z128', jax.ffi.pycapsule(lib.HhQrLargeHandler), platform='CUDA')
+        jax.ffi.register_ffi_target('tnbt_hh_qr_r_large_z128', jax.ffi.pycapsule(lib.HhQrRLargeHandler), platform='CUDA')
+        _MAX_QR_DYN_SMEM = (
+            (int(lib.tnbt_hh_qr_max_dyn_smem(0, 0)), int(lib.tnbt_hh_qr_max_dyn_smem(0, 1))),
+            (int(lib.tnbt_hh_qr_max_dyn_smem(1, 0)), int(lib.tnbt_hh_qr_max_dyn_smem(1, 1))),
+        )
         _LIB = lib
         _STATE = True
     except Exception as exc:
@@ -124,6 +133,29 @@ def available():
                       RuntimeWarning, stacklevel=2)
         _STATE = False
     return _STATE
+
+
+def _hh_qr_smem_bytes(m, n, need_q, use_smem):
+    elems = 2 * m + (n if need_q else 0)
+    if use_smem:
+        elems += 2 * m * (n | 1)
+    return elems * 8
+
+
+def _hh_qr_mode(m, n, need_q):
+    if n < 1 or m < n or not available():
+        return None
+    q_idx = int(bool(need_q))
+    if _hh_qr_smem_bytes(m, n, need_q, True) <= _MAX_QR_DYN_SMEM[q_idx][1]:
+        return 'smem'
+    if _hh_qr_smem_bytes(m, n, need_q, False) <= _MAX_QR_DYN_SMEM[q_idx][0]:
+        return 'large'
+    return None
+
+
+def hh_qr_supports(m, n, *, need_q=True):
+    """Return True if CUDA FFI Householder QR supports complex128 shape (m, n)."""
+    return _hh_qr_mode(m, n, need_q) is not None
 
 
 def svd_left(matrix):
@@ -139,9 +171,18 @@ def svd_left(matrix):
 
 
 def hh_qr(matrix):
-    """Scale-safe reduced Householder QR for complex128 with 1 <= n <= 8 and n <= m <= 256."""
+    """Scale-safe reduced Householder QR for complex128 with m >= n >= 1 fitting device SMEM."""
     m, n = matrix.shape[-2], matrix.shape[-1]
     bs = matrix.shape[:-2]
+    if _hh_qr_mode(m, n, True) == 'large':
+        q, r, _ = jax.ffi.ffi_call(
+            'tnbt_hh_qr_large_z128',
+            (jax.ShapeDtypeStruct((*bs, m, n), jnp.complex128),
+             jax.ShapeDtypeStruct((*bs, n, n), jnp.complex128),
+             jax.ShapeDtypeStruct((*bs, n, m), jnp.complex128)),
+            vmap_method='broadcast_all',
+        )(matrix)
+        return q, r
     return jax.ffi.ffi_call(
         'tnbt_hh_qr_z128',
         (jax.ShapeDtypeStruct((*bs, m, n), jnp.complex128),
@@ -151,9 +192,17 @@ def hh_qr(matrix):
 
 
 def hh_qr_r(matrix):
-    """Scale-safe upper-triangular R factor for complex128 with 1 <= n <= 8 and n <= m <= 256."""
-    n = matrix.shape[-1]
+    """Scale-safe upper-triangular R factor for complex128 with m >= n >= 1 fitting device SMEM."""
+    m, n = matrix.shape[-2], matrix.shape[-1]
     bs = matrix.shape[:-2]
+    if _hh_qr_mode(m, n, False) == 'large':
+        r, _ = jax.ffi.ffi_call(
+            'tnbt_hh_qr_r_large_z128',
+            (jax.ShapeDtypeStruct((*bs, n, n), jnp.complex128),
+             jax.ShapeDtypeStruct((*bs, n, m), jnp.complex128)),
+            vmap_method='broadcast_all',
+        )(matrix)
+        return r
     return jax.ffi.ffi_call(
         'tnbt_hh_qr_r_z128',
         jax.ShapeDtypeStruct((*bs, n, n), jnp.complex128),

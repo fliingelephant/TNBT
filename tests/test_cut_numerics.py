@@ -163,12 +163,84 @@ def test_gpu_ffi_qr_multi_warp_shapes():
 
     assert _gpu_ffi.available(), 'CUDA FFI backend must be active on GPU for multi-warp QR regression.'
     rng = np.random.default_rng(0)
-    for m, n in ((64, 6), (168, 6), (224, 8), (256, 8)):
-        a = rng.standard_normal((16, m, n)) + 1j * rng.standard_normal((16, m, n))
-        q, r = map(np.asarray, jax.jit(jax.vmap(bt.qr))(jnp.asarray(a)))
-        np.testing.assert_allclose(q @ r, a, atol=1.e-12, rtol=0)
-        eye = np.broadcast_to(np.eye(n), (16, n, n))
+    shapes = (
+        (64, 6), (168, 6), (224, 8), (256, 8),
+        (48, 16), (48, 32), (64, 32), (60, 40),
+        (80, 16), (80, 32), (223, 15), (224, 16), (223, 31),
+        (224, 32), (280, 40), (384, 16), (528, 32), (1560, 16),
+    )
+    for m, n in shapes:
+        assert _gpu_ffi.hh_qr_supports(m, n, need_q=True)
+        assert _gpu_ffi.hh_qr_supports(m, n, need_q=False)
+        bsz = 4 if m >= 280 else 16
+        a = rng.standard_normal((bsz, m, n)) + 1j * rng.standard_normal((bsz, m, n))
+        aj = jnp.asarray(a)
+        q, r = map(np.asarray, jax.jit(jax.vmap(bt.qr))(aj))
+        r_only = np.asarray(jax.jit(jax.vmap(bt.qr_r))(aj))
+        q_ref, r_ref = map(np.asarray, jax.jit(jax.vmap(bt._householder_qr))(aj))
+        scale = np.linalg.norm(a, axis=(-2, -1)).max()
+        np.testing.assert_allclose(q @ r, a, atol=1.e-12 * scale, rtol=0)
+        eye = np.broadcast_to(np.eye(n), (bsz, n, n))
         np.testing.assert_allclose(np.matmul(q.conj().transpose(0, 2, 1), q), eye, atol=1.e-12, rtol=0)
+        np.testing.assert_allclose(r_only, r, atol=1.e-13 * scale, rtol=0)
+        np.testing.assert_allclose(q, q_ref, atol=1.e-12, rtol=0)
+        np.testing.assert_allclose(r, r_ref, atol=1.e-12 * scale, rtol=0)
+        # Strict lower triangle of R must be identically zero.
+        tril = np.tril(np.ones((n, n), dtype=bool), k=-1)
+        np.testing.assert_array_equal(r[:, tril], 0.0)
+        np.testing.assert_array_equal(r_only[:, tril], 0.0)
+
+
+@pytest.mark.skipif(jax.default_backend() != 'gpu', reason='Adversarial CUDA FFI QR test requires GPU.')
+@pytest.mark.parametrize('m,n', [(48, 16), (48, 32), (64, 32), (60, 40), (80, 32), (223, 31), (528, 32)])
+def test_gpu_ffi_qr_adversarial_wide_tiers(m, n):
+    from tnbt import _gpu_ffi
+
+    assert _gpu_ffi.hh_qr_supports(m, n, need_q=True)
+    rng = np.random.default_rng(m * 100 + n)
+    base = rng.standard_normal((m, n)) + 1j * rng.standard_normal((m, n))
+    zeros = np.zeros((m, n), dtype=np.complex128)
+    rank_def = base.copy()
+    rank_def[:, 1::2] = 0.0
+    rank_def[:, 2::4] = (0.3 - 0.7j) * rank_def[:, 0:1]
+    upper_tri = np.triu(base)
+    tiny = base * 1.e-305
+    huge = base * (1.e+305 / np.max(np.abs(base)))
+    mixed = base.copy()
+    mixed[:, 0] *= 1.e+305 / np.max(np.abs(mixed[:, 0]))
+    mixed[:, 1] *= 1.e-305
+    mixed[:, 2] = 0.0
+    batch = np.stack((base, zeros, rank_def, upper_tri, tiny, huge, mixed))
+    bj = jnp.asarray(batch)
+    q, r = map(np.asarray, jax.jit(jax.vmap(bt.qr))(bj))
+    r_only = np.asarray(jax.jit(jax.vmap(bt.qr_r))(bj))
+    q_ref, r_ref = map(np.asarray, jax.jit(jax.vmap(bt._householder_qr))(bj))
+    assert np.isfinite(q).all() and np.isfinite(r).all() and np.isfinite(r_only).all()
+    eye = np.eye(n, dtype=np.complex128)
+    tril = np.tril(np.ones((n, n), dtype=bool), k=-1)
+    for idx, mat in enumerate(batch):
+        np.testing.assert_allclose(q[idx].conj().T @ q[idx], eye, atol=1.e-12, rtol=0)
+        np.testing.assert_array_equal(r[idx][tril], 0.0)
+        np.testing.assert_array_equal(r_only[idx][tril], 0.0)
+        cmax = np.max(np.maximum(np.abs(mat.real), np.abs(mat.imag)), axis=0)
+        col_scale = np.where(cmax > 0.0, cmax, 1.0)
+        np.testing.assert_allclose(q[idx] @ (r[idx] / col_scale), mat / col_scale, atol=1.e-12, rtol=0)
+        np.testing.assert_allclose(r_only[idx] / col_scale, r[idx] / col_scale, atol=1.e-13, rtol=0)
+        if idx != 2:  # Rank-deficient trailing reflectors depend on O(eps) roundoff direction.
+            np.testing.assert_allclose(r[idx] / col_scale, r_ref[idx] / col_scale, atol=1.e-12, rtol=0)
+            if idx != 1:  # Zero matrix has identical Q=I; check Q parity on all non-rank-def cases too.
+                np.testing.assert_allclose(q[idx], q_ref[idx], atol=1.e-12, rtol=0)
+            else:
+                np.testing.assert_array_equal(q[idx], eye if m == n else np.eye(m, n))
+
+    # Nonfinite inputs must return all-NaN cleanly without corrupting valid lanes.
+    bad = np.stack((base, base.copy(), base.copy()))
+    bad[1, m - 1, n - 1] = np.nan
+    bad[2, 0, n // 2] = np.inf
+    qb, rb = map(np.asarray, jax.jit(jax.vmap(bt.qr))(jnp.asarray(bad)))
+    rb_only = np.asarray(jax.jit(jax.vmap(bt.qr_r))(jnp.asarray(bad)))
+    assert np.isfinite(qb[0]).all() and np.isfinite(rb[0]).all() and np.isfinite(rb_only[0]).all()
+    assert np.isnan(qb[1:]).all() and np.isnan(rb[1:]).all() and np.isnan(rb_only[1:]).all()
 
 
 def test_gpu_ffi_env_flag_and_fallback_warning(monkeypatch):

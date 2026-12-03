@@ -115,7 +115,7 @@ def qr(matrix):
     if jax.default_backend() == 'cpu':
         return jnp.linalg.qr(matrix, mode='reduced')
     m, n = matrix.shape
-    if matrix.dtype == jnp.complex128 and 1 <= n <= 8 and n <= m <= 256 and _gpu_ffi.available():
+    if matrix.dtype == jnp.complex128 and _gpu_ffi.hh_qr_supports(m, n, need_q=True):
         return _gpu_ffi.hh_qr(matrix)
     return _householder_qr(matrix)
 
@@ -126,7 +126,7 @@ def qr_r(matrix):
         raw, _ = jnp.linalg.qr(matrix, mode='raw')
         return jnp.triu(raw.T[:min(matrix.shape)])
     m, n = matrix.shape
-    if matrix.dtype == jnp.complex128 and 1 <= n <= 8 and n <= m <= 256 and _gpu_ffi.available():
+    if matrix.dtype == jnp.complex128 and _gpu_ffi.hh_qr_supports(m, n, need_q=False):
         return _gpu_ffi.hh_qr_r(matrix)
     return _householder_qr(matrix, need_q=False)
 

@@ -132,6 +132,73 @@ def test_householder_complex_pivot_with_unrepresentable_real_modulus():
     np.testing.assert_allclose(q.conj().T @ q, np.eye(1), atol=2.e-14, rtol=0)
 
 
+@pytest.mark.skipif(
+    jax.default_backend() != 'gpu',
+    reason='Complex-phase extreme-pivot QR dispatch runs via CUDA FFI on GPU; CPU LAPACK enforces real R diagonal.',
+)
+def test_production_qr_and_qr_r_preserve_extreme_complex128_pivots_on_gpu():
+    single = np.array([[1.3 + 1.3j], [0.12 + 0.12j]], dtype=np.complex128)
+    mixed = np.array([[1.3 + 1.3j, 0.7 - 0.5j, 0.4 + 0.2j],
+                      [0.12 + 0.12j, -0.6 + 0.8j, 0.3 - 0.9j],
+                      [0.0, 0.1 + 0.2j, -0.5 + 0.1j]], dtype=np.complex128)
+    for source, scales in ((single, np.array([1.e308])),
+                           (mixed, np.array([1.e308, 1.e308, 1.e-307]))):
+        mat = jnp.asarray(source * scales)
+        q, r = map(np.asarray, jax.jit(bt.qr)(mat))
+        r_only = np.asarray(jax.jit(bt.qr_r)(mat))
+        assert np.isfinite(q).all() and np.isfinite(r).all() and np.isfinite(r_only).all()
+        np.testing.assert_allclose(q.conj().T @ q, np.eye(source.shape[1]), atol=2.e-14, rtol=0)
+        np.testing.assert_allclose(q @ (r / scales), source, atol=2.e-14, rtol=0)
+        np.testing.assert_allclose(r_only / scales, r / scales, atol=2.e-14, rtol=0)
+        batch = jnp.stack((mat, -mat))
+        qb, rb = map(np.asarray, jax.jit(jax.vmap(bt.qr))(batch))
+        rb_only = np.asarray(jax.jit(jax.vmap(bt.qr_r))(batch))
+        assert np.isfinite(qb).all() and np.isfinite(rb).all() and np.isfinite(rb_only).all()
+        np.testing.assert_allclose(rb_only / scales, rb / scales, atol=2.e-14, rtol=0)
+
+
+@pytest.mark.skipif(jax.default_backend() != 'gpu', reason='Multi-warp CUDA FFI QR test requires GPU.')
+def test_gpu_ffi_qr_multi_warp_shapes():
+    from tnbt import _gpu_ffi
+
+    assert _gpu_ffi.available(), 'CUDA FFI backend must be active on GPU for multi-warp QR regression.'
+    rng = np.random.default_rng(0)
+    for m, n in ((64, 6), (168, 6), (224, 8), (256, 8)):
+        a = rng.standard_normal((16, m, n)) + 1j * rng.standard_normal((16, m, n))
+        q, r = map(np.asarray, jax.jit(jax.vmap(bt.qr))(jnp.asarray(a)))
+        np.testing.assert_allclose(q @ r, a, atol=1.e-12, rtol=0)
+        eye = np.broadcast_to(np.eye(n), (16, n, n))
+        np.testing.assert_allclose(np.matmul(q.conj().transpose(0, 2, 1), q), eye, atol=1.e-12, rtol=0)
+
+
+def test_gpu_ffi_env_flag_and_fallback_warning(monkeypatch):
+    from tnbt import _gpu_ffi
+
+    for val, expected in (('', False), ('0', False), ('false', False), ('1', True), ('true', True)):
+        monkeypatch.setenv('TNBT_DISABLE_GPU_FFI', val)
+        assert _gpu_ffi._env_disabled() is expected
+    monkeypatch.delenv('TNBT_DISABLE_GPU_FFI', raising=False)
+    monkeypatch.setattr(_gpu_ffi, '_STATE', None)
+    monkeypatch.setattr(_gpu_ffi.jax, 'default_backend', lambda: 'gpu')
+    monkeypatch.setattr(_gpu_ffi, '_find_nvcc', lambda: None)
+    with pytest.warns(RuntimeWarning, match='missing nvcc'):
+        assert _gpu_ffi.available() is False
+
+
+def test_leading_left_resolves_weak_subspace_direction():
+    weak = 4.e-16
+    mat = np.array([[1., 0., 0.], [0., weak, 0.], [0., weak, 0.]], dtype=np.complex128)
+    weak_dir = np.array([0., 1., 1.], dtype=np.complex128) / np.sqrt(2.)
+    expected = np.array([1., np.sqrt(2.) * weak])
+    for u, s in (
+        map(np.asarray, jax.jit(bt.leading_left, static_argnums=1)(jnp.asarray(mat), 2)),
+        tuple(np.asarray(x)[0] for x in jax.jit(jax.vmap(lambda a: bt.leading_left(a, 2)))(jnp.stack((mat, mat)))),
+    ):
+        np.testing.assert_allclose(s, expected, rtol=1.e-13, atol=0.)
+        loss = np.linalg.norm(weak_dir - u @ (u.conj().T @ weak_dir))
+        assert loss < 1.e-13
+
+
 @pytest.mark.parametrize('tiny', [1.e-307, pytest.param(
     np.nextafter(0., 1.), marks=pytest.mark.skipif(jax.default_backend() == 'cpu',
     reason='XLA CPU arithmetic flushes FP64 subnormals during the reflector update.'))])

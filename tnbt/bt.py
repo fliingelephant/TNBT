@@ -531,17 +531,8 @@ def _cut_left(matrix, cap, *, include=None, action=None, weight=None):
     return q, q.conj().T @ matrix
 
 
-def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=False, trace_stride=1):
-    """Golub-Hoffman-Stewart optimal rank-<=cap cut `M ~= L Q` preserving `(L Q) t == M t`.
-
-    A compact covector sets `t[::trace_stride]`; its other entries are zero.
-    Active rows are orthonormal and `Q t == tau e_0` with real nonnegative tau.
-    `active=True` sets unused rows to zero so an empty state direction cannot carry trace.
-    Minimizes `||(M - L Q) W^H||_F` (or `||M - L Q||_F` when `weight is None`).
-    In the full-column fast path (`columns <= min(cap, rows)`), `Q` is a square isometry so
-    `L Q == M` exactly and `tau == ||t||`. Otherwise, when `M t == 0` within dot-product
-    backward error (or `t == 0`), uses all `cap` directions with `tau == 0`.
-    """
+@partial(jax.jit, static_argnames=('cap', 'pad', 'active', 'trace_stride', 'trim_tol'))
+def _cut_anchored_core(matrix, covector, cap=16, *, weight=None, pad=False, active=False, trace_stride=1, trim_tol=0.0):
     rows, columns = matrix.shape
     dtype = jnp.result_type(matrix, covector)
     if weight is not None:
@@ -555,17 +546,20 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
     has_t = t_norm > 0
     rotation = TraceFrame.from_unit(that)
     real_dtype = matrix.real.dtype
+    active_mode = bool(active or trim_tol)
+    rank_dtype = jnp.zeros((), dtype=int).dtype
 
     k_out = min(cap, rows, columns)
     if k_out == 0:
         left = jnp.zeros((rows, 0), dtype=dtype)
         basis = jnp.zeros((0, columns), dtype=dtype)
         tau0 = jnp.asarray(0.0, dtype=real_dtype)
-        return (*_pad_cut_factors(left, basis, cap), tau0) if pad else (left, basis, tau0)
+        r0 = jnp.asarray(0, dtype=rank_dtype)
+        return (*_pad_cut_factors(left, basis, cap), tau0, r0) if pad else (left, basis, tau0, r0)
 
     m_trace = matrix[:, ::trace_stride]
     image = m_trace @ that
-    if not active and columns <= min(cap, rows):
+    if not active_mode and columns <= min(cap, rows):
         eye_c = jnp.eye(columns, dtype=dtype)
         left, basis, tau = lax.cond(
             has_t,
@@ -574,7 +568,8 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
             lambda _: (matrix, eye_c, jnp.asarray(0.0, dtype=real_dtype)),
             None,
         )
-        return (*_pad_cut_factors(left, basis, cap), tau) if pad else (left, basis, tau)
+        rc = jnp.asarray(columns, dtype=rank_dtype)
+        return (*_pad_cut_factors(left, basis, cap), tau, rc) if pad else (left, basis, tau, rc)
 
     m_rot = rotation.apply(matrix, stride=trace_stride).at[:, 0].set(image)
     w_rot = None if weight is None else rotation.apply(weight, stride=trace_stride)
@@ -585,12 +580,15 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
     gamma_n = columns * jnp.finfo(dtype).eps
     has_m0 = has_t & (m0_n > gamma_n * bound_n)
 
-    threshold = max(rows, columns) * jnp.finfo(dtype).eps * unit_norm(matrix.ravel())[1] if active else 0
+    threshold = (trim_tol or max(rows, columns) * jnp.finfo(dtype).eps) * unit_norm(matrix.ravel())[1] if active_mode else 0
+    rank_dtype = jnp.zeros((), dtype=int).dtype
 
     def residual_split(m, k, w, column_scale=None):
-        if active:
-            return _supported_split(m, k, w, threshold, column_scale=column_scale)[:2]
-        return _cut_unconstrained(m, k, w)
+        if active_mode:
+            left, right, rank = _supported_split(m, k, w, threshold, column_scale=column_scale)
+            return left, right, jnp.asarray(rank, dtype=rank_dtype)
+        left, right = _cut_unconstrained(m, k, w)
+        return left, right, jnp.asarray(right.shape[0], dtype=rank_dtype)
 
     def _with_m0(_):
         tail = m_rot[:, 1:]
@@ -599,6 +597,7 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
         if k_sub == 0:
             l_sub = jnp.zeros((rows, 0), dtype=dtype)
             v_sub = jnp.zeros((0, columns - 1), dtype=dtype)
+            r_sub = jnp.asarray(0, dtype=rank_dtype)
         else:
             # In this frame the constrained column is ||Mt|| e₀. Its row
             # has already been kept. Only the (rows-1) x (columns-1) block
@@ -606,8 +605,8 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
             row_frame = TraceFrame.from_unit(u0)
             residual = row_frame.apply_left(tail)[1:]
             column_scale = (unit_norm(tail.T)[1]
-                            if active and w_sub is not None and k_sub >= min(residual.shape) else None)
-            small_left, v_sub = residual_split(residual, k_sub, w_sub, column_scale)
+                            if active_mode and w_sub is not None and k_sub >= min(residual.shape) else None)
+            small_left, v_sub, r_sub = residual_split(residual, k_sub, w_sub, column_scale)
             l_sub = row_frame.apply_left(jnp.pad(small_left, ((1, 0), (0, 0))), inverse=True)
         r0_tail = v0_tail - v_sub.conj().T @ (v_sub @ v0_tail)
         r0_tail = r0_tail - v_sub.conj().T @ (v_sub @ r0_tail)
@@ -616,24 +615,24 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
         tau_val = (q0[0].real * t_norm).astype(real_dtype)
         q_rot = jnp.vstack((q0.conj()[None, :], jnp.pad(v_sub, ((0, 0), (1, 0)))))
         l_mat = jnp.concatenate(((r0_n * u0)[:, None], jnp.outer(u0, (v_sub @ v0_tail).conj()) + l_sub), axis=1)
-        return l_mat, rotation.apply(q_rot, inverse=True, stride=trace_stride), tau_val
+        return l_mat, rotation.apply(q_rot, inverse=True, stride=trace_stride), tau_val, r_sub + jnp.asarray(1, dtype=rank_dtype)
 
     def _without_m0(_):
-        l_sub, v_sub = residual_split(m_rot[:, 1:], k_out, w_sub)
+        l_sub, v_sub, r_sub = residual_split(m_rot[:, 1:], k_out, w_sub)
         q_rot = jnp.pad(v_sub, ((0, 0), (1, 0)))
         l_sub, q_rot = _pad_cut_factors(l_sub, q_rot, k_out)
-        return l_sub, rotation.apply(q_rot, inverse=True, stride=trace_stride), jnp.asarray(0.0, dtype=real_dtype)
+        return l_sub, rotation.apply(q_rot, inverse=True, stride=trace_stride), jnp.asarray(0.0, dtype=real_dtype), r_sub
 
     def _unconstrained(_):
-        l_u, q_u = residual_split(matrix, k_out, weight)
-        return l_u, q_u, jnp.asarray(0.0, dtype=real_dtype)
+        l_u, q_u, r_u = residual_split(matrix, k_out, weight)
+        return l_u, q_u, jnp.asarray(0.0, dtype=real_dtype), r_u
 
     if jax.default_backend() == 'gpu':
         # Fast path when every lane has a supported trace image (98%+ of modes):
         # 1 predicate sync instead of 3, with exact mixed-lane fallback.
         def _mixed(_):
             zeros = (jnp.zeros((rows, k_out), dtype), jnp.zeros((k_out, columns), dtype),
-                     jnp.zeros((), real_dtype))
+                     jnp.zeros((), real_dtype), jnp.zeros((), rank_dtype))
             def active_cut(mask, factor):
                 return lax.cond(_all_lanes(~mask), lambda _: zeros, factor, None)
             measured = active_cut(has_m0, _with_m0)
@@ -642,11 +641,33 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
             return jax.tree.map(
                 lambda m, d, f: jnp.where(has_m0, m, jnp.where(has_t, d, f)), measured, dark, free)
 
-        left, basis, tau = lax.cond(_all_lanes(has_m0), _with_m0, _mixed, None)
+        left, basis, tau, rank = lax.cond(_all_lanes(has_m0), _with_m0, _mixed, None)
     else:
-        left, basis, tau = lax.cond(
+        left, basis, tau, rank = lax.cond(
             has_t, lambda _: lax.cond(has_m0, _with_m0, _without_m0, None), _unconstrained, None)
-    return (*_pad_cut_factors(left, basis, cap), tau) if pad else (left, basis, tau)
+    if trim_tol and not pad:
+        return left, basis, tau, rank
+    return (*_pad_cut_factors(left, basis, cap), tau, rank) if pad else (left, basis, tau, rank)
+
+
+def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=False, trace_stride=1, trim_tol=0.0):
+    """Golub-Hoffman-Stewart optimal rank-<=cap cut `M ~= L Q` preserving `(L Q) t == M t`.
+
+    A compact covector sets `t[::trace_stride]`; its other entries are zero.
+    Active rows are orthonormal and `Q t == tau e_0` with real nonnegative tau.
+    `active=True` sets unused rows to zero so an empty state direction cannot carry trace.
+    Minimizes `||(M - L Q) W^H||_F` (or `||M - L Q||_F` when `weight is None`).
+    In the full-column fast path (`columns <= min(cap, rows)`), `Q` is a square isometry so
+    `L Q == M` exactly and `tau == ||t||`. Otherwise, when `M t == 0` within dot-product
+    backward error (or `t == 0`), uses all `cap` directions with `tau == 0`.
+    """
+    left, basis, tau, rank = _cut_anchored_core(
+        matrix, covector, cap, weight=weight, pad=pad, active=active,
+        trace_stride=trace_stride, trim_tol=trim_tol)
+    if trim_tol and not pad:
+        width = max(1, int(rank))
+        return left[:, :width], basis[:width], tau
+    return left, basis, tau
 
 
 @jax.jit

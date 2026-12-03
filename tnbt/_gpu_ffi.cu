@@ -127,52 +127,66 @@ __global__ void svd_left_z128_kernel(
                     double aqr = (lane < N) ? Ar[q][lane] : 0.0;
                     double aqi = (lane < N) ? Ai[q][lane] : 0.0;
 
-                    double app   = fma(apr, apr, api * api);
-                    double aqq   = fma(aqr, aqr, aqi * aqi);
-                    double apq_r = fma(apr, aqr, api * aqi);
-                    double apq_i = fma(api, aqr, -apr * aqi);
-
+                    double ps = fmax(fmax(fabs(apr), fabs(api)), fmax(fabs(aqr), fabs(aqi)));
                     for (int off = 16; off > 0; off >>= 1) {
-                        app   += __shfl_xor_sync(0xffffffff, app, off);
-                        aqq   += __shfl_xor_sync(0xffffffff, aqq, off);
-                        apq_r += __shfl_xor_sync(0xffffffff, apq_r, off);
-                        apq_i += __shfl_xor_sync(0xffffffff, apq_i, off);
+                        double o = __shfl_xor_sync(0xffffffff, ps, off);
+                        if (o > ps) ps = o;
                     }
+                    if (ps > 0.0) {
+                        double pre_pq = (ps < 1e-300) ? 1e300 : 1.0;
+                        double inv_ps = 1.0 / (ps * pre_pq);
+                        double pr_s = (apr * pre_pq) * inv_ps;
+                        double pi_s = (api * pre_pq) * inv_ps;
+                        double qr_s = (aqr * pre_pq) * inv_ps;
+                        double qi_s = (aqi * pre_pq) * inv_ps;
 
-                    double prod = app * aqq;
-                    double apq2 = fma(apq_r, apq_r, apq_i * apq_i);
-                    if ((app > 1e-30 || aqq > 1e-30) && prod > 1e-270 && apq2 > tol2 * prod) {
-                        sweep_rot = 1;
-                        double inv_apq = fast_rsqrt_f64(apq2);
-                        double er = apq_r * inv_apq;
-                        double ei = apq_i * inv_apq;
-                        double tau = 0.5 * (app - aqq) * inv_apq;
-                        double atau = fabs(tau);
-                        double t;
-                        if (atau > 1e8) {
-                            t = (atau < 1e200) ? (0.5 * copysign(fast_rcp_f64(atau), tau)) : (0.5 / tau);
-                        } else {
-                            double u2 = fma(atau, atau, 1.0);
-                            double denom = atau + u2 * fast_rsqrt_f64(u2);
-                            t = copysign(fast_rcp_f64(denom), tau);
-                        }
-                        double c = fast_rsqrt_f64(fma(t, t, 1.0));
-                        double s = t * c;
-                        double sr = s * er, si = s * ei;
+                        double app   = fma(pr_s, pr_s, pi_s * pi_s);
+                        double aqq   = fma(qr_s, qr_s, qi_s * qi_s);
+                        double apq_r = fma(pr_s, qr_s, pi_s * qi_s);
+                        double apq_i = fma(pi_s, qr_s, -pr_s * qi_s);
 
-                        if (lane < N) {
-                            Ar[p][lane] = fma(c, apr, fma(sr, aqr, -si * aqi));
-                            Ai[p][lane] = fma(c, api, fma(sr, aqi,  si * aqr));
-                            Ar[q][lane] = fma(c, aqr, -fma(sr, apr,  si * api));
-                            Ai[q][lane] = fma(c, aqi, -fma(sr, api, -si * apr));
+                        for (int off = 16; off > 0; off >>= 1) {
+                            app   += __shfl_xor_sync(0xffffffff, app, off);
+                            aqq   += __shfl_xor_sync(0xffffffff, aqq, off);
+                            apq_r += __shfl_xor_sync(0xffffffff, apq_r, off);
+                            apq_i += __shfl_xor_sync(0xffffffff, apq_i, off);
                         }
-                        if (lane < M) {
-                            double upr = Wr[p][lane], upi = Wi[p][lane];
-                            double uqr = Wr[q][lane], uqi = Wi[q][lane];
-                            Wr[p][lane] = fma(c, upr, fma(sr, uqr, -si * uqi));
-                            Wi[p][lane] = fma(c, upi, fma(sr, uqi,  si * uqr));
-                            Wr[q][lane] = fma(c, uqr, -fma(sr, upr,  si * upi));
-                            Wi[q][lane] = fma(c, uqi, -fma(sr, upi, -si * upr));
+
+                        double prod = app * aqq;
+                        double apq2 = fma(apq_r, apq_r, apq_i * apq_i);
+                        if (prod > 1e-270 && apq2 > tol2 * prod) {
+                            sweep_rot = 1;
+                            double inv_apq = fast_rsqrt_f64(apq2);
+                            double er = apq_r * inv_apq;
+                            double ei = apq_i * inv_apq;
+                            double tau = 0.5 * (app - aqq) * inv_apq;
+                            double atau = fabs(tau);
+                            double t;
+                            if (atau > 1e8) {
+                                t = (atau < 1e200) ? (0.5 * copysign(fast_rcp_f64(atau), tau)) : (0.5 / tau);
+                            } else {
+                                double u2 = fma(atau, atau, 1.0);
+                                double denom = atau + u2 * fast_rsqrt_f64(u2);
+                                t = copysign(fast_rcp_f64(denom), tau);
+                            }
+                            double c = fast_rsqrt_f64(fma(t, t, 1.0));
+                            double s = t * c;
+                            double sr = s * er, si = s * ei;
+
+                            if (lane < N) {
+                                Ar[p][lane] = fma(c, apr, fma(sr, aqr, -si * aqi));
+                                Ai[p][lane] = fma(c, api, fma(sr, aqi,  si * aqr));
+                                Ar[q][lane] = fma(c, aqr, -fma(sr, apr,  si * api));
+                                Ai[q][lane] = fma(c, aqi, -fma(sr, api, -si * apr));
+                            }
+                            if (lane < M) {
+                                double upr = Wr[p][lane], upi = Wi[p][lane];
+                                double uqr = Wr[q][lane], uqi = Wi[q][lane];
+                                Wr[p][lane] = fma(c, upr, fma(sr, uqr, -si * uqi));
+                                Wi[p][lane] = fma(c, upi, fma(sr, uqi,  si * uqr));
+                                Wr[q][lane] = fma(c, uqr, -fma(sr, upr,  si * upi));
+                                Wi[q][lane] = fma(c, uqi, -fma(sr, upi, -si * upr));
+                            }
                         }
                     }
                 }
@@ -338,13 +352,12 @@ __global__ void hh_qr_z128_kernel(
         __shared__ double s_tau, s_half;
         if (tid == 0) {
             double ar = vr[j] * inv_n, ai = vi[j] * inv_n;
-            double mod = sqrt(ar * ar + ai * ai);
+            double mod = hypot(ar, ai);
             double pr = (mod > 0.0) ? (ar / mod) : 1.0;
             double pi = (mod > 0.0) ? (ai / mod) : 0.0;
             double tau = 1.0 + mod;
             s_tau = tau; s_half = 0.5 * tau; taus[j] = tau;
-            double rmag = peak * norm;
-            Rr[j][j] = -pr * rmag; Ri[j][j] = -pi * rmag;
+            Rr[j][j] = (-pr * norm) * peak; Ri[j][j] = (-pi * norm) * peak;
             vr[j] = (ar + pr) / tau; vi[j] = (ai + pi) / tau;
             if constexpr (NEED_Q) { Ar[j][j] = vr[j]; Ai[j][j] = vi[j]; }
         }
@@ -405,6 +418,7 @@ __global__ void hh_qr_z128_kernel(
         for (int j = N - 1; j >= 0; --j) {
             double tau = taus[j];
             for (int i = j + tid; i < M; i += 128) { vr[i] = Ar[i][j]; vi[i] = Ai[i][j]; }
+            __syncthreads();
             for (int i = tid; i < M; i += 128) { Ar[i][j] = (i == j) ? 1.0 : 0.0; Ai[i][j] = 0.0; }
             __syncthreads();
             if (tau > 0.0) {

@@ -10,8 +10,10 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tempfile
+import warnings
 
 import jax
 import jax.numpy as jnp
@@ -66,36 +68,47 @@ def _cache_dir():
         return fallback
 
 
+def _env_disabled():
+    return os.environ.get('TNBT_DISABLE_GPU_FFI', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
 def available():
     """Return True if CUDA FFI kernels are compiled and registered for this process."""
     global _STATE, _LIB
     if _STATE is not None:
         return _STATE
-    if os.environ.get('TNBT_DISABLE_GPU_FFI') or jax.default_backend() != 'gpu':
+    if _env_disabled() or jax.default_backend() != 'gpu':
         _STATE = False
         return False
     source = Path(__file__).with_name('_gpu_ffi.cu')
     nvcc = _find_nvcc()
     if not source.is_file() or nvcc is None or not hasattr(jax, 'ffi'):
+        missing = [name for name, ok in (('_gpu_ffi.cu', source.is_file()), ('nvcc', nvcc is not None),
+                                         ('jax.ffi', hasattr(jax, 'ffi'))) if not ok]
+        warnings.warn(f'CUDA FFI disabled on GPU (missing {", ".join(missing)}); falling back to pure-JAX kernels.',
+                      RuntimeWarning, stacklevel=2)
         _STATE = False
         return False
     try:
         import jaxlib
         include_dir = jax.ffi.include_dir()
         arch = _detect_arch()
+        cache_arch = f'native_{socket.gethostname()}' if arch == 'native' else arch
         key = hashlib.sha256(
-            source.read_bytes() + f'|{arch}|{jaxlib.__version__}|{nvcc}'.encode()
+            source.read_bytes() + f'|{cache_arch}|{jaxlib.__version__}|{nvcc}'.encode()
         ).hexdigest()[:16]
-        target = _cache_dir() / f'libtnbt_ffi_{arch}_{key}.so'
+        target = _cache_dir() / f'libtnbt_ffi_{cache_arch}_{key}.so'
         if not target.is_file():
-            tmp = target.with_name(f'.tmp_{os.getpid()}_{target.name}')
+            fd, tmp_name = tempfile.mkstemp(prefix='.tmp_', suffix=f'_{target.name}', dir=target.parent)
+            os.close(fd)
+            tmp = Path(tmp_name)
             cmd = [
                 nvcc, '-O3', '-std=c++17', '--prec-div=true', '--prec-sqrt=true',
                 '--shared', '-Xcompiler', '-fPIC', f'-arch={arch}',
                 f'-I{include_dir}', str(source), '-o', str(tmp),
             ]
             try:
-                subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 os.replace(tmp, target)
             finally:
                 tmp.unlink(missing_ok=True)
@@ -105,7 +118,10 @@ def available():
         jax.ffi.register_ffi_target('tnbt_hh_qr_r_z128', jax.ffi.pycapsule(lib.HhQrRHandler), platform='CUDA')
         _LIB = lib
         _STATE = True
-    except Exception:
+    except Exception as exc:
+        detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
+        warnings.warn(f'CUDA FFI build/registration failed ({detail}); falling back to pure-JAX kernels.',
+                      RuntimeWarning, stacklevel=2)
         _STATE = False
     return _STATE
 

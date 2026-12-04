@@ -253,7 +253,8 @@ def leave_arm(root, factors, centers, charges, population=None):
             rest = mat @ row.at[pivot].set(0)
             dependent = (value - rest) / jnp.where(active, row[pivot], 1.)
             mat = mat.at[:, pivot].set(jnp.where(active, dependent, mat[:, pivot]))
-        out[k] = mat.reshape(root[k].shape[0], root[k].shape[2], cen.shape[-1]).transpose(0, 2, 1)
+        live = jnp.any(root[k] != 0, axis=1, keepdims=True)
+        out[k] = jnp.where(live, mat.reshape(root[k].shape[0], root[k].shape[2], cen.shape[-1]).transpose(0, 2, 1), 0)
     return out
 
 
@@ -620,7 +621,7 @@ def _compress_backbone_site_complex(site_blocks, left_factors, right_overlap, si
         rank = min(cap, tails.shape[2])
         basis, heads[q], ov = bt.sketch_basis(
             tails, None, cap, key=jax.random.key(seed + 41 * site + 7 * q[0] + q[1]),
-            left_factor=left_factors[q],
+            left_factor=left_factors[q], exact=True,
         )
         off = 0
         for k, piece in zip(sub_keys, pieces):

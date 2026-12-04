@@ -19,6 +19,7 @@ from jax import lax
 from tnbt import bt
 
 _CBE_OVERSAMPLE = 4
+_CBE_POWER_ITERS = 3
 
 
 def _lanczos_expm(matvec, x0, dt, dim, *, skew, integrate=False):
@@ -184,16 +185,22 @@ def orthogonal_expand(q_l, cand, k_add, sample, *, cand_r=None):
             small -= q_l @ (q_l.conj().T @ small)
     if columns > sketch_size:
         probe = sample((columns, sketch_size), dtype)
-        sketch = small @ (probe if cand_r is None else cand_r @ probe)
-        if narrow:
-            for _ in range(2):
-                sketch -= q_l @ (q_l.conj().T @ sketch)
-        frame, _ = bt.qr(sketch)
-        dual = frame.conj().T
-        if narrow:
-            for _ in range(2):
-                dual -= (dual @ q_l) @ q_l.conj().T
-        small = dual @ small
+        iters = _CBE_POWER_ITERS if sketch_size < cand.shape[0] else 0
+        for step in range(iters + 1):
+            sketch = small @ (probe if cand_r is None else cand_r @ probe)
+            if narrow:
+                for _ in range(2):
+                    sketch -= q_l @ (q_l.conj().T @ sketch)
+            frame, _ = bt.qr(sketch)
+            dual = frame.conj().T
+            if narrow:
+                for _ in range(2):
+                    dual -= (dual @ q_l) @ q_l.conj().T
+            projected = dual @ small
+            if step < iters:
+                right_mat = projected if cand_r is None else projected @ cand_r
+                probe, _ = bt.qr(right_mat.conj().T)
+        small = projected
     if cand_r is not None:
         small = small @ cand_r
     count = min(k_add, *small.shape)
@@ -235,18 +242,32 @@ def _grow_cbe(frame, direct, left, right, free, any_free, streams, capacity, cou
             # still addresses its Gaussian stream with its own logical stride.
             columns = jnp.arange(samples)
             omega = jnp.where(columns < extent[1], stream[indices[:, None] * extent[1] + columns], 0).astype(q.dtype)
-        omega_hop = omega[d.shape[1]:].reshape(groups, cols, samples)
-        y = d @ omega[:d.shape[1]] + jnp.einsum('gmi,gik->mk', ls, rs @ omega_hop)
-        for _ in range(2):
-            y -= q @ (q.conj().T @ y)
-        u, _ = bt.qr(y)
-        if extent is not None:
-            u *= jnp.arange(u.shape[1]) < extent[1]
-        h = u.conj().T
-        for _ in range(2):
-            h -= (h @ q) @ q.conj().T
-        reduced = jnp.einsum('kgi,gin->kgn', jnp.einsum('km,gmi->kgi', h, ls), rs)
-        small = jnp.concatenate((h @ d, reduced.reshape(h.shape[0], groups * cols)), axis=1)
+        def apply_right(probe):
+            hop = probe[d.shape[1]:].reshape(groups, cols, probe.shape[1])
+            out = d @ probe[:d.shape[1]] + jnp.einsum('gmi,gik->mk', ls, rs @ hop)
+            for _ in range(2):
+                out -= q @ (q.conj().T @ out)
+            basis, _ = bt.qr(out)
+            if extent is not None:
+                basis *= jnp.arange(basis.shape[1]) < extent[1]
+            return basis
+
+        def apply_left(basis):
+            dual = basis.conj().T
+            for _ in range(2):
+                dual -= (dual @ q) @ q.conj().T
+            reduced = jnp.einsum('kgi,gin->kgn', jnp.einsum('km,gmi->kgi', dual, ls), rs)
+            return jnp.concatenate((dual @ d, reduced.reshape(dual.shape[0], groups * cols)), axis=1)
+
+        u = apply_right(omega)
+        small = apply_left(u)
+        if samples < min(rows, full):
+            for _ in range(_CBE_POWER_ITERS):
+                v, _ = bt.qr(small.conj().T)
+                if extent is not None:
+                    v *= jnp.arange(v.shape[1]) < extent[1]
+                u = apply_right(v)
+                small = apply_left(u)
         vectors, singular = bt.leading_left(small, count)
         extra = u @ vectors
         extra -= q @ (q.conj().T @ extra)

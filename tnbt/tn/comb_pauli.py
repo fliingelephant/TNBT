@@ -1001,7 +1001,7 @@ def strip_global_identity(roots, arms=None, id_vecs=None):
     return out
 
 
-def compress_backbone(proj_roots, cap, seed=0, *, metric=None, adjoint_guide=False, exact=None):
+def compress_backbone(proj_roots, cap, seed=0, *, metric=None, adjoint_guide=False, exact=True):
     if metric is not None and adjoint_guide:
         proj_roots = [pullback_leg(p, metric, axis=2, adjoint_guide=True) for p in proj_roots]
     terms = proj_roots[0].shape[0]

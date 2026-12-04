@@ -49,11 +49,13 @@ def _choose_frame(condition, yes, no, empty, active):
 
 
 def _cut_frame(matrix, mask, trace, pinned, weight, weight_rows, height, width, allocated, columns, count,
-               budget, cap):
+               budget, cap, site_norm=0.):
     """Select a frame in the live matrix. Padding cannot consume a physical direction."""
     bond, n = matrix.shape
     limit = min(bond, n) if cap == math.inf else min(cap, bond, n)
-    tolerance = jnp.maximum(height, columns) * jnp.finfo(matrix.dtype).eps * bt.unit_norm(matrix.ravel())[1]
+    block_norm = bt.unit_norm(matrix.ravel())[1]
+    tolerance = jnp.maximum(height, columns) * jnp.finfo(matrix.dtype).eps * jnp.maximum(block_norm, site_norm)
+    matrix = jnp.where(block_norm > tolerance, matrix, 0)
     empty = jnp.zeros((bond, bond), matrix.dtype), jnp.zeros_like(matrix)
     present = (height != 0) & (columns != 0)
     needs_cut = present if count is None else present & (count > budget)
@@ -177,9 +179,10 @@ def split(root, side, weight=None, *, indices, sector, right, cap):
 
     dtype = jnp.result_type(matrix, *jax.tree.leaves((trace, w)))
     matrix, trace, w = jax.tree.map(lambda x: x.astype(dtype), (matrix, trace, w))
+    site_norm = bt.unit_norm(matrix.ravel())[1]
     data = (matrix, mask, trace, pinned, w, weight_rows, *indices.frame_shape, indices.columns, side.count)
     def factor(x):
-        return _cut_frame(*x, side.budget, cap)
+        return _cut_frame(*x, side.budget, cap, site_norm)
     factors, basis = jax.vmap(factor)(data) if jax.default_backend() == 'gpu' else lax.map(factor, data)
     basis = basis.swapaxes(0, 1).reshape(bond, -1)
     restored = jnp.take(basis, indices.scatter, axis=1, mode='fill', fill_value=0)

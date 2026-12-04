@@ -16,6 +16,7 @@ from jax.experimental.buffer_callback import buffer_callback
 from tnbt import _gpu_ffi, basis
 
 _OVERSAMPLE = 8
+_SKETCH_POWER_ITERS = 3
 
 
 # ---------------------------------------------------------------------------
@@ -739,10 +740,12 @@ def _sketch_width(rows, cols, rank, exact):
     width = rank + _OVERSAMPLE
     if exact is True or width >= short:
         return 0
-    # Bidiagonalizing the full matrix versus three rectangular products and
+    # Bidiagonalizing the full matrix versus (2q+1) rectangular products and
     # the thin QR/SVDs of the trial space, counted in real multiply-add work.
     dense = 4 * long * short**2
-    sampled = 6 * rows * cols * width + 4 * (2 * rows + cols) * width**2 + 22 * width**3
+    sampled = (2 * (2 * _SKETCH_POWER_ITERS + 1) * rows * cols * width
+               + 4 * (_SKETCH_POWER_ITERS * (rows + cols) + rows) * width**2
+               + 22 * width**3)
     return width if exact is False or sampled < dense else 0
 
 
@@ -770,7 +773,7 @@ def _thin_right_svd(x_mat, rank):
         x_mat = jnp.pad(x_mat, ((0, rank - rows), (0, 0)))
         rows = rank
     reduce = small_cuda or (backend == 'cpu' and max(rows, cols) > 2 * min(rows, cols))
-    alg = lax.linalg.SvdAlgorithm.QR if backend == 'cpu' else None
+    alg = lax.linalg.SvdAlgorithm.QR
     lift = packed = None
     if reduce and rows > cols:
         x_mat = qr_r(x_mat)
@@ -788,8 +791,15 @@ def _thin_right_svd(x_mat, rank):
         v, sv = _gpu_ffi.svd_left(x_mat.conj().T)
         right, sv = v[:, :rank].conj().T, sv[:rank]
     else:
-        _, sv, vh = lax.linalg.svd(x_mat, full_matrices=False, algorithm=alg)
-        right, sv = vh[:rank], sv[:rank]
+        if backend == 'gpu':
+            # cuSOLVER QR-based gesvd can hang on nonfinite entries; sanitize and mask per lane.
+            finite = jnp.all(jnp.isfinite(x_mat))
+            _, sv, vh = lax.linalg.svd(jnp.where(finite, x_mat, 0), full_matrices=False, algorithm=alg)
+            right = jnp.where(finite, vh[:rank], jnp.nan)
+            sv = jnp.where(finite, sv[:rank], jnp.nan)
+        else:
+            _, sv, vh = lax.linalg.svd(x_mat, full_matrices=False, algorithm=alg)
+            right, sv = vh[:rank], sv[:rank]
     if packed is not None:
         subspace = jnp.pad(right.conj().T, ((0, cols - rows), (0, 0)))
         right = lax.linalg.ormqr(packed, taus, subspace).conj().T
@@ -834,10 +844,11 @@ def sketch_basis(tails, left_gram, cap, *, key=None, test=None, exact=None,
             # Thin QR completes a user-supplied trial with fewer than rank
             # columns. The retained frame keeps its prescribed interface width.
             trial = jnp.pad(test, ((0, 0), (0, rank - test.shape[1]))) if test.shape[1] < rank else test
-            # Sample the range, pull it back to the right, and evaluate
-            # the original square-root measurement on that orthonormal trial.
-            left, _ = qr(x_mat @ trial)
-            trial, _ = qr(x_mat.conj().T @ left)
+            # Sample the range with orthonormalized subspace iterations so the
+            # retained right frame is invariant to upstream right-gauge rotations.
+            for _ in range(_SKETCH_POWER_ITERS):
+                left, _ = qr(x_mat @ trial)
+                trial, _ = qr(x_mat.conj().T @ left)
             right, singular = _thin_right_svd(x_mat @ trial, rank)
             basis = right @ trial.conj().T
         else:

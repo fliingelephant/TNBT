@@ -1,5 +1,8 @@
 """Memory-bounded staging, evolved-shape batch sizing, and reader residency for optical runs."""
+import ctypes
+import gc
 import os
+import sys
 
 import jax
 import numpy as np
@@ -7,6 +10,26 @@ import numpy as np
 
 _MIB = 1024 * 1024
 _GIB = 1024 * 1024 * 1024
+_MALLOC_TRIM = None
+
+
+def release_host_memory():
+    """Collect freed host buffers and return fragmented Linux glibc heap arenas to the OS."""
+    global _MALLOC_TRIM
+    gc.collect()
+    if _MALLOC_TRIM is None:
+        if sys.platform.startswith('linux'):
+            try:
+                fn = ctypes.CDLL('libc.so.6').malloc_trim
+                fn.argtypes = [ctypes.c_size_t]
+                fn.restype = ctypes.c_int
+                _MALLOC_TRIM = fn
+            except (OSError, AttributeError):
+                _MALLOC_TRIM = False
+        else:
+            _MALLOC_TRIM = False
+    if _MALLOC_TRIM:
+        _MALLOC_TRIM(0)
 
 
 def _read_stat_key(path, keys):
@@ -199,7 +222,8 @@ class ReaderBank:
                 self._sizes[key] = (tree_nbytes(self._store[key]) if key in self._store
                                     else self.products.size(self._name(key)))
 
-        # Refresh host budget after preparation and saved pump frames are in memory.
+        # Reclaim freed host-staged pilot heaps before measuring remaining RAM headroom.
+        release_host_memory()
         already_cached = 0 if self._gpu_resident else sum(self._sizes[k] for k in keys if k in self._store)
         self.host_budget = _budget_bytes(
             'TNBT_HOST_READER_BUDGET_GB', lambda: _default_host_reader_budget_bytes(already_cached),
@@ -288,3 +312,5 @@ class ReaderBank:
         self._sizes.clear()
         self._verified.clear()
         self._gpu_resident = False
+        if self.on_gpu:
+            release_host_memory()

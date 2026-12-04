@@ -10,7 +10,7 @@ import numpy as np
 
 from tnbt.checkpoint import OpticalCheckpoint, OpticalPreparation
 from tnbt.observability import build_observability, provenance, quadrature
-from tnbt.optical_memory import ReaderBank, pilot_batch_limit
+from tnbt.optical_memory import ReaderBank, pilot_batch_limit, release_host_memory
 from tnbt.tn.comb import to_host as _host_tree
 
 
@@ -440,6 +440,8 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 p1.clear()
                 wait_fit = fit(p2, 'wait_1_1') if wg[-1] else None
                 p2.clear()
+                if on_gpu:
+                    release_host_memory()
                 detection = {}
                 for s in sectors:
                     seeds = incoming.pop(s)
@@ -456,6 +458,8 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                         del df
                     detection[s] = fit(det_w, seg)
                     del det_w
+                    if on_gpu:
+                        release_host_memory()
                     prep.clear(f'{name}/detection-{s}')
                 return dict(pump=pump_fit, wait=wait_fit, detection=detection, info=info)
 
@@ -557,6 +561,8 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
             del pop_frames, wait_seeds
             wait = fit(q2, 'wait_1_1') if wg[-1] else None
             q2.clear()
+            if on_gpu:
+                release_host_memory()
             q1 = []
             if n1:
                 # Batch all readouts' adjoint pump trajectories together while preserving exact
@@ -595,6 +601,8 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
             det_samples.clear()
             pump = fit(q1, 'pump_1_0') if n1 else None
             q1.clear()
+            if on_gpu:
+                release_host_memory()
             return dict(pump=pump, wait=wait, detection=detection, info=info)
 
         # Fingerprint operator data, physical model, and every choice affecting the

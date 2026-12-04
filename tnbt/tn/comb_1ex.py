@@ -1421,7 +1421,7 @@ def _compress_backbone_site(site_blocks, left_factors, right_overlap, site, cap,
         tails, layout, inverse = _pack(sub_flat, 2, real=real_bond)
         rank = min(cap, tails.shape[2])
         basis, heads[q], ov = bt.sketch_basis(
-            tails, None, cap, key=jax.random.key(seed + 31 * site + q), left_factor=left_factors[q],
+            tails, None, cap, key=jax.random.key(seed + 31 * site + q), left_factor=left_factors[q], exact=True,
         )
         for k, block in _unpack(basis, layout, 1, inverse).items():
             block = block.reshape(rank, *sub_shapes[k])

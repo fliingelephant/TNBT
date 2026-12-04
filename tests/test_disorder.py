@@ -113,3 +113,32 @@ def test_empty_bath_preserves_optical_precision(basis):
     for name in scalar:
         assert batch[name].dtype == np.complex128
         np.testing.assert_allclose(batch[name][0], scalar[name], atol=32 * np.finfo(float).eps, rtol=0.)
+
+
+@pytest.mark.parametrize(('n_sites', 'k_exp', 'arm_rank', 'back_rank', 'bundle_rank', 'seed'), [
+    (3, 0, 3, 4, 6, 7),
+    (4, 2, 2, 2, 4, 11),
+])
+def test_disordered_multidraw_parity_with_full_observability_and_cbe(
+        n_sites, k_exp, arm_rank, back_rank, bundle_rank, seed):
+    """Multi-draw batched 2DES matches single-draw evolution across dust-prone (2,1) and CBE regimes."""
+    rng = np.random.default_rng(seed)
+    h = np.diag(12000. + np.linspace(-80., 80., n_sites))
+    for i in range(n_sites - 1):
+        h[i, i + 1] = h[i + 1, i] = 55. + 10. * i
+    h[0, -1] = h[-1, 0] = -18.
+    baths = [
+        dict(freq=np.array([150., 260.]), rate=np.array([25., 35.]),
+             hr=np.array([0.12, 0.08]), temp=np.array([293., 293.]))
+        for _ in range(n_sites)
+    ]
+    pulses = rng.normal(size=(4, n_sites))
+    shifts = rng.normal(0., 60., size=(3, n_sites))
+    options = dict(degree=3, arm_rank=arm_rank, back_rank=back_rank, bundle_rank=bundle_rank,
+                   k_exp=k_exp, observability='full', dual_iters=1, frame_freq=12000.,
+                   q_samples=4, t2_pilot_samples=2, t3_pilot_samples=1, t1_batch_size=4)
+    _, _, _, single, _ = solve_2des(h + np.diag(shifts[0]), baths, pulses, 6, 2, 6, 4., **options)
+    _, _, _, batched, _ = solve_2des(h, baths, pulses, 6, 2, 6, 4., site_energy_shifts=shifts, **options)
+    for name in ('R1', 'R2', 'R3', 'R4', 'R5', 'R6'):
+        scale = max(1., float(np.max(np.abs(single[name]))))
+        np.testing.assert_allclose(batched[name][0], single[name], atol=1e-12 * scale, rtol=1e-12)

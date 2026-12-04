@@ -537,3 +537,19 @@ def test_step3_thin_before_kick_merged_pass1_wait_cursor_skip_batched_inner_and_
                                        jax.numpy.zeros(shape, dtype=fm.dtype)), log_s)
     expected = np.asarray(jax.vmap(seq_inner)(bank, *ket_batch))
     np.testing.assert_allclose(batched_val, expected, atol=1e-14, rtol=1e-14)
+
+
+def test_reader_bank_prepare_production_reclaims_host_heap_before_budgeting(tmp_path, monkeypatch):
+    """GPU production prep trims fragmented host heaps before sizing host reader residency."""
+    from tnbt import optical_memory
+
+    calls = []
+    monkeypatch.setattr(optical_memory, 'release_host_memory', lambda: calls.append('trim'))
+    mat = ScalarMaterial()
+    products = OpticalPreparation(tmp_path / 'prepared', 'k', mat, 4)
+    bank = optical_memory.ReaderBank(products, mat, on_gpu=True, resident_budget_bytes=1, host_budget_bytes=10**9)
+    bank.put((0, 0), np.ones((2,), dtype=np.complex128))
+    bank.prepare_production([(0, 0)])
+    assert calls == ['trim']
+    bank.release()
+    assert calls == ['trim', 'trim']

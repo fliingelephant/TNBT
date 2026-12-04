@@ -141,15 +141,15 @@ def balanced_ranges(count, max_chunk):
 
 
 def _default_pilot_workspace_bytes():
-    """Conservative Step-1 GPU pilot workspace budget (leaves headroom for static guides and XLA)."""
+    """Peak GPU VRAM cap for batched pilot evolution (~55% of usable limit, leaving headroom for guides/XLA)."""
     try:
         stats = jax.devices()[0].memory_stats() or {}
         limit = int(stats.get('bytes_limit', 0))
         if limit > 0:
-            return max(4 * _GIB, min(24 * _GIB, int(0.35 * limit)))
+            return max(4 * _GIB, min(40 * _GIB, int(0.55 * limit)))
     except Exception:
         pass
-    return 24 * _GIB
+    return 40 * _GIB
 
 
 def pilot_batch_limit(material, sample_states, target_ranks, budget_bytes=None):

@@ -130,8 +130,9 @@ class FrenkelMaterial:
         itemsize = np.dtype(next(iter(roots[0].values())).dtype).itemsize if roots and roots[0] else 16
         packed_bytes = n_sites * n_edges * max_bond * max_arm * max_bond * itemsize
         root_bytes = max(root_bytes, packed_bytes)
-        # Higher-charge sectors carry wider hopping MPOs, dense Backbone.pack/unpack, and CBE scratch.
-        root_mult = 3.0 if sum(sector) <= 1 else (4.5 if sum(sector) == 2 else 5.0)
+        # Dense Backbone.pack/unpack + Krylov/CBE sweep scratch scales ~12x packed_bytes (measured on H100).
+        krylov_scale = max(1.0, self.options['krylov_dim'] / 8.0)
+        root_mult = 12.0 * krylov_scale
         return max(1, int(n_draws * (2 * arm_bytes + root_mult * root_bytes)))
 
     def dagger(self, state, *, adjoint=False):

@@ -154,21 +154,14 @@ def _default_pilot_workspace_bytes():
 
 def pilot_batch_limit(material, sample_states, target_ranks, budget_bytes=None):
     """Maximum simultaneous pilot trajectories fitting inside the GPU workspace budget."""
-    explicit_env = os.environ.get('TNBT_GPU_BATCH_BUDGET_GB')
-    if budget_bytes is not None or explicit_env:
+    ws_sizer = getattr(material, 'pilot_workspace_bytes', None)
+    if budget_bytes is None and not os.environ.get('TNBT_GPU_BATCH_BUDGET_GB') and ws_sizer is not None:
+        budget = _budget_bytes('TNBT_GPU_PILOT_WORKSPACE_GB', _default_pilot_workspace_bytes)
+        measure = lambda st: ws_sizer(st, target_ranks)
+    else:
         budget = _budget_bytes('TNBT_GPU_BATCH_BUDGET_GB', 3.5, budget_bytes)
         sizer = getattr(material, 'state_bytes', None)
         measure = (lambda st: sizer(st, target_ranks)) if sizer is not None else tree_nbytes
-        per_state = max(measure(st) for st in sample_states)
-        return max(1, int(budget // max(1, per_state)))
-    ws_sizer = getattr(material, 'pilot_workspace_bytes', None)
-    if ws_sizer is not None:
-        budget = _budget_bytes('TNBT_GPU_PILOT_WORKSPACE_GB', _default_pilot_workspace_bytes)
-        per_state = max(ws_sizer(st, target_ranks) for st in sample_states)
-        return max(1, int(budget // max(1, per_state)))
-    budget = _budget_bytes('TNBT_GPU_BATCH_BUDGET_GB', 3.5, None)
-    sizer = getattr(material, 'state_bytes', None)
-    measure = (lambda st: sizer(st, target_ranks)) if sizer is not None else tree_nbytes
     per_state = max(measure(st) for st in sample_states)
     return max(1, int(budget // max(1, per_state)))
 

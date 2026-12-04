@@ -99,7 +99,7 @@ class FrenkelMaterial:
         return max((max(c.shape[-3], c.shape[-1]) for site in roots for c in site.values()), default=1)
 
     def pilot_workspace_bytes(self, state, target_ranks):
-        """Estimate Step-1 GPU workspace bytes for one pilot lane at target (arm_rank, back_rank)."""
+        """Structural Step-1 GPU workspace bytes for one pilot lane across active draws."""
         target_arm, target_back = target_ranks
         roots, arms = state
         n_sites = len(roots)
@@ -111,29 +111,31 @@ class FrenkelMaterial:
                 arm_bytes += int(arm.nbytes * scale)
             else:
                 arm_bytes += int(arm.nbytes)
-        root_bytes = 0
-        for s, (site, arm) in enumerate(zip(roots, arms)):
-            has_modes = bool(arm.shape[-4])
-            l_cap = 1 if s == 0 else target_back
-            r_cap = 1 if s == n_sites - 1 else target_back
-            for (l, r), core in site.items():
-                lb = max(core.shape[-3], 1 if l == (0, 0) else l_cap)
-                ab = max(core.shape[-2], target_arm) if has_modes else core.shape[-2]
-                rb = max(core.shape[-1], 1 if r == (0, 0) else r_cap)
-                root_bytes += int(lb * ab * rb * np.dtype(core.dtype).itemsize)
         sector = next(iter(roots[-1]))[1] if roots and roots[-1] else (0, 0)
-        # Backbone.pack pads every site and charge edge densely to (width, max_arm, width).
-        max_bond = max(target_back, self.state_max_bond(state) + 1)
+        n_legs = int(sector[0] > 0) + int(sector[1] > 0)
+        protected = 2 * int(sector[0] == sector[1] and self.exact is not None)
+        width = max(target_back + self.options['k_exp'], self.state_max_bond(state) + protected)
         max_arm = max([target_arm if arm.shape[-4] else 1 for arm in arms]
                       + [core.shape[-2] for site in roots for core in site.values()])
-        n_edges = len(comb.sector_sweep.electronic.charge_edges(sector)[1]) if sector != (0, 0) else 1
-        itemsize = np.dtype(next(iter(roots[0].values())).dtype).itemsize if roots and roots[0] else 16
-        packed_bytes = n_sites * n_edges * max_bond * max_arm * max_bond * itemsize
-        root_bytes = max(root_bytes, packed_bytes)
-        # Dense Backbone.pack/unpack + Krylov/CBE sweep scratch scales ~12x packed_bytes (measured on H100).
-        krylov_scale = max(1.0, self.options['krylov_dim'] / 8.0)
-        root_mult = 12.0 * krylov_scale
-        return max(1, int(n_draws * (2 * arm_bytes + root_mult * root_bytes)))
+        charges, edges = comb.sector_sweep.electronic.charge_edges(sector)
+        n_charges, n_edges = len(charges), len(edges)
+        h_max = max(max(a.shape[-2:]) for w in self.prep['mpo'] for a in w.values())
+        itemsize = np.dtype(self.dtype).itemsize
+        # Backbone.pack pads every site and charge edge densely to (width, max_arm, width).
+        site_bytes = n_edges * width * max_arm * width * itemsize
+        packed = n_sites * site_bytes
+        envs = 2 * n_sites * n_legs * n_charges * h_max * width * width * itemsize
+        krylov = self.options['krylov_dim'] * site_bytes
+        cbe = 0
+        if self.options['k_exp'] and n_legs:
+            pdeg = comb.sector_sweep.cut._cut_indices(sector, True)[0].shape[1]
+            cdeg = comb.sector_sweep.cut._cut_indices(sector, False)[0].shape[1]
+            # Exact peak intermediates in sector_cut._factors + expand: prefix, suffix, lhs (raw+masked), rhs.
+            pre_suf = 2 * 4 * site_bytes * h_max
+            lhs_rhs = (2 * pdeg + cdeg) * n_charges * (2 * n_legs) * width * max_arm * h_max * width * itemsize
+            cbe = pre_suf + lhs_rhs
+        # arm_bytes already includes n_draws via arm.nbytes; backbone/sweep terms are per draw.
+        return max(1, 2 * arm_bytes + n_draws * (2 * packed + envs + max(krylov, cbe)))
 
     def dagger(self, state, *, adjoint=False):
         r, a = comb.adjoint_state(*state)

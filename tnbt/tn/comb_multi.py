@@ -1048,7 +1048,9 @@ def stream_state(roots, arms, prep, n_steps, step_fs, *, save_steps, cursor_step
                    cursor_steps=frozenset(cursor_steps),
                    prepare=prepare, canonical_arms=canonical_arms, ensemble=ensemble)
     if batched and width == panel:
-        yield from _stream_panel(roots, arms, prep, n_steps, step_fs, resume=resume, **options)
+        gen = _stream_panel(roots, arms, prep, n_steps, step_fs, resume=resume, **options)
+        roots = resume = None
+        yield from gen
         return
 
     def select(a, indices):
@@ -1070,6 +1072,7 @@ def stream_state(roots, arms, prep, n_steps, step_fs, *, save_steps, cursor_step
         r, a = jax.tree.map(local, (roots, arms))
         cursor = (resume[0], jax.tree.map(local, resume[1])) if resume is not None else None
         panels.append(_stream_panel(r, a, prep, n_steps, step_fs, resume=cursor, **options))
+    roots = resume = None
     for records in zip(*panels, strict=True):
         step = records[0][0]
         open_roots, saved_arms, pulled, transfers = jax.tree.map(join, *(cursor[1] for _, _, cursor in records))
@@ -1122,6 +1125,7 @@ def _stream_panel(roots, arms, prep, n_steps, step_fs, *, prepare, save_steps, c
 
     admit = partial(sector_sweep.canonicalize, storage=storage, arm_dims=physical if storage else None)
     state = mapped(admit, (0, 0))(ensure_sectors(roots), cuts)
+    roots = None
     probes, prepared = prepare(state.shapes, state.blocks[0].dtype) if n_steps else (None, None)
     transfers = None
     if backbone and resume is None:
@@ -1134,6 +1138,7 @@ def _stream_panel(roots, arms, prep, n_steps, step_fs, *, prepare, save_steps, c
         start, carry = resume
         roots, arms, pullbacks, transfers = jax.tree.map(jnp.asarray, carry)
         state = sector_sweep.Backbone.pack(roots)
+        roots = carry = resume = None
         cuts = _identity_cuts([v for v, _ in pullbacks], weights) if pullbacks is not None else None
 
     def electronic(state, mpo, spaces, identities, overlaps, model, duration, center):
@@ -1176,12 +1181,13 @@ def _stream_panel(roots, arms, prep, n_steps, step_fs, *, prepare, save_steps, c
                 tuple(rows) if rows is not None else None, tuple(overlaps) if overlaps is not None else None)
 
     advance_bath = mapped(advance_arms, (0, 0, 0, 0, 0))
-    center = len(roots)-1 if start else 0
+    center = len(state.blocks)-1 if start else 0
     spaces = geometry(arms) if geometry is not None else None
     if not start and resume is None and (0 in save_steps or 0 in cursor_steps):
         roots = state.unpack()
         closed_state = (roots, arms) if 0 in save_steps else None
         yield 0, closed_state, (0, (roots, arms, pullbacks, transfers))
+        roots = closed_state = None
     for step in range(start + 1, n_steps + 1):
         state = advance_electronic(state, prep['mpo'], spaces, cuts, transfers, prepared,
                                    dt / 2 if step == 1 else dt, center)
@@ -1195,6 +1201,7 @@ def _stream_panel(roots, arms, prep, n_steps, step_fs, *, prepare, save_steps, c
                 if step in save_steps else None
             )
             yield step, closed_state, (step, (state.unpack(), arms, pullbacks, transfers))
+            closed_state = None
 
 
 def evolve_state(roots0, arms0, hamiltonian, bath, n_steps, step_fs, *,

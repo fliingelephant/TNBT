@@ -21,6 +21,7 @@ import jax.numpy as jnp
 _STATE = None
 _LIB = None
 _MAX_QR_DYN_SMEM = ((0, 0), (0, 0))
+_MAX_SVD64_DYN_SMEM = 0
 
 
 def _find_nvcc():
@@ -75,7 +76,7 @@ def _env_disabled():
 
 def available():
     """Return True if CUDA FFI kernels are compiled and registered for this process."""
-    global _STATE, _LIB, _MAX_QR_DYN_SMEM
+    global _STATE, _LIB, _MAX_QR_DYN_SMEM, _MAX_SVD64_DYN_SMEM
     if _STATE is not None:
         return _STATE
     if _env_disabled() or jax.default_backend() != 'gpu':
@@ -116,6 +117,8 @@ def available():
         lib = ctypes.CDLL(str(target))
         lib.tnbt_hh_qr_max_dyn_smem.argtypes = [ctypes.c_int, ctypes.c_int]
         lib.tnbt_hh_qr_max_dyn_smem.restype = ctypes.c_size_t
+        lib.tnbt_svd_left64_max_dyn_smem.argtypes = []
+        lib.tnbt_svd_left64_max_dyn_smem.restype = ctypes.c_size_t
         jax.ffi.register_ffi_target('tnbt_svd_left_z128', jax.ffi.pycapsule(lib.SvdLeftHandler), platform='CUDA')
         jax.ffi.register_ffi_target('tnbt_hh_qr_z128', jax.ffi.pycapsule(lib.HhQrHandler), platform='CUDA')
         jax.ffi.register_ffi_target('tnbt_hh_qr_r_z128', jax.ffi.pycapsule(lib.HhQrRHandler), platform='CUDA')
@@ -125,6 +128,7 @@ def available():
             (int(lib.tnbt_hh_qr_max_dyn_smem(0, 0)), int(lib.tnbt_hh_qr_max_dyn_smem(0, 1))),
             (int(lib.tnbt_hh_qr_max_dyn_smem(1, 0)), int(lib.tnbt_hh_qr_max_dyn_smem(1, 1))),
         )
+        _MAX_SVD64_DYN_SMEM = int(lib.tnbt_svd_left64_max_dyn_smem())
         _LIB = lib
         _STATE = True
     except Exception as exc:
@@ -158,8 +162,21 @@ def hh_qr_supports(m, n, *, need_q=True):
     return _hh_qr_mode(m, n, need_q) is not None
 
 
+def _svd_left64_smem_bytes(m, n):
+    return (2 * m * n + 2 * m * (m | 1)) * 8
+
+
+def svd_left_supports(m, n):
+    """Return True if CUDA FFI svd_left supports complex128 shape (m, n)."""
+    if m < 1 or n < 1 or m > 64 or n > 64 or not available():
+        return False
+    if m <= 32 and n <= 32:
+        return True
+    return _svd_left64_smem_bytes(m, n) <= _MAX_SVD64_DYN_SMEM
+
+
 def svd_left(matrix):
-    """Exact left unitary U (m, m) and descending singular values S (m,) for complex128 m, n <= 32."""
+    """Exact left unitary U (m, m) and descending singular values S (m,) for complex128 m, n <= 64."""
     m = matrix.shape[-2]
     bs = matrix.shape[:-2]
     return jax.ffi.ffi_call(

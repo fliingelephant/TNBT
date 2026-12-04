@@ -392,31 +392,57 @@ def project_root(core, overlaps, index, left, right):
     return jnp.pad(core, pad)
 
 
+@jax.jit
+def _project_root_batch(cores, transfers):
+    return bt.contract('taib,tik->takb', cores, transfers)
+
+
+def project_sector_site(terms, overlap, *, width=None):
+    """Express one site's sector-packed roots in the common learned arm basis."""
+    keys = set().union(*(r.keys() for r in terms))
+    left_dims, right_dims = {}, {}
+    for root in terms:
+        for (l, r), v in root.items():
+            left_dims[l] = max(left_dims.get(l, 0), v.shape[0])
+            right_dims[r] = max(right_dims.get(r, 0), v.shape[2])
+    n_terms = len(terms)
+    blocks = {}
+    for key in sorted(keys):
+        left, right = left_dims[key[0]], right_dims[key[1]]
+        present = [(i, root[key]) for i, root in enumerate(terms) if key in root]
+        max_p = max(v.shape[1] for _, v in present)
+        target_p = max_p if overlap is not None else max(max_p, width or 0)
+        src_dtype = jnp.result_type(*(v.dtype for _, v in present))
+        if all(isinstance(v, np.ndarray) for _, v in present):
+            if len(present) == n_terms and all(v.shape == (left, target_p, right) for _, v in present):
+                buf = np.stack([v for _, v in present])
+            else:
+                buf = np.zeros((n_terms, left, target_p, right), dtype=src_dtype)
+                for i, v in present:
+                    l_i, p_i, r_i = v.shape
+                    buf[i, :l_i, :p_i, :r_i] = v
+            cores = jnp.asarray(buf)
+        else:
+            if len(present) == n_terms and all(v.shape == (left, target_p, right) for _, v in present):
+                cores = jnp.stack([v for _, v in present])
+            else:
+                zero = jnp.zeros((left, target_p, right), dtype=src_dtype)
+                items = [zero] * n_terms
+                for i, v in present:
+                    l_i, p_i, r_i = v.shape
+                    v_cast = v.astype(src_dtype) if v.dtype != src_dtype else v
+                    items[i] = (v_cast if (l_i, p_i, r_i) == (left, target_p, right)
+                                else jnp.pad(v_cast, ((0, left - l_i), (0, target_p - p_i), (0, right - r_i))))
+                cores = jnp.stack(items)
+        blocks[key] = cores if overlap is None else _project_root_batch(cores, overlap[:, :target_p, :])
+    return blocks
+
+
 def project_sectors(roots, overlaps):
     """Express an ensemble of sector-packed roots in the common learned arm basis."""
     projected = []
     for site, terms in enumerate(roots):
-        keys = set().union(*(r.keys() for r in terms))
-        left_dims, right_dims = {}, {}
-        for root in terms:
-            for (l, r), v in root.items():
-                left_dims[l] = max(left_dims.get(l, 0), v.shape[0])
-                right_dims[r] = max(right_dims.get(r, 0), v.shape[2])
-        blocks = {}
-        for key in sorted(keys):
-            values = [r[key] for r in terms if key in r]
-            left, right = left_dims[key[0]], right_dims[key[1]]
-            overlap = overlaps[site]
-            width = 1 if overlap is None else overlap.shape[-1]
-            samples = []
-            for i, root in enumerate(terms):
-                if key in root:
-                    v = project_root(root[key], overlap, i, left, right)
-                else:
-                    v = jnp.zeros((left, width, right), dtype=values[0].dtype)
-                samples.append(v)
-            blocks[key] = jnp.stack(samples)
-        projected.append(blocks)
+        projected.append(project_sector_site(terms, overlaps[site]))
         roots[site] = None
     return projected
 

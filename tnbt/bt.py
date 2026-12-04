@@ -163,7 +163,7 @@ def leading_left(matrix, cap=math.inf):
     m, n = matrix.shape
     rank = min(cap, m, n)
     if (jax.default_backend() == 'gpu' and matrix.dtype == jnp.complex128
-            and 0 < m <= 32 and 0 < n <= 32 and _gpu_ffi.available()):
+            and not (m > 32 >= n) and _gpu_ffi.svd_left_supports(m, n)):
         u, s = _gpu_ffi.svd_left(matrix)
         return u[:, :rank], s[:rank]
     rows, values = _thin_right_svd(matrix.conj().T, rank)
@@ -763,12 +763,15 @@ def _thin_right_svd(x_mat, rank):
     if rows == 0:
         return jnp.eye(rank, cols, dtype=x_mat.dtype), jnp.zeros(rank, dtype=x_mat.real.dtype)
     if (backend == 'gpu' and x_mat.dtype == jnp.complex128
-            and 0 < rows <= 32 and 0 < cols <= 32 and _gpu_ffi.available()):
+            and not (cols > 32 >= rows) and _gpu_ffi.svd_left_supports(cols, rows)):
         v, sv = _gpu_ffi.svd_left(x_mat.conj().T)
         return v[:, :rank].conj().T, sv[:rank]
-    # CUDA batches Jacobi factorizations through 32 x 32. Keep any surplus
-    # null vectors in the QR completion outside this small square problem.
-    small_cuda = backend == 'gpu' and min(rows, cols) <= 32 < max(rows, cols)
+    # CUDA FFI batches complex128 Jacobi SVDs up to 64 x 64 (cuSOLVER up to 32 x 32).
+    # Keep any surplus null vectors in the QR completion outside this small square problem.
+    short, long = (rows, cols) if rows <= cols else (cols, rows)
+    small_cuda = backend == 'gpu' and short < long and (
+        short <= 32 or (x_mat.dtype == jnp.complex128 and _gpu_ffi.svd_left_supports(short, short))
+    )
     if rows < rank and not small_cuda:
         x_mat = jnp.pad(x_mat, ((0, rank - rows), (0, 0)))
         rows = rank
@@ -787,7 +790,7 @@ def _thin_right_svd(x_mat, rank):
             lift, r = _householder_qr(adjoint, rank) if rows < rank else qr(adjoint)
         x_mat = r.conj().T
     if (backend == 'gpu' and x_mat.dtype == jnp.complex128
-            and 0 < x_mat.shape[0] <= 32 and 0 < x_mat.shape[1] <= 32 and _gpu_ffi.available()):
+            and _gpu_ffi.svd_left_supports(x_mat.shape[1], x_mat.shape[0])):
         v, sv = _gpu_ffi.svd_left(x_mat.conj().T)
         right, sv = v[:, :rank].conj().T, sv[:rank]
     else:
@@ -818,6 +821,19 @@ def _normal_probe(key, shape, dtype):
     return jax.random.normal(key, shape, dtype=dtype)
 
 
+def exact_right_basis(x_mat, cap, *, return_head=True):
+    """Exact leading right frame (and optional square-root head) of `x_mat`."""
+    rows, cols = x_mat.shape
+    rank = min(cap, cols)
+    if cols <= cap:
+        basis = jnp.eye(cols, dtype=x_mat.dtype)
+        head = qr_r(x_mat) if return_head else None
+    else:
+        basis, singular = _thin_right_svd(x_mat, rank)
+        head = jnp.diag(singular).astype(basis.dtype)[:min(rows, rank)] if return_head else None
+    return (basis, head) if return_head else basis
+
+
 def sketch_basis(tails, left_gram, cap, *, key=None, test=None, exact=None,
                  return_head=True, left_factor=None, pad_head=False):
     """Compress X = stack(C_t A_t) directly in square-root coordinates.
@@ -833,9 +849,9 @@ def sketch_basis(tails, left_gram, cap, *, key=None, test=None, exact=None,
     rank = min(cap, cols)
     x_mat = jnp.einsum('tab,tbc->tac', c_fac, tails).reshape(rows, cols)
     if cols <= cap:
-        basis, overlap = jnp.eye(cols, dtype=tails.dtype), tails
-        if return_head:
-            head = qr_r(x_mat)
+        basis, head = exact_right_basis(x_mat, cap, return_head=True) if return_head else (
+            exact_right_basis(x_mat, cap, return_head=False), None)
+        overlap = tails
     else:
         width = _sketch_width(rows, cols, rank, exact)
         if width:
@@ -851,11 +867,11 @@ def sketch_basis(tails, left_gram, cap, *, key=None, test=None, exact=None,
                 trial, _ = qr(x_mat.conj().T @ left)
             right, singular = _thin_right_svd(x_mat @ trial, rank)
             basis = right @ trial.conj().T
+            head = jnp.diag(singular).astype(basis.dtype)[:min(rows, rank)] if return_head else None
         else:
-            basis, singular = _thin_right_svd(x_mat, rank)
+            basis, head = exact_right_basis(x_mat, cap, return_head=True) if return_head else (
+                exact_right_basis(x_mat, cap, return_head=False), None)
         overlap = jnp.einsum('tac,kc->tak', tails, basis.conj())
-        if return_head:
-            head = jnp.diag(singular).astype(basis.dtype)[:min(rows, rank)]
 
     if not return_head:
         return basis, overlap

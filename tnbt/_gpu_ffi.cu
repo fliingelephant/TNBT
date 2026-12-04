@@ -27,6 +27,24 @@ __device__ inline double fast_rcp_f64(double x) {
     return y;
 }
 
+__device__ __forceinline__ double warp_reduce_max(double val) {
+    for (int off = 16; off > 0; off >>= 1) {
+        double o = __shfl_down_sync(0xffffffff, val, off);
+        if (o > val) val = o;
+    }
+    return val;
+}
+
+__device__ __forceinline__ void givens_rotate_pair(
+    double c, double sr, double si,
+    double& pr, double& pi, double& qr, double& qi) {
+    double npr = fma(c, pr, fma(sr, qr, -si * qi));
+    double npi = fma(c, pi, fma(sr, qi,  si * qr));
+    double nqr = fma(c, qr, -fma(sr, pr,  si * pi));
+    double nqi = fma(c, qi, -fma(sr, pi, -si * pr));
+    pr = npr; pi = npi; qr = nqr; qi = nqi;
+}
+
 // ============================================================================
 // 1. Multi-Warp Parallel One-Sided Jacobi SVD (C128, 1 <= M <= 32, 1 <= N <= 32)
 //    - 1 warp per disjoint row pair, 1 lane per column, ZERO inner loops.
@@ -279,6 +297,328 @@ __global__ void svd_left_z128_kernel(
 }
 
 // ============================================================================
+// 1b. Multi-Warp Parallel One-Sided Jacobi SVD (C128, 1 <= M, N <= 64, max > 32)
+//     - 1 warp per disjoint row pair, 2 columns per lane (lane, lane + 32).
+//     - Exact dynamic SMEM (Ar/Ai M x N, Wr/Wi M x (M|1)) -> zero wasted padding,
+//       0 bank conflicts during Jacobi sweeps, odd W stride for final transpose.
+//     - Preserves exact scaling, per-row roundoff-floor early exit, descending
+//       singular values, and NaN/Inf isolation of the <= 32 kernel.
+// ============================================================================
+__global__ __launch_bounds__(1024, 1) void svd_left64_z128_kernel(
+    const cuDoubleComplex* __restrict__ A_in,
+    cuDoubleComplex* __restrict__ U_out,
+    double* __restrict__ S_out,
+    int M, int N)
+{
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
+    int nthreads = blockDim.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int nwarps = nthreads >> 5;
+    int c1 = lane + 32;
+
+    extern __shared__ double smem[];
+    __shared__ double wmax[32];
+    __shared__ double row_max[64];
+    __shared__ double row_floor[64];
+    __shared__ double d_arr[64];
+    __shared__ int perm[64];
+    __shared__ double s_scale, s_tol2, s_noise_tol;
+
+    int stride_N = N;
+    int stride_M = M | 1;
+    int off_Ai = M * stride_N;
+    int off_Wr = 2 * off_Ai;
+    int off_Wi = off_Wr + M * stride_M;
+
+    const cuDoubleComplex* Ab = A_in + (size_t)b * M * N;
+    int total = M * N;
+    int any_bad = 0;
+    double lmax = 0.0;
+    for (int e = tid; e < total; e += nthreads) {
+        cuDoubleComplex z = Ab[e];
+        if (!isfinite(z.x) || !isfinite(z.y)) {
+            any_bad = 1;
+        } else {
+            double mx = fmax(fabs(z.x), fabs(z.y));
+            if (mx > lmax) lmax = mx;
+        }
+    }
+    if (__syncthreads_or(any_bad)) {
+        cuDoubleComplex* Ub = U_out + (size_t)b * M * M;
+        double* Sb = S_out + (size_t)b * M;
+        for (int e = tid; e < M; e += nthreads) Sb[e] = NAN;
+        for (int e = tid; e < M * M; e += nthreads) Ub[e] = make_cuDoubleComplex(NAN, NAN);
+        return;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        double o = __shfl_down_sync(0xffffffff, lmax, off);
+        if (o > lmax) lmax = o;
+    }
+    if (lane == 0) wmax[warp] = lmax;
+    __syncthreads();
+    if (tid == 0) {
+        double sc = wmax[0];
+        for (int w = 1; w < nwarps; ++w) if (wmax[w] > sc) sc = wmax[w];
+        s_scale = sc;
+        double tol = fmax(2.0, 2.0 * sqrt((double)(2 * N))) * 2.220446049250313e-16;
+        s_tol2 = tol * tol;
+        int dim_max = (M > N) ? M : N;
+        s_noise_tol = fmax(4.0, 4.0 * sqrt((double)(2 * dim_max))) * 2.220446049250313e-16;
+    }
+    __syncthreads();
+
+    double scale = s_scale;
+    double pre = (scale > 0.0 && scale < 1e-300) ? 1e300 : 1.0;
+    double sc_eff = scale * pre;
+    for (int i = warp; i < M; i += nwarps) {
+        double rmax = 0.0;
+        int row_a = i * stride_N;
+        int row_w = i * stride_M;
+        if (lane < N) {
+            cuDoubleComplex z = Ab[i * N + lane];
+            double xr = (scale > 0.0) ? ((z.x * pre) / sc_eff) : 0.0;
+            double xi = (scale > 0.0) ? ((z.y * pre) / sc_eff) : 0.0;
+            smem[row_a + lane] = xr;
+            smem[off_Ai + row_a + lane] = xi;
+            rmax = fmax(fabs(xr), fabs(xi));
+        }
+        if (c1 < N) {
+            cuDoubleComplex z = Ab[i * N + c1];
+            double xr = (scale > 0.0) ? ((z.x * pre) / sc_eff) : 0.0;
+            double xi = (scale > 0.0) ? ((z.y * pre) / sc_eff) : 0.0;
+            smem[row_a + c1] = xr;
+            smem[off_Ai + row_a + c1] = xi;
+            rmax = fmax(rmax, fmax(fabs(xr), fabs(xi)));
+        }
+        if (lane < M) {
+            smem[off_Wr + row_w + lane] = (i == lane) ? 1.0 : 0.0;
+            smem[off_Wi + row_w + lane] = 0.0;
+        }
+        if (c1 < M) {
+            smem[off_Wr + row_w + c1] = (i == c1) ? 1.0 : 0.0;
+            smem[off_Wi + row_w + c1] = 0.0;
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            double o = __shfl_down_sync(0xffffffff, rmax, off);
+            if (o > rmax) rmax = o;
+        }
+        if (lane == 0) {
+            row_max[i] = rmax;
+            row_floor[i] = 0.0;
+        }
+    }
+    __syncthreads();
+
+    if (scale > 0.0 && M > 1) {
+        int M_even = (M + 1) & ~1;
+        int npairs = M_even >> 1;
+        int ring = M_even - 1;
+        bool has_a0 = (lane < N);
+        bool has_a1 = (c1 < N);
+        bool has_w0 = (lane < M);
+        bool has_w1 = (c1 < M);
+
+        for (int sweep = 0; sweep < 40; ++sweep) {
+            int sweep_rot = 0;
+            for (int r = 0; r < ring; ++r) {
+                for (int pair_idx = warp; pair_idx < npairs; pair_idx += nwarps) {
+                    int p, q;
+                    if (pair_idx == 0) {
+                        p = 0;
+                        q = 1 + r;
+                    } else {
+                        int a = r + pair_idx;
+                        if (a >= ring) a -= ring;
+                        int b_idx = r + ring - pair_idx;
+                        if (b_idx >= ring) b_idx -= ring;
+                        p = 1 + a;
+                        q = 1 + b_idx;
+                    }
+                    if (p < M && q < M) {
+                        double ntol = s_noise_tol;
+                        if (row_max[p] > ntol * row_floor[p] && row_max[q] > ntol * row_floor[q]) {
+                            int pa = p * stride_N;
+                            int qa = q * stride_N;
+                            double ps = fmax(row_max[p], row_max[q]);
+                            double pre_pq = (ps < 1e-300) ? 1e300 : 1.0;
+                            double inv_ps = fast_rcp_f64(ps * pre_pq);
+
+                            double app = 0.0, aqq = 0.0, apq_r = 0.0, apq_i = 0.0;
+                            if (has_a0) {
+                                double pr = (smem[pa + lane] * pre_pq) * inv_ps;
+                                double pi = (smem[off_Ai + pa + lane] * pre_pq) * inv_ps;
+                                double qr = (smem[qa + lane] * pre_pq) * inv_ps;
+                                double qi = (smem[off_Ai + qa + lane] * pre_pq) * inv_ps;
+                                app   = fma(pr, pr, pi * pi);
+                                aqq   = fma(qr, qr, qi * qi);
+                                apq_r = fma(pr, qr, pi * qi);
+                                apq_i = fma(pi, qr, -pr * qi);
+                            }
+                            if (has_a1) {
+                                double pr = (smem[pa + c1] * pre_pq) * inv_ps;
+                                double pi = (smem[off_Ai + pa + c1] * pre_pq) * inv_ps;
+                                double qr = (smem[qa + c1] * pre_pq) * inv_ps;
+                                double qi = (smem[off_Ai + qa + c1] * pre_pq) * inv_ps;
+                                app   = fma(pr, pr, fma(pi, pi, app));
+                                aqq   = fma(qr, qr, fma(qi, qi, aqq));
+                                apq_r = fma(pr, qr, fma(pi, qi, apq_r));
+                                apq_i = fma(pi, qr, fma(-pr, qi, apq_i));
+                            }
+
+                            for (int off = 16; off > 0; off >>= 1) {
+                                app   += __shfl_xor_sync(0xffffffff, app, off);
+                                aqq   += __shfl_xor_sync(0xffffffff, aqq, off);
+                                apq_r += __shfl_xor_sync(0xffffffff, apq_r, off);
+                                apq_i += __shfl_xor_sync(0xffffffff, apq_i, off);
+                            }
+
+                            double prod = app * aqq;
+                            double apq2 = fma(apq_r, apq_r, apq_i * apq_i);
+                            if (prod > 1e-270 && apq2 > s_tol2 * prod) {
+                                sweep_rot = 1;
+                                double inv_apq = fast_rsqrt_f64(apq2);
+                                double er = apq_r * inv_apq;
+                                double ei = apq_i * inv_apq;
+                                double tau = 0.5 * (app - aqq) * inv_apq;
+                                double atau = fabs(tau);
+                                double t;
+                                if (atau > 1e8) {
+                                    t = (atau < 1e200) ? (0.5 * copysign(fast_rcp_f64(atau), tau)) : (0.5 / tau);
+                                } else {
+                                    double u2 = fma(atau, atau, 1.0);
+                                    double denom = atau + u2 * fast_rsqrt_f64(u2);
+                                    t = copysign(fast_rcp_f64(denom), tau);
+                                }
+                                double c = fast_rsqrt_f64(fma(t, t, 1.0));
+                                double s = t * c;
+                                double sr = s * er, si = s * ei;
+                                if (lane == 0) {
+                                    double ac = fabs(c), as = fabs(s);
+                                    double rm_p = row_max[p], rm_q = row_max[q];
+                                    double ep = fmax(ac * rm_p, as * rm_q);
+                                    double eq = fmax(ac * rm_q, as * rm_p);
+                                    if (ep > row_floor[p]) row_floor[p] = ep;
+                                    if (eq > row_floor[q]) row_floor[q] = eq;
+                                }
+
+                                double nrm_p = 0.0, nrm_q = 0.0;
+                                if (has_a0) {
+                                    double pr = smem[pa + lane], pi = smem[off_Ai + pa + lane];
+                                    double qr = smem[qa + lane], qi = smem[off_Ai + qa + lane];
+                                    givens_rotate_pair(c, sr, si, pr, pi, qr, qi);
+                                    smem[pa + lane] = pr;
+                                    smem[off_Ai + pa + lane] = pi;
+                                    smem[qa + lane] = qr;
+                                    smem[off_Ai + qa + lane] = qi;
+                                    nrm_p = fmax(fabs(pr), fabs(pi));
+                                    nrm_q = fmax(fabs(qr), fabs(qi));
+                                }
+                                if (has_a1) {
+                                    double pr = smem[pa + c1], pi = smem[off_Ai + pa + c1];
+                                    double qr = smem[qa + c1], qi = smem[off_Ai + qa + c1];
+                                    givens_rotate_pair(c, sr, si, pr, pi, qr, qi);
+                                    smem[pa + c1] = pr;
+                                    smem[off_Ai + pa + c1] = pi;
+                                    smem[qa + c1] = qr;
+                                    smem[off_Ai + qa + c1] = qi;
+                                    nrm_p = fmax(nrm_p, fmax(fabs(pr), fabs(pi)));
+                                    nrm_q = fmax(nrm_q, fmax(fabs(qr), fabs(qi)));
+                                }
+                                nrm_p = warp_reduce_max(nrm_p);
+                                nrm_q = warp_reduce_max(nrm_q);
+                                if (lane == 0) {
+                                    row_max[p] = nrm_p;
+                                    row_max[q] = nrm_q;
+                                }
+                                int pw = p * stride_M;
+                                int qw = q * stride_M;
+                                if (has_w0) {
+                                    double upr = smem[off_Wr + pw + lane], upi = smem[off_Wi + pw + lane];
+                                    double uqr = smem[off_Wr + qw + lane], uqi = smem[off_Wi + qw + lane];
+                                    givens_rotate_pair(c, sr, si, upr, upi, uqr, uqi);
+                                    smem[off_Wr + pw + lane] = upr;
+                                    smem[off_Wi + pw + lane] = upi;
+                                    smem[off_Wr + qw + lane] = uqr;
+                                    smem[off_Wi + qw + lane] = uqi;
+                                }
+                                if (has_w1) {
+                                    double upr = smem[off_Wr + pw + c1], upi = smem[off_Wi + pw + c1];
+                                    double uqr = smem[off_Wr + qw + c1], uqi = smem[off_Wi + qw + c1];
+                                    givens_rotate_pair(c, sr, si, upr, upi, uqr, uqi);
+                                    smem[off_Wr + pw + c1] = upr;
+                                    smem[off_Wi + pw + c1] = upi;
+                                    smem[off_Wr + qw + c1] = uqr;
+                                    smem[off_Wi + qw + c1] = uqi;
+                                }
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+            if (!__syncthreads_or(sweep_rot)) break;
+        }
+    }
+
+    // Scale-safe row norms -> singular values
+    for (int i = warp; i < M; i += nwarps) {
+        double rm = row_max[i];
+        double nrm = 0.0;
+        if (rm > 0.0) {
+            double p2 = (rm < 1e-300) ? 1e300 : 1.0;
+            double inv_rme = fast_rcp_f64(rm * p2);
+            int row_a = i * stride_N;
+            double s2 = 0.0;
+            if (lane < N) {
+                double sr = (smem[row_a + lane] * p2) * inv_rme;
+                double si = (smem[off_Ai + row_a + lane] * p2) * inv_rme;
+                s2 = fma(sr, sr, si * si);
+            }
+            if (c1 < N) {
+                double sr = (smem[row_a + c1] * p2) * inv_rme;
+                double si = (smem[off_Ai + row_a + c1] * p2) * inv_rme;
+                s2 = fma(sr, sr, fma(si, si, s2));
+            }
+            for (int off = 16; off > 0; off >>= 1)
+                s2 += __shfl_xor_sync(0xffffffff, s2, off);
+            nrm = rm * (s2 * fast_rsqrt_f64(s2)) * s_scale;
+        }
+        if (lane == 0) {
+            d_arr[i] = nrm;
+        }
+    }
+    __syncthreads();
+
+    // Parallel stable descending sort of d_arr[0..M-1] into perm[0..M-1]
+    for (int i = tid; i < M; i += nthreads) {
+        double val = d_arr[i];
+        int rank = 0;
+        for (int j = 0; j < M; ++j) {
+            double vj = d_arr[j];
+            if (vj > val || (vj == val && j < i)) ++rank;
+        }
+        perm[rank] = i;
+    }
+    __syncthreads();
+
+    cuDoubleComplex* Ub = U_out + (size_t)b * M * M;
+    double* Sb = S_out + (size_t)b * M;
+    for (int i = tid; i < M; i += nthreads) Sb[i] = d_arr[perm[i]];
+    for (int row = warp; row < M; row += nwarps) {
+        if (lane < M) {
+            int src = perm[lane];
+            Ub[row * M + lane] = make_cuDoubleComplex(smem[off_Wr + src * stride_M + row], -smem[off_Wi + src * stride_M + row]);
+        }
+        if (c1 < M) {
+            int src = perm[c1];
+            Ub[row * M + c1] = make_cuDoubleComplex(smem[off_Wr + src * stride_M + row], -smem[off_Wi + src * stride_M + row]);
+        }
+    }
+}
+
+// ============================================================================
 // 2. Scale-safe Warp-Parallel Householder QR (C128, M >= N >= 1)
 //    - Templated NEED_Q=true (Q, R) and NEED_Q=false (R-only, skips Q accum).
 //    - Templated USE_SMEM=true (exact dynamic SMEM, 0 wasted padding, odd stride
@@ -290,10 +630,7 @@ __global__ void svd_left_z128_kernel(
 //      columns with pure warp-shuffle reductions (0 barriers inside column loop).
 // ============================================================================
 __device__ inline double block_reduce_max(double val, double* warp_buf, int tid, int nwarps) {
-    for (int off = 16; off > 0; off >>= 1) {
-        double o = __shfl_down_sync(0xffffffff, val, off);
-        if (o > val) val = o;
-    }
+    val = warp_reduce_max(val);
     if ((tid & 31) == 0) warp_buf[tid >> 5] = val;
     __syncthreads();
     double mx = warp_buf[0];
@@ -630,15 +967,14 @@ __global__ __launch_bounds__(512, 1) void hh_qr_z128_kernel(
     }
 }
 
-struct HhQrLimits {
+struct KernelLimits {
     size_t max_dyn_smem;
     int max_threads;
 };
 
-template <bool NEED_Q, bool USE_SMEM>
-static HhQrLimits hh_qr_limits() {
-    static std::atomic<size_t> cached_smem[64] = {};
-    static std::atomic<int> cached_threads[64] = {};
+static KernelLimits query_kernel_limits(const void* kernel,
+                                        std::atomic<size_t>* cached_smem,
+                                        std::atomic<int>* cached_threads) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         cudaGetLastError();
@@ -658,18 +994,19 @@ static HhQrLimits hh_qr_limits() {
         }
     }
     cudaFuncAttributes attr{};
-    if (cudaFuncGetAttributes(&attr, hh_qr_z128_kernel<NEED_Q, USE_SMEM>) != cudaSuccess) {
+    if (cudaFuncGetAttributes(&attr, kernel) != cudaSuccess) {
         cudaGetLastError();
         return {0, 0};
     }
     size_t static_smem = attr.sharedSizeBytes;
     size_t max_dyn = ((size_t)optin > static_smem) ? ((size_t)optin - static_smem) : 0;
-    if (max_dyn > 49152) {
-        if (cudaFuncSetAttribute(hh_qr_z128_kernel<NEED_Q, USE_SMEM>,
+    size_t default_dyn = (49152 > static_smem) ? (49152 - static_smem) : 0;
+    if (max_dyn > default_dyn) {
+        if (cudaFuncSetAttribute(kernel,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  (int)max_dyn) != cudaSuccess) {
             cudaGetLastError();
-            max_dyn = (49152 > static_smem) ? (49152 - static_smem) : 0;
+            max_dyn = default_dyn;
         }
     }
     int max_thr = attr.maxThreadsPerBlock;
@@ -678,11 +1015,33 @@ static HhQrLimits hh_qr_limits() {
     return {max_dyn, max_thr};
 }
 
+template <bool NEED_Q, bool USE_SMEM>
+static KernelLimits hh_qr_limits() {
+    static std::atomic<size_t> cached_smem[64] = {};
+    static std::atomic<int> cached_threads[64] = {};
+    return query_kernel_limits((const void*)hh_qr_z128_kernel<NEED_Q, USE_SMEM>, cached_smem, cached_threads);
+}
+
+static KernelLimits svd_left64_limits() {
+    static std::atomic<size_t> cached_smem[64] = {};
+    static std::atomic<int> cached_threads[64] = {};
+    return query_kernel_limits((const void*)svd_left64_z128_kernel, cached_smem, cached_threads);
+}
+
 extern "C" size_t tnbt_hh_qr_max_dyn_smem(int need_q, int use_smem) {
     if (need_q && use_smem) return hh_qr_limits<true, true>().max_dyn_smem;
     if (!need_q && use_smem) return hh_qr_limits<false, true>().max_dyn_smem;
     if (need_q && !use_smem) return hh_qr_limits<true, false>().max_dyn_smem;
     return hh_qr_limits<false, false>().max_dyn_smem;
+}
+
+extern "C" size_t tnbt_svd_left64_max_dyn_smem() {
+    return svd_left64_limits().max_dyn_smem;
+}
+
+static inline size_t svd_left64_smem_bytes(int64_t M, int64_t N) {
+    size_t stride_M = (size_t)(M | 1);
+    return (2 * (size_t)M * (size_t)N + 2 * (size_t)M * stride_M) * sizeof(double);
 }
 
 static inline size_t hh_qr_smem_bytes(int64_t M, int64_t N, bool need_q, bool use_smem) {
@@ -717,7 +1076,7 @@ static ffi::Error LaunchHhQr(cudaStream_t stream,
         return ffi::Error::InvalidArgument("hh_qr requires M >= N >= 0.");
     }
     if (batch > 0 && M > 0 && N > 0) {
-        HhQrLimits lim = hh_qr_limits<NEED_Q, USE_SMEM>();
+        KernelLimits lim = hh_qr_limits<NEED_Q, USE_SMEM>();
         size_t smem_bytes = hh_qr_smem_bytes(M, N, NEED_Q, USE_SMEM);
         if (smem_bytes > lim.max_dyn_smem || lim.max_threads < 32) {
             return ffi::Error::InvalidArgument("hh_qr shape exceeds device dynamic shared memory limit.");
@@ -739,12 +1098,29 @@ ffi::Error SvdLeftImpl(cudaStream_t stream,
     int64_t ndim = dims.size();
     int64_t M = dims[ndim - 2], N = dims[ndim - 1], batch = 1;
     for (int64_t i = 0; i < ndim - 2; ++i) batch *= dims[i];
+    if (M < 0 || N < 0 || M > 64 || N > 64) {
+        return ffi::Error::InvalidArgument("svd_left supports 0 <= M, N <= 64.");
+    }
     if (batch > 0 && M > 0 && N > 0) {
         int nwarps = (M <= 1) ? 1 : ((int)(M + 1) >> 1);
-        svd_left_z128_kernel<<<(int)batch, nwarps * 32, 0, stream>>>(
-            reinterpret_cast<const cuDoubleComplex*>(A.typed_data()),
-            reinterpret_cast<cuDoubleComplex*>(U->typed_data()),
-            S->typed_data(), (int)M, (int)N);
+        if (M <= 32 && N <= 32) {
+            svd_left_z128_kernel<<<(int)batch, nwarps * 32, 0, stream>>>(
+                reinterpret_cast<const cuDoubleComplex*>(A.typed_data()),
+                reinterpret_cast<cuDoubleComplex*>(U->typed_data()),
+                S->typed_data(), (int)M, (int)N);
+        } else {
+            KernelLimits lim = svd_left64_limits();
+            size_t smem_bytes = svd_left64_smem_bytes(M, N);
+            if (smem_bytes > lim.max_dyn_smem || lim.max_threads < 32) {
+                return ffi::Error::InvalidArgument("svd_left shape exceeds device dynamic shared memory limit.");
+            }
+            int max_warps = lim.max_threads >> 5;
+            if (nwarps > max_warps) nwarps = max_warps;
+            svd_left64_z128_kernel<<<(int)batch, nwarps * 32, smem_bytes, stream>>>(
+                reinterpret_cast<const cuDoubleComplex*>(A.typed_data()),
+                reinterpret_cast<cuDoubleComplex*>(U->typed_data()),
+                S->typed_data(), (int)M, (int)N);
+        }
     }
     cudaError_t err = cudaGetLastError();
     return (err != cudaSuccess) ? ffi::Error::Internal(cudaGetErrorString(err)) : ffi::Error::Success();

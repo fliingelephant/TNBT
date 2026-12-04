@@ -305,6 +305,95 @@ def test_gpu_ffi_svd_left_rectangular_graded_and_block_diagonal():
     assert np.isnan(ubad[1:]).all() and np.isnan(sbad[1:]).all()
 
 
+@pytest.mark.skipif(jax.default_backend() != 'gpu', reason='CUDA FFI svd_left64 regression test requires GPU.')
+def test_gpu_ffi_svd_left_extended_64_tier():
+    from tnbt import _gpu_ffi
+
+    assert _gpu_ffi.available(), 'CUDA FFI backend must be active on GPU for svd_left64 regression.'
+    rng = np.random.default_rng(2064)
+
+    # 1. Square, rectangular (M > N and M < N), and rank-deficient matrices across 33..64
+    cases = (
+        (33, 33, 33), (39, 39, 39), (40, 40, 40), (48, 48, 48), (64, 64, 64),
+        (40, 24, 24), (24, 40, 24), (64, 16, 16), (1, 40, 1), (40, 1, 1),
+        (40, 40, 12), (48, 48, 16), (64, 64, 16),
+    )
+    for m, n, rank in cases:
+        if m <= 40 and n <= 40:
+            assert _gpu_ffi.svd_left_supports(m, n)
+        elif not _gpu_ffi.svd_left_supports(m, n):
+            continue
+        if rank < min(m, n):
+            a = ((rng.standard_normal((4, m, rank)) + 1j * rng.standard_normal((4, m, rank)))
+                 @ (rng.standard_normal((4, rank, n)) + 1j * rng.standard_normal((4, rank, n))))
+        else:
+            a = rng.standard_normal((4, m, n)) + 1j * rng.standard_normal((4, m, n))
+        u, s = map(np.asarray, jax.jit(jax.vmap(_gpu_ffi.svd_left))(jnp.asarray(a)))
+        eye = np.broadcast_to(np.eye(m, dtype=np.complex128), (4, m, m))
+        np.testing.assert_allclose(np.matmul(u.conj().transpose(0, 2, 1), u), eye, atol=1.e-13, rtol=0)
+        for i in range(4):
+            s_ref = np.pad(np.linalg.svd(a[i], compute_uv=False), (0, m - min(m, n)))
+            scale = s_ref[0]
+            np.testing.assert_allclose(s[i], s_ref, atol=1.e-13 * scale, rtol=0)
+            gram = u[i].conj().T @ a[i] @ a[i].conj().T @ u[i]
+            np.testing.assert_allclose(gram, np.diag(s[i] ** 2), atol=1.e-12 * scale * scale, rtol=0)
+
+    # 2. Repeated singular values, zero matrix, and unmixed 1e-100 block-diagonal grading
+    for m in (33, 40, 48, 64):
+        if not _gpu_ffi.svd_left_supports(m, m):
+            continue
+        u0, _ = np.linalg.qr(rng.standard_normal((m, m)) + 1j * rng.standard_normal((m, m)))
+        v0, _ = np.linalg.qr(rng.standard_normal((m, m)) + 1j * rng.standard_normal((m, m)))
+        rep_spec = np.array([5.0] * (m // 4) + [1.0] * (m // 4) + [0.1] * (m - 2 * (m // 4)))
+        rep = (u0 * rep_spec) @ v0.conj().T
+        ur, sr = map(np.asarray, jax.jit(_gpu_ffi.svd_left)(jnp.asarray(rep)))
+        np.testing.assert_allclose(ur.conj().T @ ur, np.eye(m), atol=1.e-13, rtol=0)
+        np.testing.assert_allclose(sr, np.sort(rep_spec)[::-1], atol=1.e-13 * 5.0, rtol=0)
+
+        uz, sz = map(np.asarray, jax.jit(_gpu_ffi.svd_left)(jnp.zeros((m, m), dtype=np.complex128)))
+        np.testing.assert_array_equal(uz, np.eye(m, dtype=np.complex128))
+        np.testing.assert_array_equal(sz, np.zeros(m))
+
+        half = m // 2
+        b1 = rng.standard_normal((half, half)) + 1j * rng.standard_normal((half, half))
+        b2 = rng.standard_normal((m - half, m - half)) + 1j * rng.standard_normal((m - half, m - half))
+        blk = np.zeros((m, m), dtype=np.complex128)
+        blk[:half, :half] = b1
+        blk[half:, half:] = 1.e-100 * b2
+        ub, sb = map(np.asarray, jax.jit(_gpu_ffi.svd_left)(jnp.asarray(blk)))
+        expected = np.concatenate((np.linalg.svd(b1, compute_uv=False),
+                                   np.linalg.svd(b2, compute_uv=False) * 1.e-100))
+        np.testing.assert_allclose(ub.conj().T @ ub, np.eye(m), atol=1.e-13, rtol=0)
+        np.testing.assert_allclose(sb, expected, rtol=1.e-13, atol=0)
+
+    # 3. Extreme uniform scales (1e-200, 1e+200, 1e-305, 1e+305) and NaN/Inf isolation
+    for m in (39, 48, 64):
+        if not _gpu_ffi.svd_left_supports(m, m):
+            continue
+        base = rng.standard_normal((m, m)) + 1j * rng.standard_normal((m, m))
+        s_base = np.linalg.svd(base, compute_uv=False)
+        for sc in (1.e-200, 1.e+200, 1.e-305, 1.e+305):
+            us, ss = map(np.asarray, jax.jit(_gpu_ffi.svd_left)(jnp.asarray(base * sc)))
+            np.testing.assert_allclose(us.conj().T @ us, np.eye(m), atol=1.e-13, rtol=0)
+            np.testing.assert_allclose(ss / sc, s_base, atol=1.e-13 * s_base[0], rtol=0)
+        bad = np.stack((base, base.copy(), base.copy()))
+        bad[1, m - 1, m - 1] = np.nan
+        bad[2, 0, m // 2] = np.inf
+        ubad, sbad = map(np.asarray, jax.jit(jax.vmap(_gpu_ffi.svd_left))(jnp.asarray(bad)))
+        assert np.isfinite(ubad[0]).all() and np.isfinite(sbad[0]).all()
+        assert np.isnan(ubad[1:]).all() and np.isnan(sbad[1:]).all()
+
+    # 4. Wide LH2 shapes (40, 280) and (48, 336) via bt.leading_left stay exact in CUDA FFI
+    for m, n, cap in ((40, 280, 10), (48, 336, 12)):
+        wide = rng.standard_normal((4, m, n)) + 1j * rng.standard_normal((4, m, n))
+        u_w, s_w = map(np.asarray, jax.jit(jax.vmap(lambda x: bt.leading_left(x, cap)))(jnp.asarray(wide)))
+        eye = np.broadcast_to(np.eye(cap, dtype=np.complex128), (4, cap, cap))
+        np.testing.assert_allclose(np.matmul(u_w.conj().transpose(0, 2, 1), u_w), eye, atol=1.e-13, rtol=0)
+        for i in range(4):
+            s_ref = np.linalg.svd(wide[i], compute_uv=False)[:cap]
+            np.testing.assert_allclose(s_w[i], s_ref, atol=1.e-13 * s_ref[0], rtol=0)
+
+
 def test_gpu_ffi_env_flag_and_fallback_warning(monkeypatch):
     from tnbt import _gpu_ffi
 

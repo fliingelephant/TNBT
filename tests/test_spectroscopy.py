@@ -417,3 +417,84 @@ def test_spectroscopy_wh_amplitude_monomer_complex_h_and_dark_state_cbe():
     _, _, _, r_eb4, _ = solve_2des(h_mix, [b_empty, b_one], mu_mix, 2, 1, 2, 2.0, degree=4, observability='full', t1_batch_size=4)
     for k in r_eb1:
         assert np.all(np.isfinite(r_eb1[k])) and float(np.max(np.abs(r_eb1[k] - r_eb4[k]))) < 1e-12
+
+
+def test_bucketed_backbone_compression_matches_materialized_gram():
+    """Bond-bucketed streaming backbone compression matches dense projection to machine precision."""
+    import copy
+    from tnbt.tn import comb
+
+    rng = np.random.default_rng(123)
+    rmat = lambda *sh, real=False: rng.standard_normal(sh) if real else (rng.standard_normal(sh) + 1j * rng.standard_normal(sh))
+
+    n_sites, n_terms = 5, 12
+    weights = np.linspace(0.2, 3.5, n_terms)
+    overlaps = [None if s == 2 else jnp.asarray(rmat(n_terms, 5, 6)) for s in range(n_sites)]
+    roots = [[] for _ in range(n_sites)]
+    for t in range(n_terms):
+        big = t in (0, 5, 11)
+        b = 10 if big else 3
+        for s in range(n_sites):
+            l0 = 1 if s == 0 else b
+            r0 = 1 if s == n_sites - 1 else b
+            p = (2 if big else 1) if s == 2 else (5 if t % 2 == 0 else 4)
+            scale = np.sqrt(weights[t]) * (10.0 if big else 1.0) if s == 0 else 1.0
+            d = {}
+            if s == 0:
+                d[((0, 0), (0, 0))] = scale * rmat(1, p, r0)
+                d[((0, 0), (1, 0))] = scale * rmat(1, p, r0)
+            elif s == n_sites - 1:
+                d[((0, 0), (1, 0))] = rmat(l0, p, 1)
+                d[((1, 0), (1, 0))] = rmat(l0, p, 1)
+            else:
+                d[((0, 0), (0, 0))] = rmat(l0, p, r0)
+                if not (s == 3 and big):
+                    d[((0, 0), (1, 0))] = rmat(l0, p, r0, real=(t == 1))
+                d[((1, 0), (1, 0))] = jnp.asarray(rmat(l0, p, r0)) if t == 2 else rmat(l0, p, r0)
+            roots[s].append(d)
+
+    for cap in (5, 200):
+        proj_ref = comb.project_sectors(copy.deepcopy(roots), overlaps)
+        sample = next(iter(proj_ref[0].values()))
+        boundary = jnp.ones((sample.shape[0], 1, 1), dtype=sample.dtype)
+        final = next(iter(proj_ref[-1]))[1]
+        t_ref, h_ref = comb.compress_backbone(
+            proj_ref, {(0, 0): boundary}, {final: boundary},
+            comb_multi._backbone_left_factor_step_complex,
+            lambda core, factor, overlap, site: (
+                lambda r: (r[0], r[1], r[2][0])
+            )(comb_multi._compress_backbone_site_buckets((core,), (factor,), (overlap,), cap)),
+        )
+        t_new, h_new = comb_multi._compress_backbone_buckets(copy.deepcopy(roots), overlaps, cap=cap)
+        u_right = {}
+        for s in range(n_sites - 1, 0, -1):
+            assert set(h_ref[s]) == set(h_new[s]) and set(t_ref[s]) == set(t_new[s])
+            u_next = {}
+            for q in sorted(h_ref[s]):
+                hr, hn = np.asarray(h_ref[s][q]), np.asarray(h_new[s][q])
+                sr, sn = np.linalg.svd(hr, compute_uv=False), np.linalg.svd(hn, compute_uv=False)
+                m = max(len(sr), len(sn))
+                sr, sn = np.pad(sr, (0, m - len(sr))), np.pad(sn, (0, m - len(sn)))
+                assert float(np.max(np.abs(sr - sn)) / max(1e-30, float(np.max(sr)))) < 1e-12
+                sub_keys = sorted(k for k in t_ref[s] if k[0] == q)
+                vr_l, vn_l = [], []
+                for k in sub_keys:
+                    tr, tn = np.asarray(t_ref[s][k]), np.asarray(t_new[s][k])
+                    if k[1] in u_right:
+                        tr = np.einsum('lpr,ur->lpu', tr, u_right[k[1]].conj())
+                    vr_l.append(tr.reshape(tr.shape[0], -1))
+                    vn_l.append(tn.reshape(tn.shape[0], -1))
+                vr, vn = np.concatenate(vr_l, axis=1), np.concatenate(vn_l, axis=1)
+                gr, gn = vr.conj().T @ (hr.conj().T @ hr) @ vr, vn.conj().T @ (hn.conj().T @ hn) @ vn
+                assert float(np.linalg.norm(gr - gn) / max(1e-30, float(np.linalg.norm(gr)))) < 1e-12
+                u_next[q] = vn @ vr.conj().T
+            u_right = u_next
+
+    # vmap compatibility
+    res_v = jax.vmap(lambda a0, a1, ov0, ov1: comb_multi._compress_backbone_buckets(
+        [[{((0, 0), (0, 0)): a0}], [{((0, 0), (1, 0)): a1}]], [ov0, ov1], cap=3,
+    )[1][1][(0, 0)])(
+        jnp.asarray(rmat(2, 1, 4, 3)), jnp.asarray(rmat(2, 3, 4, 1)),
+        jnp.asarray(rmat(2, 1, 4, 5)), jnp.asarray(rmat(2, 1, 4, 5)),
+    )
+    assert res_v.shape[0] == 2

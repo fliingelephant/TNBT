@@ -588,58 +588,127 @@ def detector_inner(detectors, ket_roots, ket_arms, *, batched=False, ensemble_si
 
 
 @jax.jit
+def _backbone_left_step_buckets(left_list, site_blocks_list):
+    raw = []
+    for left_factors, site_blocks in zip(left_list, site_blocks_list):
+        pieces = {}
+        for (l, r), core in site_blocks.items():
+            if l not in left_factors:
+                continue
+            terms = core.shape[0]
+            moved = jnp.einsum('tab,tbpc->tapc', left_factors[l], core).reshape(terms, -1, core.shape[3])
+            pieces.setdefault(r, []).append(moved)
+        nxt = {}
+        for r, plist in pieces.items():
+            stacked = plist[0] if len(plist) == 1 else jnp.concatenate(plist, axis=1)
+            nxt[r] = jax.vmap(bt.qr_r)(stacked)
+        raw.append(nxt)
+    return bt.unit_factors(tuple(raw))
+
+
 def _backbone_left_factor_step_complex(left_factors, site_blocks):
-    pieces = {}
-    for (l, r), core in site_blocks.items():
-        if l not in left_factors:
-            continue
-        terms = core.shape[0]
-        moved = jnp.einsum('tab,tbpc->tapc', left_factors[l], core).reshape(terms, -1, core.shape[3])
-        pieces.setdefault(r, []).append(moved)
-    nxt = {}
-    for r, plist in pieces.items():
-        stacked = plist[0] if len(plist) == 1 else jnp.concatenate(plist, axis=1)
-        nxt[r] = jax.vmap(bt.qr_r)(stacked)
-    return bt.unit_factors(nxt)
+    return _backbone_left_step_buckets((left_factors,), (site_blocks,))[0]
 
 
 @partial(jax.jit, static_argnames=('cap',))
-def _compress_backbone_site_complex(site_blocks, left_factors, right_overlap, site, cap, seed):
-    tensors, heads, next_overlap = {}, {}, {}
-    for q in sorted({k[0] for k in site_blocks}):
-        if q not in left_factors:
-            continue
-        sub_keys = sorted(k for k in site_blocks if k[0] == q and k[1] in right_overlap)
+def _compress_backbone_site_buckets(site_blocks_list, left_list, right_list, cap):
+    all_keys = sorted(set().union(*(sb.keys() for sb in site_blocks_list)))
+    tensors, heads = {}, {}
+    next_overlaps = [{} for _ in site_blocks_list]
+    for q in sorted({k[0] for k in all_keys}):
+        sub_keys = [k for k in all_keys if k[0] == q and any(k[1] in r_ov for r_ov in right_list)]
         if not sub_keys:
             continue
-        pieces, sub_shapes = [], {}
+        sub_shapes = {}
+        dtypes = []
         for k in sub_keys:
-            contracted = jnp.einsum('tlpu,tuk->tlpk', site_blocks[k], right_overlap[k[1]])
-            sub_shapes[k] = (contracted.shape[2], contracted.shape[3])
-            pieces.append(contracted.reshape(contracted.shape[0], contracted.shape[1], -1))
-        tails = jnp.concatenate(pieces, axis=2)
-        rank = min(cap, tails.shape[2])
-        basis, heads[q], ov = bt.sketch_basis(
-            tails, None, cap, key=jax.random.key(seed + 41 * site + 7 * q[0] + q[1]),
-            left_factor=left_factors[q], exact=True,
-        )
+            phys = next(sb[k].shape[2] for sb in site_blocks_list if k in sb)
+            cap_r = next(r_ov[k[1]].shape[2] for r_ov in right_list if k[1] in r_ov)
+            sub_shapes[k] = (phys, cap_r)
+            dtypes.extend(sb[k].dtype for sb in site_blocks_list if k in sb)
+            dtypes.extend(r_ov[k[1]].dtype for r_ov in right_list if k[1] in r_ov)
+        dtypes.extend(lf[q].dtype for lf in left_list if q in lf)
+        dtype = jnp.result_type(*dtypes)
+
+        bucket_tails, x_blocks = {}, []
+        for g, (sb, lf, r_ov) in enumerate(zip(site_blocks_list, left_list, right_list)):
+            if q not in lf:
+                continue
+            terms, d_l = lf[q].shape[0], lf[q].shape[2]
+            pieces = []
+            for k in sub_keys:
+                phys, cap_r = sub_shapes[k]
+                if k in sb and k[1] in r_ov:
+                    contracted = jnp.einsum('tlpu,tuk->tlpk', sb[k], r_ov[k[1]])
+                    pieces.append(contracted.reshape(terms, d_l, phys * cap_r))
+                else:
+                    pieces.append(jnp.zeros((terms, d_l, phys * cap_r), dtype=dtype))
+            tails = pieces[0] if len(pieces) == 1 else jnp.concatenate(pieces, axis=2)
+            bucket_tails[g] = tails
+            x_blocks.append(jnp.einsum('tab,tbc->tac', lf[q], tails).reshape(-1, tails.shape[2]))
+        if not x_blocks:
+            continue
+
+        x_mat = x_blocks[0] if len(x_blocks) == 1 else jnp.concatenate(x_blocks, axis=0)
+        cols = x_mat.shape[1]
+        basis, heads[q] = bt.exact_right_basis(x_mat, cap)
+        rank = basis.shape[0]
+
         off = 0
-        for k, piece in zip(sub_keys, pieces):
-            nc = piece.shape[2]
-            tensors[k] = basis[:, off:off + nc].reshape(rank, *sub_shapes[k])
+        for k in sub_keys:
+            phys, cap_r = sub_shapes[k]
+            nc = phys * cap_r
+            tensors[k] = basis[:, off:off + nc].reshape(rank, phys, cap_r)
             off += nc
-        next_overlap[q] = ov
-    return tensors, heads, next_overlap
+        for g, tails in bucket_tails.items():
+            next_overlaps[g][q] = tails if cols <= cap else jnp.einsum('tac,kc->tak', tails, basis.conj())
+    return tensors, heads, tuple(next_overlaps)
 
 
-def _compress_backbone_complex(proj_roots, cap, seed=0):
-    sample = next(iter(proj_roots[0].values()))
-    boundary = jnp.ones((sample.shape[0], 1, 1), dtype=sample.dtype)
-    final = next(iter(proj_roots[-1]))[1]
-    return comb.compress_backbone(
-        proj_roots, {(0, 0): boundary}, {final: boundary}, _backbone_left_factor_step_complex,
-        lambda core, factor, overlap, site: _compress_backbone_site_complex(core, factor, overlap, site, cap, seed),
-    )
+def _compress_backbone_buckets(roots, overlaps, cap):
+    """Compress sector-packed roots by bond-dimension class, streaming one site at a time."""
+    n_sites = len(roots)
+    n_terms = len(roots[0])
+    bucket_map = {}
+    for t in range(n_terms):
+        max_b = max(max(v.shape[0], v.shape[2]) for s in range(n_sites) for v in roots[s][t].values())
+        bucket_map.setdefault((max_b - 1).bit_length() if max_b > 1 else 0, []).append(t)
+    buckets = tuple(bucket_map[k] for k in sorted(bucket_map))
+    single = len(buckets) == 1
+    bucket_idx = () if single else tuple(jnp.asarray(idxs, dtype=np.int32) for idxs in buckets)
+
+    def load_site(s, *, release=False):
+        terms_s, ov_s = roots[s], overlaps[s]
+        width_s = None if ov_s is not None else max(v.shape[1] for r in terms_s for v in r.values())
+        out = []
+        for g, idxs in enumerate(buckets):
+            b_terms = terms_s if single else [terms_s[i] for i in idxs]
+            b_ov = None if ov_s is None else (ov_s if single else ov_s[bucket_idx[g]])
+            out.append(comb.project_sector_site(b_terms, b_ov, width=width_s))
+        if release and isinstance(roots, list):
+            roots[s] = None
+        return tuple(out)
+
+    site0 = load_site(0, release=True)
+    dtype = jnp.result_type(*(v.dtype for sb in site0 for v in sb.values()))
+    final = next(k[1] for r in roots[-1] for k in r) if n_sites > 1 else next(iter(site0[0]))[1]
+    factors = [tuple({(0, 0): jnp.ones((len(idxs), 1, 1), dtype=dtype)} for idxs in buckets)]
+    for s in range(n_sites - 1):
+        cores_s = site0 if s == 0 else load_site(s, release=False)
+        if s == 0:
+            site0 = None
+        factors.append(_backbone_left_step_buckets(factors[-1], cores_s))
+        del cores_s
+
+    right = tuple({final: jnp.ones((len(idxs), 1, 1), dtype=dtype)} for idxs in buckets)
+    tensors = [None] * n_sites
+    heads = [None] * n_sites
+    for s in range(n_sites - 1, 0, -1):
+        cores_s = load_site(s, release=True)
+        tensors[s], heads[s], right = _compress_backbone_site_buckets(cores_s, factors[s], right, cap)
+        del cores_s
+        factors[s] = None
+    return tuple(tensors), tuple(heads)
 
 
 @partial(jax.jit, static_argnames=('root_width',))
@@ -713,7 +782,7 @@ def build_observability_from_states(
     samples = ((state, comb.sector_marginals(state[0], width, real=False), weight)
                for state, weight in zip(state_list, weights, strict=True))
     return comb.fit_samples(samples, len(mode_counts), bundle_rank, lambda roots, overlaps:
-        _compress_backbone_complex(comb.project_sectors(roots, overlaps), backbone_bundle_rank, seed),
+        _compress_backbone_buckets(roots, overlaps, backbone_bundle_rank),
         arm_bt=True, backbone_bt=backbone_bt, metrics=leg_metrics,
         primal=adjoint_guide, seed=seed)
 

@@ -146,10 +146,10 @@ def _default_pilot_workspace_bytes():
         stats = jax.devices()[0].memory_stats() or {}
         limit = int(stats.get('bytes_limit', 0))
         if limit > 0:
-            return max(4 * _GIB, min(32 * _GIB, int(0.45 * limit)))
+            return max(4 * _GIB, min(24 * _GIB, int(0.35 * limit)))
     except Exception:
         pass
-    return 30 * _GIB
+    return 24 * _GIB
 
 
 def pilot_batch_limit(material, sample_states, target_ranks, budget_bytes=None):

@@ -122,8 +122,16 @@ class FrenkelMaterial:
                 rb = max(core.shape[-1], 1 if r == (0, 0) else r_cap)
                 root_bytes += int(lb * ab * rb * np.dtype(core.dtype).itemsize)
         sector = next(iter(roots[-1]))[1] if roots and roots[-1] else (0, 0)
-        # Higher-charge sectors carry wider hopping MPOs and CBE scratch (envs + _factors + _grow_cbe).
-        root_mult = 2.5 if sum(sector) <= 1 else (4.5 if sum(sector) == 2 else 4.8)
+        # Backbone.pack pads every site and charge edge densely to (width, max_arm, width).
+        max_bond = max(target_back, self.state_max_bond(state) + 1)
+        max_arm = max([target_arm if arm.shape[-4] else 1 for arm in arms]
+                      + [core.shape[-2] for site in roots for core in site.values()])
+        n_edges = len(comb.sector_sweep.electronic.charge_edges(sector)[1]) if sector != (0, 0) else 1
+        itemsize = np.dtype(next(iter(roots[0].values())).dtype).itemsize if roots and roots[0] else 16
+        packed_bytes = n_sites * n_edges * max_bond * max_arm * max_bond * itemsize
+        root_bytes = max(root_bytes, packed_bytes)
+        # Higher-charge sectors carry wider hopping MPOs, dense Backbone.pack/unpack, and CBE scratch.
+        root_mult = 3.0 if sum(sector) <= 1 else (4.5 if sum(sector) == 2 else 5.0)
         return max(1, int(n_draws * (2 * arm_bytes + root_mult * root_bytes)))
 
     def dagger(self, state, *, adjoint=False):

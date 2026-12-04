@@ -599,10 +599,14 @@ def test_blas3_detector_inner_many_and_conj_ket_parity():
     (got_u,) = fm.read_many(bank, [(dr_u[0], dr_u[1], True)], batched=False)
     np.testing.assert_allclose(np.asarray(got_u), ref_u, rtol=1e-13, atol=1e-14)
 
-    # Verify workspace-aware pilot sizing scales monotonically with rank and bond size.
+    # Verify workspace-aware pilot sizing scales monotonically with rank and dense Backbone.pack width.
     ws_small = fm.pilot_workspace_bytes(k_a[0], (2, 2))
     ws_big = fm.pilot_workspace_bytes(k_a[0], (8, 16))
     assert ws_big > ws_small > 0
+    # A wide double-kicked seed must reflect quadratic Backbone.pack width scaling.
+    wide_roots = [{k: np.zeros((32, v.shape[-2], 32), dtype=v.dtype) for k, v in site.items()} for site in k_a[0][0]]
+    ws_wide = fm.pilot_workspace_bytes((wide_roots, k_a[0][1]), (2, 2))
+    assert ws_wide > 10 * ws_small
 
 
 def test_stop_anytime_staged_resume_and_free_waiting_observables(tmp_path):

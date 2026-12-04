@@ -54,12 +54,15 @@ def initial_arms(site_dims, init_vec=None):
     return arm_ops.initial_arms(site_dims, len(site_dims), init_vec=init_vec, stacked=True)
 
 
-def adjoint_state(roots, arms):
-    dag_roots = [
+def adjoint_roots(roots):
+    return [
         {((l[1], l[0]), (r[1], r[0])): val.conj() for (l, r), val in root.items()}
         for root in roots
     ]
-    return dag_roots, [arm.conj() for arm in arms]
+
+
+def adjoint_state(roots, arms):
+    return adjoint_roots(roots), [arm.conj() for arm in arms]
 
 
 @partial(jax.jit, static_argnames=('layout',))
@@ -580,9 +583,112 @@ def pack_host_bra_batch(states, log_scales, *, ensemble_shape, dtype=None):
     return packed_roots, tuple(packed_arms), scales
 
 
-def detector_inner(detectors, ket_roots, ket_arms, *, batched=False, ensemble_size=1):
+@jax.jit
+def _blas3_arm_overlap(bra_arm, ket_arm, log_scale):
+    """Contract (T3, M, l_b, d, r_b) bra arm against (K, M, l_k, d, r_k) ket arm via BLAS-3 GEMMs."""
+    n_t3, n_m, l_b, d, r_b = bra_arm.shape
+    n_k, _, l_k, _, r_k = ket_arm.shape
+    dtype = jnp.result_type(bra_arm, ket_arm)
+    ov = jnp.zeros((n_t3, n_k, r_b, r_k), dtype=dtype).at[:, :, 0, 0].set(1)
+    exponent = jnp.broadcast_to(jnp.asarray(log_scale, ov.real.dtype), (n_t3, n_k))
+    if not n_m:
+        return ov, exponent
+    hi = lax.Precision.HIGHEST
+    bra_seq = jnp.moveaxis(bra_arm, 1, 0)
+    ket_seq = jnp.moveaxis(ket_arm, 1, 0)
+
+    def step(carry, data):
+        env, exp_acc = carry
+        bra, ket = data
+        bra, bscale = jax.vmap(bt.scale_factors)(bra)
+        ket, kscale = jax.vmap(bt.scale_factors)(ket)
+        # Step 1: sum over r_k -> (K, l_k * d, T3 * r_b)
+        ket_2d = ket.reshape(n_k, l_k * d, r_k)
+        env_2d = env.transpose(1, 3, 0, 2).reshape(n_k, r_k, n_t3 * r_b)
+        tmp = jnp.matmul(ket_2d, env_2d, precision=hi)
+        # Step 2: sum over (d, r_b) -> (T3, l_b, K * l_k) -> (T3, K, l_b, l_k)
+        tmp_t = tmp.reshape(n_k, l_k, d, n_t3, r_b).transpose(3, 2, 4, 0, 1).reshape(n_t3, d * r_b, n_k * l_k)
+        bra_2d = bra.conj().reshape(n_t3, l_b, d * r_b)
+        val = jnp.matmul(bra_2d, tmp_t, precision=hi).reshape(n_t3, l_b, n_k, l_k).transpose(0, 2, 1, 3)
+        val, scale = jax.vmap(jax.vmap(bt.scale_factors))(val)
+        return (val, exp_acc + jnp.log(bscale)[:, None] + jnp.log(kscale)[None, :] + jnp.log(scale)), None
+
+    return lax.scan(step, (ov, exponent), (bra_seq, ket_seq), reverse=True)[0]
+
+
+def detector_inner_many(detectors, items, *, batched=False, ensemble_size=1):
+    """Contract one detector bank against multiple (ket_roots, ket_arms, conj_ket) items via BLAS-3 GEMMs."""
+    bra_roots, bra_arms, scales = detectors
+    if not items:
+        return []
+    n_sites = len(bra_roots)
+    n_t3 = bra_arms[0].shape[0] if bra_arms[0].ndim >= 5 else next(iter(bra_roots[0].values())).shape[0]
+    counts = []
+    for k_roots, _, _ in items:
+        counts.append(next(iter(k_roots[0].values())).shape[0] if batched else 1)
+    offsets = []
+    pos = 0
+    for c in counts:
+        offsets.append((pos, pos + c))
+        pos += c
+    arm_ovs = [None] * n_sites
+    arm_logs = [None] * n_sites
+    for i in range(n_sites):
+        ba = bra_arms[i]
+        sc = 0. if scales is None else scales[i]
+        pieces = []
+        max_w = 1
+        for _, k_arms, conj_ket in items:
+            ka = k_arms[i]
+            if not batched:
+                ka = ka[None]
+            if conj_ket:
+                ka = ka.conj()
+            if ka.shape[-4]:
+                max_w = max(max_w, ka.shape[-3], ka.shape[-1])
+            pieces.append(ka)
+        if not ba.shape[-4]:
+            ka_cat = jnp.concatenate(pieces, axis=0)
+        else:
+            padded = [ka if (ka.shape[-3] == max_w and ka.shape[-1] == max_w)
+                      else jax.vmap(bt.pad_chain, in_axes=(0, None))(ka, max_w) for ka in pieces]
+            ka_cat = jnp.concatenate(padded, axis=0)
+        arm_ovs[i], arm_logs[i] = _blas3_arm_overlap(ba, ka_cat, sc)
+
+    root_kernel = _kernel(_kernel(_root_overlap, True, (0, 0, None, 0)), batched, (0, None, 0, 0))
+    results = []
+    for (k_roots, _, _), (lo, hi) in zip(items, offsets, strict=True):
+        local = next(iter(k_roots[0].values()))
+        shape = local.shape[:-3] + (n_t3,)
+        env = {(0, 0): jnp.ones(shape + (1, 1), dtype=local.dtype)}
+        log_scale = jnp.zeros(shape, dtype=jnp.finfo(local.dtype).dtype)
+        for i, (bra, ket) in enumerate(zip(bra_roots, k_roots, strict=True)):
+            ov = arm_ovs[i][:, lo:hi]
+            alog = arm_logs[i][:, lo:hi]
+            if batched:
+                ov = jnp.swapaxes(ov, 0, 1)
+                alog = jnp.swapaxes(alog, 0, 1)
+            else:
+                ov = ov[:, 0]
+                alog = alog[:, 0]
+            env, root_log = root_kernel(
+                env, bra, ket,
+                ov[..., :next(iter(bra.values())).shape[-2], :next(iter(ket.values())).shape[-2]],
+            )
+            log_scale = log_scale + alog + root_log
+        total = sum((v[..., 0, 0] for v in env.values()), jnp.zeros(shape, dtype=local.dtype))
+        results.append(_restore_scale(total, log_scale))
+    return results
+
+
+def detector_inner(detectors, ket_roots, ket_arms, *, batched=False, ensemble_size=1, conj_ket=False):
     """Contract all detectors against one ket or a batch of pump-delay kets."""
+    if jax.default_backend() == 'gpu':
+        return detector_inner_many(detectors, [(ket_roots, ket_arms, conj_ket)],
+                                   batched=batched, ensemble_size=ensemble_size)[0]
     roots, arms, scales = detectors
+    if conj_ket:
+        ket_arms = tuple(a.conj() for a in ket_arms)
     return _inner(roots, arms, ket_roots, ket_arms, None, scales,
                   detector_batch=True, ket_batch=batched, ensemble_size=ensemble_size)
 
@@ -818,9 +924,15 @@ def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann', *
     )
 
 
-def _panel_width(lanes):
-    """Use CPU pairs and a single parallel GPU batch in multiples of four."""
-    return 4 * ((lanes + 3) // 4) if jax.default_backend() == 'gpu' else 2
+def _panel_width(lanes, *, batched=True, ensemble=False):
+    """Use CPU pairs, panel=1 for unbatched GPU ensembles, and zero-pad-waste GPU batches >= 4."""
+    if jax.default_backend() != 'gpu':
+        return 2
+    if ensemble and not batched:
+        return 1
+    if batched and lanes >= 4:
+        return lanes
+    return 4 * ((lanes + 3) // 4)
 
 
 def stream_state(roots, arms, prep, n_steps, step_fs, *, save_steps, cursor_steps=(), arm_rank=16, back_rank=16,
@@ -832,7 +944,7 @@ def stream_state(roots, arms, prep, n_steps, step_fs, *, save_steps, cursor_step
     comb.validate_guide(fut)
     axis = int(ensemble)
     width = next(iter(roots[0].values())).shape[axis] if batched else 1
-    panel = _panel_width(width)
+    panel = _panel_width(width, batched=batched, ensemble=ensemble)
     sector = next(iter(roots[-1]))[1]
     backbone = (fut or {}).get('back_bundle')
 

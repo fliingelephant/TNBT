@@ -111,13 +111,39 @@ def _householder_qr(matrix, q_columns=None, *, need_q=True):
     return q, r_out
 
 
+def _tsqr_ffi(matrix, *, need_q):
+    """Exact recursive scale-safe TSQR tiling tall matrices into SMEM CUDA FFI QR."""
+    m, n = matrix.shape
+    max_rows = _gpu_ffi.hh_qr_max_smem_rows(n, need_q=need_q)
+    if max_rows >= m:
+        return _gpu_ffi.hh_qr(matrix) if need_q else _gpu_ffi.hh_qr_r(matrix)
+    # Require >= 2 balanced tiles with every tile (including the padded tail) having >= n real rows
+    # so zero-padded tail rows stay strictly outside the Householder reflector support.
+    if max_rows >= 2 * n and m >= 2 * n:
+        n_tiles = (m + max_rows - 1) // max_rows
+        tile = (m + n_tiles - 1) // n_tiles
+        pad = n_tiles * tile - m
+        if tile - pad >= n:
+            padded = jnp.pad(matrix, ((0, pad), (0, 0))) if pad else matrix
+            blocks = padded.reshape(n_tiles, tile, n)
+            if need_q:
+                q_tiles, r_tiles = jax.vmap(_gpu_ffi.hh_qr)(blocks)
+                q_top, r_out = _tsqr_ffi(r_tiles.reshape(n_tiles * n, n), need_q=True)
+                q_out = jnp.matmul(q_tiles, q_top.reshape(n_tiles, n, n), precision=lax.Precision.HIGHEST)
+                q_flat = q_out.reshape(n_tiles * tile, n)
+                return (q_flat[:m] if pad else q_flat), r_out
+            r_tiles = jax.vmap(_gpu_ffi.hh_qr_r)(blocks)
+            return _tsqr_ffi(r_tiles.reshape(n_tiles * n, n), need_q=False)
+    return _gpu_ffi.hh_qr(matrix) if need_q else _gpu_ffi.hh_qr_r(matrix)
+
+
 def qr(matrix):
-    """Reduced QR: LAPACK on CPU, scale-safe CUDA FFI or WY Householder on GPU."""
+    """Reduced QR: LAPACK on CPU, scale-safe CUDA FFI (with SMEM TSQR) or WY Householder on GPU."""
     if jax.default_backend() == 'cpu':
         return jnp.linalg.qr(matrix, mode='reduced')
     m, n = matrix.shape
     if matrix.dtype == jnp.complex128 and _gpu_ffi.hh_qr_supports(m, n, need_q=True):
-        return _gpu_ffi.hh_qr(matrix)
+        return _tsqr_ffi(matrix, need_q=True)
     return _householder_qr(matrix)
 
 
@@ -128,7 +154,7 @@ def qr_r(matrix):
         return jnp.triu(raw.T[:min(matrix.shape)])
     m, n = matrix.shape
     if matrix.dtype == jnp.complex128 and _gpu_ffi.hh_qr_supports(m, n, need_q=False):
-        return _gpu_ffi.hh_qr_r(matrix)
+        return _tsqr_ffi(matrix, need_q=False)
     return _householder_qr(matrix, need_q=False)
 
 

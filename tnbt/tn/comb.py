@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache, partial
 import itertools
 import math
+import os
 
 import jax
 import jax.numpy as jnp
@@ -528,7 +529,10 @@ def _fit_gaussian_arms_gpu(arms, grams, arm_rank, *, metrics, primal, seed):
         dtype = jnp.result_type(sample_0, grams[site_ids[0]][0])
         terms = len(arms[site_ids[0]])
         per_site_bytes = length * terms * width * dim * width * np.dtype(dtype).itemsize
-        budget = 600_000_000 if isinstance(sample_0, jax.core.Tracer) else 2_000_000_000
+        default_budget = 8_000_000_000 if jax.default_backend() == 'gpu' else 2_000_000_000
+        env_gb = os.environ.get('TNBT_GPU_FIT_BUDGET_GB')
+        host_budget = int(float(env_gb) * 1e9) if (env_gb and jax.default_backend() == 'gpu') else default_budget
+        budget = 600_000_000 if isinstance(sample_0, jax.core.Tracer) else max(1, host_budget)
         max_sites = max(1, int(budget // max(1, per_site_bytes)))
         sketch_w = bt._sketch_width(terms * width, dim * arm_rank, arm_rank, None)
         exact = not sketch_w

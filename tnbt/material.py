@@ -89,6 +89,43 @@ class FrenkelMaterial:
             roots = kick(roots, dipole, create=create)
         return roots, arms
 
+    def dagger_roots(self, state):
+        """Conjugate only electronic roots (zero arm copy; pair with conj_ket=True in read_many)."""
+        roots, arms = state
+        return comb.adjoint_roots(roots), arms
+
+    def state_max_bond(self, state):
+        roots, _ = state
+        return max((max(c.shape[-3], c.shape[-1]) for site in roots for c in site.values()), default=1)
+
+    def pilot_workspace_bytes(self, state, target_ranks):
+        """Estimate Step-1 GPU workspace bytes for one pilot lane at target (arm_rank, back_rank)."""
+        target_arm, target_back = target_ranks
+        roots, arms = state
+        n_sites = len(roots)
+        n_draws = math.prod(self.ensemble_shape)
+        arm_bytes = 0
+        for arm in arms:
+            if arm.shape[-4]:
+                scale = max(1.0, target_arm / max(1, arm.shape[-3])) * max(1.0, target_arm / max(1, arm.shape[-1]))
+                arm_bytes += int(arm.nbytes * scale)
+            else:
+                arm_bytes += int(arm.nbytes)
+        root_bytes = 0
+        for s, (site, arm) in enumerate(zip(roots, arms)):
+            has_modes = bool(arm.shape[-4])
+            l_cap = 1 if s == 0 else target_back
+            r_cap = 1 if s == n_sites - 1 else target_back
+            for (l, r), core in site.items():
+                lb = max(core.shape[-3], 1 if l == (0, 0) else l_cap)
+                ab = max(core.shape[-2], target_arm) if has_modes else core.shape[-2]
+                rb = max(core.shape[-1], 1 if r == (0, 0) else r_cap)
+                root_bytes += int(lb * ab * rb * np.dtype(core.dtype).itemsize)
+        sector = next(iter(roots[-1]))[1] if roots and roots[-1] else (0, 0)
+        # Higher-charge sectors carry wider hopping MPOs and CBE scratch (envs + _factors + _grow_cbe).
+        root_mult = 2.5 if sum(sector) <= 1 else (4.5 if sum(sector) == 2 else 4.8)
+        return max(1, int(n_draws * (2 * arm_bytes + root_mult * root_bytes)))
+
     def dagger(self, state, *, adjoint=False):
         r, a = comb.adjoint_state(*state)
         if adjoint:
@@ -247,10 +284,22 @@ class FrenkelMaterial:
             del part
         return out
 
-    def read(self, detectors, state, *, batched=False):
+    def read(self, detectors, state, *, batched=False, conj_ket=False):
         n_draws = math.prod(self.ensemble_shape)
         return self._draws(
-            lambda b, x: comb.detector_inner(b, *x, batched=batched, ensemble_size=n_draws), detectors, state)
+            lambda b, x: comb.detector_inner(b, *x, batched=batched, ensemble_size=n_draws, conj_ket=conj_ket),
+            detectors, state)
+
+    def read_many(self, detectors, items, *, batched=False):
+        """Evaluate multiple (ket_roots, ket_arms, conj_ket) items against one detector bank."""
+        n_draws = math.prod(self.ensemble_shape)
+        states = tuple((r, a) for r, a, _ in items)
+        conjs = tuple(bool(c) for _, _, c in items)
+        return self._draws(
+            lambda b, xs: tuple(comb.detector_inner_many(
+                b, [(x[0], x[1], c) for x, c in zip(xs, conjs, strict=True)],
+                batched=batched, ensemble_size=n_draws)),
+            detectors, states)
 
     def inner(self, detector, state):
         n_draws = math.prod(self.ensemble_shape)

@@ -545,3 +545,33 @@ def test_mapped_dependent_protected_rows_fit_one_available_slot():
     cut = jax.jit(jax.vmap(lambda p: bt.cut(jnp.eye(3), 1, exact=p, weight=jnp.eye(3))))
     left, q = cut(exact)
     np.testing.assert_allclose((left @ q) @ exact.conj().mT, exact.conj().mT, atol=1.e-14, rtol=1.e-14)
+
+
+@pytest.mark.skipif(jax.default_backend() != 'gpu', reason='CUDA FFI TSQR regression test requires GPU.')
+def test_gpu_ffi_tsqr_tall_matrices_scales_and_nan_isolation():
+    from tnbt import _gpu_ffi
+
+    assert _gpu_ffi.available(), 'CUDA FFI backend must be active on GPU for TSQR regression.'
+    rng = np.random.default_rng(2099)
+    for m, n in ((330, 32), (480, 32), (1160, 26), (4698, 32)):
+        a = rng.standard_normal((3, m, n)) + 1j * rng.standard_normal((3, m, n))
+        # Include a rank-deficient lane and an extreme-scale lane.
+        a[1] = (rng.standard_normal((m, 6)) + 1j * rng.standard_normal((m, 6))) @ (
+            rng.standard_normal((6, n)) + 1j * rng.standard_normal((6, n))
+        )
+        a[2] = a[0] * 1.e-200
+        q, r = map(np.asarray, jax.jit(jax.vmap(bt.qr))(jnp.asarray(a)))
+        r_only = np.asarray(jax.jit(jax.vmap(bt.qr_r))(jnp.asarray(a)))
+        eye = np.broadcast_to(np.eye(n, dtype=np.complex128), (3, n, n))
+        np.testing.assert_allclose(np.matmul(q.conj().transpose(0, 2, 1), q), eye, atol=1.e-13, rtol=0)
+        for i in range(3):
+            scale = max(np.linalg.norm(a[i]), 1.e-300)
+            np.testing.assert_allclose(q[i] @ r[i], a[i], atol=1.e-12 * scale, rtol=0)
+            np.testing.assert_allclose(np.tril(r[i], k=-1), 0., atol=0, rtol=0)
+            np.testing.assert_allclose(r_only[i].conj().T @ r_only[i], a[i].conj().T @ a[i],
+                                       atol=1.e-12 * scale * scale, rtol=0)
+    bad = rng.standard_normal((2, 600, 26)) + 1j * rng.standard_normal((2, 600, 26))
+    bad[1, 599, 25] = np.nan
+    qb, rb = map(np.asarray, jax.jit(jax.vmap(bt.qr))(jnp.asarray(bad)))
+    assert np.isfinite(qb[0]).all() and np.isfinite(rb[0]).all()
+    assert np.isnan(qb[1]).all() and np.isnan(rb[1]).all()

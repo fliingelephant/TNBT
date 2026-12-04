@@ -282,27 +282,61 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 if host else material.ground(s.state, t, adjoint=adjoint, orthogonalize=True)
                 for s in samples], stage_host=host) for t in times}
         else:
-            max_batch = (pilot_batch_limit(material, [s.state for s in samples], sector_rank)
-                         if on_gpu and len(samples) > 1 else len(samples))
-            if len(samples) > max_batch:
-                # Include n_chunks in the checkpoint tag so lane membership stays fixed across restarts.
-                # Strip states from metadata so each consumed input chunk can be freed immediately.
-                n_chunks = (len(samples) + max_batch - 1) // max_batch
+            # Bucket GPU pilot seeds by bond-dimension class so rare high-bond double-kicked
+            # seeds (e.g. t2=0 bond=106) do not force all other trajectories onto wide shapes.
+            max_bond_fn = getattr(material, 'state_max_bond', None)
+            target_back = sector_rank[1]
+            buckets = {}
+            if on_gpu and len(samples) > 1 and max_bond_fn is not None:
+                for pos, s in enumerate(samples):
+                    mb = max_bond_fn(s.state)
+                    cls = 0 if mb <= target_back else (1 if mb <= 2 * target_back else (mb - 1).bit_length())
+                    buckets.setdefault(cls, []).append(pos)
+            else:
+                buckets[0] = list(range(len(samples)))
+
+            if len(buckets) == 1:
+                only_pos = next(iter(buckets.values()))
+                max_batch = (pilot_batch_limit(material, [samples[p].state for p in only_pos], sector_rank)
+                             if on_gpu and len(samples) > 1 else len(samples))
+                if len(samples) > max_batch:
+                    n_chunks = (len(samples) + max_batch - 1) // max_batch
+                    meta = [s._replace(state=None) for s in samples]
+                    frames = {t: [None] * len(samples) for t in times}
+                    for idx in range(n_chunks):
+                        positions = range(idx, len(samples), n_chunks)
+                        batch = [samples[p] for p in positions]
+                        for p in positions:
+                            samples[p] = meta[p]
+                        traj = run_batch(f'{name}/chunks-{n_chunks}-{idx}', batch)
+                        del batch
+                        for t in times:
+                            for p, val in zip(positions, traj[t], strict=True):
+                                frames[t][p] = val
+                        del traj
+                else:
+                    frames = run_batch(name, samples)
+            else:
                 meta = [s._replace(state=None) for s in samples]
                 frames = {t: [None] * len(samples) for t in times}
-                for idx in range(n_chunks):
-                    positions = range(idx, len(samples), n_chunks)
-                    batch = [samples[p] for p in positions]
-                    for p in positions:
-                        samples[p] = meta[p]
-                    traj = run_batch(f'{name}/chunks-{n_chunks}-{idx}', batch)
-                    del batch
-                    for t in times:
-                        for p, val in zip(positions, traj[t], strict=True):
-                            frames[t][p] = val
-                    del traj
-            else:
-                frames = run_batch(name, samples)
+                for cls in sorted(buckets):
+                    bpos = buckets[cls]
+                    b_states = [samples[p].state for p in bpos]
+                    max_batch = pilot_batch_limit(material, b_states, sector_rank) if len(bpos) > 1 else 1
+                    n_chunks = (len(bpos) + max_batch - 1) // max_batch
+                    for idx in range(n_chunks):
+                        sub_pos = bpos[idx::n_chunks]
+                        batch = [samples[p] for p in sub_pos]
+                        for p in sub_pos:
+                            samples[p] = meta[p]
+                        tag = (f'{name}/b-{cls}' if n_chunks == 1
+                               else f'{name}/b-{cls}-chunks-{n_chunks}-{idx}')
+                        traj = run_batch(tag, batch)
+                        del batch
+                        for t in times:
+                            for p, val in zip(sub_pos, traj[t], strict=True):
+                                frames[t][p] = val
+                        del traj
         return {t: [s._replace(state=x, delays=(*s.delays[:axis], t, *s.delays[axis+1:]))
                     for s, x in zip(samples, states, strict=True)] for t, states in frames.items()}
 
@@ -686,10 +720,12 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                             incoming[p.ground_wait] = material.pack(states) if batched else states[0]
 
                     def waiting_states():
-                        ground_seed = incoming.get(True)
+                        ground_seed = incoming.pop(True, None)
                         if False in incoming:
-                            steps = material.stream(incoming[False], t2, ranks[1, 1], guide=guides.get('wait'),
+                            pop_seed = incoming.pop(False)
+                            steps = material.stream(pop_seed, t2, ranks[1, 1], guide=guides.get('wait'),
                                                     batched=batched, resume=None if resume is None else resume[1])
+                            del pop_seed
                         else:
                             steps = ((t, None, None) for t in t2 if resume is None or t > resume[0])
                         for t, population, cursor in steps:
@@ -698,9 +734,34 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                             ground = material.ground(ground_seed, t) if t and ground_seed is not None else ground_seed
                             yield t, (population, ground), (t, cursor)
 
+                    use_read_many = hasattr(material, 'read_many') and hasattr(material, 'dagger_roots')
+
                     def observe(t, states):
                         values = {}
                         population, ground = states
+                        if use_read_many:
+                            # Conjugate roots only (zero arm copies) and batch all kets per (j, sector) bank.
+                            requests = {}
+                            for paths in families:
+                                if not paths:
+                                    continue
+                                ref = paths[0]
+                                current = ground if ref.ground_wait else population
+                                flipped = material.dagger_roots(current) if any(p.pump != ref.pump for p in paths) else None
+                                for p in paths:
+                                    is_conj = p.pump != ref.pump
+                                    ket = flipped if is_conj else current
+                                    for j in range(len(readouts)):
+                                        requests.setdefault((j, p.detector), []).append((p, ket, is_conj))
+                            for (j, sector), items in requests.items():
+                                kets = []
+                                for p, ket, is_conj in items:
+                                    k_roots, k_arms = material.apply(ket, p.probe, readouts[j].third)
+                                    kets.append((active[p], k_roots, k_arms, is_conj))
+                                for name_p, row in reader_bank.read_many((j, sector), kets,
+                                                                         batched=batched, width=len(delays)).items():
+                                    values[j, name_p] = row
+                            return values
                         requests = {}
                         for paths in families:
                             if not paths:

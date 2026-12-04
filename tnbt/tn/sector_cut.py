@@ -164,9 +164,11 @@ def split(root, side, weight=None, *, indices, sector, right, cap):
             live & (exterior < side.parents[jnp.asarray(parents)[edge]]) & side.arm_mask[physical])
     ncharges = gather.shape[0]
     trace = None
+    pinned_flags = (False,) * ncharges
     pinned = jnp.zeros(ncharges, dtype=bool)
     if side.identity is not None:
-        pinned = jnp.asarray([k == b for k, b in charge_edges(sector)[0]])
+        pinned_flags = tuple(k == b for k, b in charge_edges(sector)[0])
+        pinned = jnp.asarray(pinned_flags)
         occupation = jnp.asarray(occ)[edge]
         row = side.identity[jnp.arange(ncharges)[:, None], jnp.maximum(0, occupation), physical]
         trace = jnp.where(live & pinned[:, None] & (exterior == 0) & (occupation >= 0), row, 0)
@@ -183,7 +185,31 @@ def split(root, side, weight=None, *, indices, sector, right, cap):
     data = (matrix, mask, trace, pinned, w, weight_rows, *indices.frame_shape, indices.columns, side.count)
     def factor(x):
         return _cut_frame(*x, side.budget, cap, site_norm)
-    factors, basis = jax.vmap(factor)(data) if jax.default_backend() == 'gpu' else lax.map(factor, data)
+    if jax.default_backend() == 'gpu':
+        if any(pinned_flags) and not all(pinned_flags):
+            # Statically separate pinned (diagonal) vs unpinned (off-diagonal) charges so
+            # vmap does not execute both protect() and free() on every charge.
+            pin_idx = [i for i, p in enumerate(pinned_flags) if p]
+            free_idx = [i for i, p in enumerate(pinned_flags) if not p]
+            take_sub = lambda idx, drop_trace: tuple(
+                None if (arr is None or (drop_trace and pos == 2))
+                else arr[jnp.asarray(idx)]
+                for pos, arr in enumerate(data)
+            )
+            f_pin, b_pin = jax.vmap(factor)(take_sub(pin_idx, False))
+            f_free, b_free = jax.vmap(factor)(take_sub(free_idx, True))
+            perm = np.empty(ncharges, dtype=np.int32)
+            for out_i, orig_i in enumerate(pin_idx):
+                perm[orig_i] = out_i
+            for out_i, orig_i in enumerate(free_idx):
+                perm[orig_i] = len(pin_idx) + out_i
+            order = jnp.asarray(perm)
+            factors = jnp.concatenate((f_pin, f_free), axis=0)[order]
+            basis = jnp.concatenate((b_pin, b_free), axis=0)[order]
+        else:
+            factors, basis = jax.vmap(factor)(data)
+    else:
+        factors, basis = lax.map(factor, data)
     basis = basis.swapaxes(0, 1).reshape(bond, -1)
     restored = jnp.take(basis, indices.scatter, axis=1, mode='fill', fill_value=0)
     if right:

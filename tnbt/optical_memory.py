@@ -140,9 +140,33 @@ def balanced_ranges(count, max_chunk):
     return [(start, min(count, start + step)) for start in range(0, count, step)]
 
 
+def _default_pilot_workspace_bytes():
+    """Conservative Step-1 GPU pilot workspace budget (leaves headroom for static guides and XLA)."""
+    try:
+        stats = jax.devices()[0].memory_stats() or {}
+        limit = int(stats.get('bytes_limit', 0))
+        if limit > 0:
+            return max(4 * _GIB, min(32 * _GIB, int(0.45 * limit)))
+    except Exception:
+        pass
+    return 30 * _GIB
+
+
 def pilot_batch_limit(material, sample_states, target_ranks, budget_bytes=None):
     """Maximum simultaneous pilot trajectories fitting inside the GPU workspace budget."""
-    budget = _budget_bytes('TNBT_GPU_BATCH_BUDGET_GB', 3.5, budget_bytes)
+    explicit_env = os.environ.get('TNBT_GPU_BATCH_BUDGET_GB')
+    if budget_bytes is not None or explicit_env:
+        budget = _budget_bytes('TNBT_GPU_BATCH_BUDGET_GB', 3.5, budget_bytes)
+        sizer = getattr(material, 'state_bytes', None)
+        measure = (lambda st: sizer(st, target_ranks)) if sizer is not None else tree_nbytes
+        per_state = max(measure(st) for st in sample_states)
+        return max(1, int(budget // max(1, per_state)))
+    ws_sizer = getattr(material, 'pilot_workspace_bytes', None)
+    if ws_sizer is not None:
+        budget = _budget_bytes('TNBT_GPU_PILOT_WORKSPACE_GB', _default_pilot_workspace_bytes)
+        per_state = max(ws_sizer(st, target_ranks) for st in sample_states)
+        return max(1, int(budget // max(1, per_state)))
+    budget = _budget_bytes('TNBT_GPU_BATCH_BUDGET_GB', 3.5, None)
     sizer = getattr(material, 'state_bytes', None)
     measure = (lambda st: sizer(st, target_ranks)) if sizer is not None else tree_nbytes
     per_state = max(measure(st) for st in sample_states)
@@ -294,6 +318,50 @@ class ReaderBank:
             n_t3 = self._t3_len(reader)
             max_step = max(1, (n_t3 * self.tile_budget) // max(1, nbytes))
             pieces = {tag: [] for tag, _ in kets}
+            for start, stop in balanced_ranges(n_t3, max_step):
+                tile = self._slice_t3(reader, start, stop)
+                gpu_tile = jax.device_put(tile)
+                try:
+                    for tag, val in jax.device_get(eval_kets(gpu_tile)).items():
+                        pieces[tag].append(val)
+                finally:
+                    del gpu_tile, tile
+            return {tag: np.concatenate(vals, axis=-1) for tag, vals in pieces.items()}
+        finally:
+            if ephemeral:
+                del reader
+
+    def read_many(self, key, kets, *, batched, width):
+        """Evaluate multiple (tag, roots, arms, conj_ket) items against one bank in one fused call."""
+        def eval_kets(dev_reader):
+            rows = self.material.read_many(
+                dev_reader, [(r, a, c) for _, r, a, c in kets], batched=batched)
+            return {
+                tag: (row[..., :width, :] if batched else row[..., None, :])
+                for (tag, _, _, _), row in zip(kets, rows, strict=True)
+            }
+
+        if self._gpu_resident:
+            return eval_kets(self._store[key])
+
+        reader = self._store.get(key)
+        ephemeral = reader is None
+        if ephemeral:
+            reader = self.products.result(self._name(key), stage_host=self.on_gpu)
+            self._sizes[key] = tree_nbytes(reader)
+        try:
+            if not self.on_gpu:
+                return eval_kets(reader)
+            nbytes = self._sizes.get(key) or tree_nbytes(reader)
+            if nbytes <= self.tile_budget or self._t3_len(reader) <= 1:
+                gpu_reader = jax.device_put(reader)
+                try:
+                    return jax.device_get(eval_kets(gpu_reader))
+                finally:
+                    del gpu_reader
+            n_t3 = self._t3_len(reader)
+            max_step = max(1, (n_t3 * self.tile_budget) // max(1, nbytes))
+            pieces = {tag: [] for tag, _, _, _ in kets}
             for start, stop in balanced_ranges(n_t3, max_step):
                 tile = self._slice_t3(reader, start, stop)
                 gpu_tile = jax.device_put(tile)

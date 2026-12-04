@@ -553,3 +553,53 @@ def test_reader_bank_prepare_production_reclaims_host_heap_before_budgeting(tmp_
     assert calls == ['trim']
     bank.release()
     assert calls == ['trim', 'trim']
+
+
+def test_blas3_detector_inner_many_and_conj_ket_parity():
+    """BLAS-3 batched detector_inner_many + conj_ket matches legacy _inner and adjoint_state."""
+    import jax
+    from tnbt import FrenkelMaterial
+    from tnbt.optical import BRA_UP, KET_UP
+    from tnbt.tn import comb_multi as comb
+
+    h_real = np.array([[100., 60., -15.], [60., -40., 45.], [-15., 45., 25.]])
+    baths = [
+        dict(freq=[120., 220.], rate=[20., 15.], hr=[.1, .08], temp=[260., 260.]),
+        dict(freq=[160.], rate=[18.], hr=[.12], temp=[260.]),
+        dict(freq=[140., 240.], rate=[15., 20.], hr=[.1, .05], temp=[260., 260.]),
+    ]
+    shifts = np.array([[0., 0., 0.], [20., -10., 5.]])
+    fm = FrenkelMaterial(h_real, baths, 2., degree=2, basis='bargmann', site_energy_shifts=shifts, k_exp=1)
+    det_seed = fm.apply(fm.boundary(0, adjoint=True), KET_UP, np.array([0.5, 0.6, -0.2]))
+    det_frames = fm.evolve(det_seed, [0, 1, 2], (2, 2), adjoint=True)
+    bank = fm.detectors([jax.tree.map(np.asarray, det_frames[t]) for t in range(3)])
+
+    s0 = fm.apply(fm.boundary(), KET_UP, np.array([0.7, -0.4, 0.3]))
+    s1 = fm.apply(fm.boundary(), BRA_UP, np.array([-0.2, 0.8, 0.5]))
+    k_a = fm.evolve(s0, [0, 2], (2, 2))
+    k_b = fm.evolve(s1, [0, 2], (2, 2))
+    batch_a = fm.pack([k_a[0], k_a[2]])
+    batch_b = fm.pack([k_b[0], k_b[2]])
+    dag_b_full = fm.dagger(batch_b)
+    dag_b_roots = fm.dagger_roots(batch_b)
+
+    ref_a = np.asarray(fm.read(bank, batch_a, batched=True))
+    ref_b = np.asarray(fm.read(bank, dag_b_full, batched=True))
+    got_a, got_b = fm.read_many(
+        bank,
+        [(batch_a[0], batch_a[1], False), (dag_b_roots[0], dag_b_roots[1], True)],
+        batched=True,
+    )
+    np.testing.assert_allclose(np.asarray(got_a), ref_a, rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(np.asarray(got_b), ref_b, rtol=1e-13, atol=1e-14)
+
+    # Also test unbatched (batched=False) path.
+    ref_u = np.asarray(fm.read(bank, fm.dagger(k_b[2]), batched=False))
+    dr_u = fm.dagger_roots(k_b[2])
+    (got_u,) = fm.read_many(bank, [(dr_u[0], dr_u[1], True)], batched=False)
+    np.testing.assert_allclose(np.asarray(got_u), ref_u, rtol=1e-13, atol=1e-14)
+
+    # Verify workspace-aware pilot sizing scales monotonically with rank and bond size.
+    ws_small = fm.pilot_workspace_bytes(k_a[0], (2, 2))
+    ws_big = fm.pilot_workspace_bytes(k_a[0], (8, 16))
+    assert ws_big > ws_small > 0

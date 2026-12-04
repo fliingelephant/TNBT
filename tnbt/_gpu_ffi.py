@@ -162,6 +162,19 @@ def hh_qr_supports(m, n, *, need_q=True):
     return _hh_qr_mode(m, n, need_q) is not None
 
 
+def hh_qr_max_smem_rows(n, *, need_q=True):
+    """Largest row count m >= n fitting in shared-memory CUDA FFI QR, or 0 if unavailable."""
+    if n < 1 or not available():
+        return 0
+    cap = _MAX_QR_DYN_SMEM[int(bool(need_q))][1]
+    overhead = (n if need_q else 0) * 8
+    per_row = (2 + 2 * (n | 1)) * 8
+    if cap <= overhead:
+        return 0
+    rows = (cap - overhead) // per_row
+    return int(rows) if rows >= n else 0
+
+
 def _svd_left64_smem_bytes(m, n):
     return (2 * m * n + 2 * m * (m | 1)) * 8
 

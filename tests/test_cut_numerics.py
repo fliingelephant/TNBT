@@ -183,8 +183,18 @@ def test_gpu_ffi_qr_multi_warp_shapes():
         eye = np.broadcast_to(np.eye(n), (bsz, n, n))
         np.testing.assert_allclose(np.matmul(q.conj().transpose(0, 2, 1), q), eye, atol=1.e-12, rtol=0)
         np.testing.assert_allclose(r_only, r, atol=1.e-13 * scale, rtol=0)
-        np.testing.assert_allclose(q, q_ref, atol=1.e-12, rtol=0)
-        np.testing.assert_allclose(r, r_ref, atol=1.e-12 * scale, rtol=0)
+        if m <= _gpu_ffi.hh_qr_max_smem_rows(n, need_q=True):
+            np.testing.assert_allclose(q, q_ref, atol=1.e-12, rtol=0)
+            np.testing.assert_allclose(r, r_ref, atol=1.e-12 * scale, rtol=0)
+        else:
+            # Multi-stage TSQR matches single-stage Householder QR up to column diagonal phases.
+            d = np.diagonal(r, axis1=-2, axis2=-1)
+            d_ref = np.diagonal(r_ref, axis1=-2, axis2=-1)
+            p = np.where(np.abs(d) > 0, d / np.abs(d), 1.0)
+            p_ref = np.where(np.abs(d_ref) > 0, d_ref / np.abs(d_ref), 1.0)
+            np.testing.assert_allclose(q * p[:, None, :], q_ref * p_ref[:, None, :], atol=1.e-12, rtol=0)
+            np.testing.assert_allclose(r * p.conj()[:, :, None], r_ref * p_ref.conj()[:, :, None],
+                                       atol=1.e-12 * scale, rtol=0)
         # Strict lower triangle of R must be identically zero.
         tril = np.tril(np.ones((n, n), dtype=bool), k=-1)
         np.testing.assert_array_equal(r[:, tril], 0.0)
@@ -227,11 +237,20 @@ def test_gpu_ffi_qr_adversarial_wide_tiers(m, n):
         np.testing.assert_allclose(q[idx] @ (r[idx] / col_scale), mat / col_scale, atol=1.e-12, rtol=0)
         np.testing.assert_allclose(r_only[idx] / col_scale, r[idx] / col_scale, atol=1.e-13, rtol=0)
         if idx != 2:  # Rank-deficient trailing reflectors depend on O(eps) roundoff direction.
-            np.testing.assert_allclose(r[idx] / col_scale, r_ref[idx] / col_scale, atol=1.e-12, rtol=0)
-            if idx != 1:  # Zero matrix has identical Q=I; check Q parity on all non-rank-def cases too.
-                np.testing.assert_allclose(q[idx], q_ref[idx], atol=1.e-12, rtol=0)
-            else:
-                np.testing.assert_array_equal(q[idx], eye if m == n else np.eye(m, n))
+            if m <= _gpu_ffi.hh_qr_max_smem_rows(n, need_q=True) or idx == 1:
+                np.testing.assert_allclose(r[idx] / col_scale, r_ref[idx] / col_scale, atol=1.e-12, rtol=0)
+                if idx != 1:
+                    np.testing.assert_allclose(q[idx], q_ref[idx], atol=1.e-12, rtol=0)
+                else:
+                    np.testing.assert_array_equal(q[idx], eye if m == n else np.eye(m, n))
+            elif idx != 6:  # mixed has an exact zero column (col 2), so trailing Q/R gauge is non-unique under TSQR.
+                d = np.diag(r[idx])
+                d_ref = np.diag(r_ref[idx])
+                p = np.where(np.abs(d) > 0, d / np.abs(d), 1.0)
+                p_ref = np.where(np.abs(d_ref) > 0, d_ref / np.abs(d_ref), 1.0)
+                np.testing.assert_allclose((r[idx] / col_scale) * p.conj()[:, None],
+                                           (r_ref[idx] / col_scale) * p_ref.conj()[:, None], atol=1.e-12, rtol=0)
+                np.testing.assert_allclose(q[idx] * p[None, :], q_ref[idx] * p_ref[None, :], atol=1.e-12, rtol=0)
 
     # Nonfinite inputs must return all-NaN cleanly without corrupting valid lanes.
     bad = np.stack((base, base.copy(), base.copy()))
@@ -553,7 +572,7 @@ def test_gpu_ffi_tsqr_tall_matrices_scales_and_nan_isolation():
 
     assert _gpu_ffi.available(), 'CUDA FFI backend must be active on GPU for TSQR regression.'
     rng = np.random.default_rng(2099)
-    for m, n in ((330, 32), (480, 32), (1160, 26), (4698, 32)):
+    for m, n in ((330, 32), (427, 32), (480, 32), (1160, 26), (4698, 32)):
         a = rng.standard_normal((3, m, n)) + 1j * rng.standard_normal((3, m, n))
         # Include a rank-deficient lane and an extreme-scale lane.
         a[1] = (rng.standard_normal((m, 6)) + 1j * rng.standard_normal((m, 6))) @ (
@@ -565,11 +584,10 @@ def test_gpu_ffi_tsqr_tall_matrices_scales_and_nan_isolation():
         eye = np.broadcast_to(np.eye(n, dtype=np.complex128), (3, n, n))
         np.testing.assert_allclose(np.matmul(q.conj().transpose(0, 2, 1), q), eye, atol=1.e-13, rtol=0)
         for i in range(3):
-            scale = max(np.linalg.norm(a[i]), 1.e-300)
-            np.testing.assert_allclose(q[i] @ r[i], a[i], atol=1.e-12 * scale, rtol=0)
+            scale = max(float(np.max(np.abs(a[i]))), 1.e-300)
+            np.testing.assert_allclose((q[i] @ r[i]) / scale, a[i] / scale, atol=1.e-12, rtol=0)
             np.testing.assert_allclose(np.tril(r[i], k=-1), 0., atol=0, rtol=0)
-            np.testing.assert_allclose(r_only[i].conj().T @ r_only[i], a[i].conj().T @ a[i],
-                                       atol=1.e-12 * scale * scale, rtol=0)
+            np.testing.assert_allclose(r_only[i] / scale, r[i] / scale, atol=1.e-13, rtol=0)
     bad = rng.standard_normal((2, 600, 26)) + 1j * rng.standard_normal((2, 600, 26))
     bad[1, 599, 25] = np.nan
     qb, rb = map(np.asarray, jax.jit(jax.vmap(bt.qr))(jnp.asarray(bad)))

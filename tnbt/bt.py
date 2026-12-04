@@ -114,7 +114,8 @@ def _householder_qr(matrix, q_columns=None, *, need_q=True):
 def _tsqr_ffi(matrix, *, need_q):
     """Exact recursive scale-safe TSQR tiling tall matrices into SMEM CUDA FFI QR."""
     m, n = matrix.shape
-    max_rows = _gpu_ffi.hh_qr_max_smem_rows(n, need_q=need_q)
+    # Use the Q-bearing SMEM threshold for both qr and qr_r so both follow the exact same tile tree.
+    max_rows = _gpu_ffi.hh_qr_max_smem_rows(n, need_q=True)
     if max_rows >= m:
         return _gpu_ffi.hh_qr(matrix) if need_q else _gpu_ffi.hh_qr_r(matrix)
     # Require >= 2 balanced tiles with every tile (including the padded tail) having >= n real rows

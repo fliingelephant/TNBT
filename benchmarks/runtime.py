@@ -132,6 +132,57 @@ class _DispatchCost(jax.core.Trace):
         return fun.call_wrapped(*args)
 
 
+_FFI_FLOP_KIND = {
+    'tnbt_hh_qr_z128': 'qr',
+    'tnbt_hh_qr_large_z128': 'qr',
+    'tnbt_hh_qr_r_z128': 'geqrf',
+    'tnbt_hh_qr_r_large_z128': 'geqrf',
+    'tnbt_svd_left_z128': 'svd',
+}
+
+
+def telemetry():
+    """Zero-sync host RSS/HWM and GPU memory snapshot in GiB."""
+    gib = 1024.0 ** 3
+    rss_kb = hwm_kb = 0
+    try:
+        with open('/proc/self/status') as f:
+            for line in f:
+                if line.startswith('VmRSS:'):
+                    rss_kb = int(line.split()[1])
+                elif line.startswith('VmHWM:'):
+                    hwm_kb = int(line.split()[1])
+    except OSError:
+        pass
+    gpu_cur = gpu_peak = None
+    try:
+        stats = jax.devices()[0].memory_stats() or {}
+        if 'bytes_in_use' in stats:
+            gpu_cur = float(stats['bytes_in_use']) / gib
+        if 'peak_bytes_in_use' in stats:
+            gpu_peak = float(stats['peak_bytes_in_use']) / gib
+    except Exception:
+        pass
+    return dict(
+        host_rss_gib=rss_kb * 1024.0 / gib if rss_kb else None,
+        host_hwm_gib=hwm_kb * 1024.0 / gib if hwm_kb else None,
+        gpu_mem_gib=gpu_cur,
+        gpu_peak_gib=gpu_peak,
+    )
+
+
+def _dense_op_flops(kind, a, rhs=None):
+    m, n = sorted(a.shape[-2:], reverse=True)
+    if kind == 'triangular_solve':
+        work = n * math.prod(rhs.shape)
+    else:
+        work = {'qr': 4*m*n*n - 4*n**3/3, 'geqrf': 2*m*n*n - 2*n**3/3,
+                'svd': 6*m*n*n + 20*n**3,
+                'eigh': 9*n**3, 'lu': m*n*n - n**3/3,
+                'cholesky': n**3/3}[kind] * math.prod(a.shape[:-2])
+    return (4 if a.dtype.kind == 'c' else 1) * work
+
+
 def _program_costs(programs):
     """Real-operation model for contractions and dense decompositions.
 
@@ -182,15 +233,10 @@ def _program_costs(programs):
                 flops += (4 if c.dtype.kind == 'c' else 1) * work
             elif name in ('qr', 'geqrf', 'svd', 'eigh', 'lu', 'cholesky', 'triangular_solve'):
                 a = eq.invars[0].aval
-                m, n = sorted(a.shape[-2:], reverse=True)
-                if name == 'triangular_solve':
-                    work = n * math.prod(eq.invars[1].aval.shape)
-                else:
-                    work = {'qr': 4*m*n*n - 4*n**3/3, 'geqrf': 2*m*n*n - 2*n**3/3,
-                            'svd': 6*m*n*n + 20*n**3,
-                            'eigh': 9*n**3, 'lu': m*n*n - n**3/3,
-                            'cholesky': n**3/3}[name] * math.prod(a.shape[:-2])
-                flops += (4 if a.dtype.kind == 'c' else 1) * work
+                rhs = eq.invars[1].aval if name == 'triangular_solve' else None
+                flops += _dense_op_flops(name, a, rhs)
+            elif name == 'ffi_call' and p.get('target_name') in _FFI_FLOP_KIND:
+                flops += _dense_op_flops(_FFI_FLOP_KIND[p['target_name']], eq.invars[0].aval)
             elif 'callback' in name or name in ('ffi_call', 'custom_call'):
                 unknown += 1
         return flops, dots, unknown
@@ -205,24 +251,45 @@ def _program_costs(programs):
 
 @contextmanager
 def measure(*, count_flops=None):
-    """Synchronized elapsed time. TNBT_COUNT_FLOPS=1 enables arithmetic estimates."""
+    """Synchronized elapsed time (with JIT compile time separated). TNBT_COUNT_FLOPS=1 enables FLOP estimates."""
     from jax.extend import core
     result = {}
     counting = (os.environ.get('TNBT_COUNT_FLOPS') == '1') if count_flops is None else count_flops
-    with core.take_current_trace() if counting else nullcontext() as parent:
-        meter = _DispatchCost(parent) if counting else None
-        with core.set_current_trace(meter) if counting else nullcontext():
-            start = time.perf_counter()
-            try:
-                yield result
-            finally:
-                jax.effects_barrier()
-                result['wall_s'] = time.perf_counter() - start
-        if meter is not None:
-            work, dots, unknown = _program_costs(meter.programs)
-            result.update(cost_model='JAX contractions and dense decompositions', flops_estimate=work,
-                          contraction_flops=dots, opaque_regions=int(unknown),
-                          unattributed_calls=dict(meter.other), priced_dispatches=sum(meter.programs.values()))
+    jit_s = [0.0]
+
+    def _on_compile(event, seconds, **_):
+        if event.startswith('/jax/core/compile/'):
+            jit_s[0] += float(seconds)
+
+    monitoring_active = hasattr(jax, 'monitoring') and hasattr(jax.monitoring, 'register_event_duration_secs_listener')
+    if monitoring_active:
+        jax.monitoring.register_event_duration_secs_listener(_on_compile)
+    try:
+        with core.take_current_trace() if counting else nullcontext() as parent:
+            meter = _DispatchCost(parent) if counting else None
+            with core.set_current_trace(meter) if counting else nullcontext():
+                start = time.perf_counter()
+                try:
+                    yield result
+                finally:
+                    jax.effects_barrier()
+                    wall = time.perf_counter() - start
+                    result['wall_s'] = wall
+                    result['jit_compile_s'] = jit_s[0]
+                    result['compute_wall_s'] = max(0.0, wall - jit_s[0])
+                    tel = telemetry()
+                    if tel['host_hwm_gib'] is not None:
+                        result['peak_host_rss_gib'] = tel['host_hwm_gib']
+                    if tel['gpu_peak_gib'] is not None:
+                        result['peak_gpu_gib'] = tel['gpu_peak_gib']
+            if meter is not None:
+                work, dots, unknown = _program_costs(meter.programs)
+                result.update(cost_model='JAX contractions, dense decompositions, and priced CUDA FFI QR/SVD',
+                              flops_estimate=work, contraction_flops=dots, opaque_regions=int(unknown),
+                              unattributed_calls=dict(meter.other), priced_dispatches=sum(meter.programs.values()))
+    finally:
+        if monitoring_active:
+            jax.monitoring.unregister_event_duration_listener(_on_compile)
 
 
 def warm_benchmark(run):

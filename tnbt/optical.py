@@ -165,7 +165,9 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                   observability='full', backbone_bt=True, dual_iters=1,
                   t2_save=None, t1_save=None, t3_save=None, t2_guide=None, pathways=tuple(PATHWAYS),
                   q_samples=24, t2_pilot_samples=4, t3_pilot_samples=2, sample_stride=1, t1_batch_size=16,
-                  checkpoint=None, checkpoint_stride=32, keep_prepared=False, return_info=False):
+                  checkpoint=None, checkpoint_stride=32, keep_prepared=False, return_info=False,
+                  t2_stage_stride=None, stop_at_t2=None, stop_check=None,
+                  on_stage=None, on_progress=None, diagnostics=None):
     """Evaluate six third-order pathways on a material with ground and excited sectors.
 
     The backend implements optical kicks, supported sectors, forward/adjoint
@@ -639,16 +641,42 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 release_host_memory()
             return dict(pump=pump, wait=wait, detection=detection, info=info)
 
+        batch_starts = list(range(0, len(t1), t1_batch_size))
+        n_batches = len(batch_starts)
+        staged = t2_stage_stride is not None and n_batches > 1
+        if t2_stage_stride is not None and t2_stage_stride < 1:
+            raise ValueError('t2_stage_stride must be a positive integer.')
+        if stop_at_t2 is not None and n_batches > 1 and t2_stage_stride is None:
+            raise ValueError('stop_at_t2 with multiple t1 batches requires t2_stage_stride.')
+        stage_ranges = (
+            [(s, min(len(t2), s + t2_stage_stride)) for s in range(0, len(t2), t2_stage_stride)]
+            if staged else [(0, len(t2))]
+        )
+        collect_diag = diagnostics is not None and hasattr(material, 'waiting_observables')
+        diag_rho = (np.zeros((*material.ensemble_shape, len(t1), len(t2), material.n_sites), dtype=material.dtype)
+                    if collect_diag else None)
+        diag_rdm0 = (np.zeros((*material.ensemble_shape, len(t2), material.n_sites, material.n_sites), dtype=material.dtype)
+                     if collect_diag else None)
+        if collect_diag:
+            diagnostics.setdefault('sources', {})
+
+        def _notify(phase, **kw):
+            if on_progress is not None:
+                on_progress(group=group, phase=phase, **kw)
+
         # Fingerprint operator data, physical model, and every choice affecting the
         # trajectories. Checkpoint cadence only decides how much work a retry repeats.
         journal = directory = key = None
         if checkpoint is not None:
             extra_key = ((tuple((s, ranks[s]) for s in _SECTORS), tuple((s, pilots[s]) for s in _SECTORS))
                          if custom_ranks else ())
-            key = provenance('optical-2des/v4', material.fingerprint, source, channels, (n1, n2, n3),
+            version = 'optical-2des/v5' if staged else 'optical-2des/v4'
+            stage_key = (int(t2_stage_stride),) if staged else ()
+            key = provenance(version, material.fingerprint, source, channels, (n1, n2, n3),
                              t1, t2, t3, wg, default_ranks, default_pilots, pathways, bundle_rank, observability,
                              backbone_bt, dual_iters if observability == 'full' else 0, q_samples,
-                             t2_pilot_samples, t3_pilot_samples, sample_stride, t1_batch_size, *extra_key)
+                             t2_pilot_samples, t3_pilot_samples, sample_stride, t1_batch_size,
+                             *stage_key, *extra_key)
             directory = Path(checkpoint) / f'source-{group}'
             journal = OpticalCheckpoint(directory / 'cursor.npz', key)
 
@@ -656,13 +684,22 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
             begin, stop, ids = block['begin'], block['stop'], block['wait_indices']
             for (channel, path), array in block['values'].items():
                 response[channels[channel]][path][..., begin:stop, ids, :] += array
+            if collect_diag:
+                if 'rho_diag' in block and block['rho_diag'] is not None:
+                    diag_rho[..., begin:stop, ids, :] = block['rho_diag']
+                if 'rdm0' in block and block['rdm0'] is not None:
+                    diag_rdm0[..., ids, :, :] = block['rdm0']
 
         with journal.locked() if journal else nullcontext():
             progress = journal.load(array=material.restore_array) if journal else None
             if progress is None:
-                progress = dict(blocks=0, begin=0, resume=None, done=False)
+                progress = dict(blocks=0, begin=0, stage_idx=0, batch_idx=0, complete_t2=0,
+                                resume=None, done=False)
                 if journal:
                     journal.save(progress)
+            progress.setdefault('stage_idx', 0)
+            progress.setdefault('batch_idx', 0)
+            progress.setdefault('complete_t2', len(t2) if progress.get('done') else 0)
             for j in range(progress['blocks']):
                 accumulate(OpticalCheckpoint(directory / f'block-{j}.npz', key).load())
             training = OpticalCheckpoint(directory / 'training.npz', key) if journal else None
@@ -672,10 +709,17 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 if journal and not keep_prepared:
                     products.clear()
                     training.clear()
+                    for b in range(n_batches):
+                        p = directory / f'batch-{b}-cursor.npz'
+                        p.unlink(missing_ok=True)
+                        Path(f'{p}.lock').unlink(missing_ok=True)
 
             if progress['done']:
                 cleanup_prepared()
-                reports.append(progress['report'])
+                rep = dict(progress.get('report', {}), complete_t2=len(t2), stopped_early=False)
+                if collect_diag:
+                    diagnostics['sources'][group] = dict(rho_diag=diag_rho, rdm_t1_0=diag_rdm0, complete_t2=len(t2))
+                reports.append(rep)
                 return
 
             prep = OpticalPreparation(directory / 'preparation' if journal else None, key, material, checkpoint_stride)
@@ -687,8 +731,10 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 passes = count()
                 def prepare_pass(adjoint, guide):
                     name = f'pass-{next(passes)}'
+                    _notify(f'{name}.start', adjoint=adjoint)
                     result = prep.result(name, lambda: run_pass(name, adjoint, guide), stage_host=on_gpu)
                     prep.clear(name)
+                    _notify(f'{name}.done', adjoint=adjoint)
                     return result
                 guides = build_observability(prepare_pass, observability=observability, dual_iters=dual_iters)
                 if observability != 'full':
@@ -696,123 +742,240 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                         detectors_for_sector('detector', s, t3, None, samples=(), save_reader=True)
             else:
                 guides, detector_keys = saved['guides'], saved['detector_keys']
+            _notify('pump_production.start')
             pump = products.evolve('pump', pump_seed, t1, ranks[1, 0], guide=guides.get('pump'), stage_host=on_gpu)
+            _notify('pump_production.done')
             if training and saved is None:
                 training.save(dict(guides=guides, detector_keys=detector_keys))
             prep.clear()
             reader_bank.prepare_production(detector_keys)
+            reader_mode = ('gpu_resident' if reader_bank._gpu_resident
+                           else ('host_cached' if len(reader_bank._store) == len(detector_keys) else 'disk_streamed'))
+            _notify('reader_bank.ready', mode=reader_mode,
+                    reader_gb=sum(reader_bank._sizes.values()) / 1e9)
             report = dict(guides['info'], model=material.fingerprint, targets=provenance(source),
-                          basis=getattr(material, 'basis', None), pathways=list(active.values())) if return_info or journal else {}
+                          basis=getattr(material, 'basis', None), pathways=list(active.values()),
+                          reader_mode=reader_mode) if return_info or journal or on_progress else {}
             reports.append(report)
+            batch_cursors = [None] * n_batches
+            stopped_early = False
             try:
-                for start in range(progress['begin'], len(t1), t1_batch_size):
-                    width = min(len(t1), t1_batch_size)
-                    delays = t1[start:start+width]
-                    seeds = [pump[t] for t in delays+[delays[-1]]*(width-len(delays))]
-                    batched = width > 1
-                    resume = progress['resume']
-                    incoming = {}
-                    for paths in families:
-                        if paths:
-                            p = paths[0]
-                            states = [material.apply(material.dagger(x) if p.pump == BRA_UP else x, p.wait, second)
-                                      for x in seeds]
-                            incoming[p.ground_wait] = material.pack(states) if batched else states[0]
+                start_stage = progress['stage_idx'] if staged else 0
+                for s_idx in range(start_stage, len(stage_ranges)):
+                    w0, w1 = stage_ranges[s_idx]
+                    stage_t2 = t2[w0:w1]
+                    b_begin = (progress['batch_idx'] if (staged and s_idx == start_stage)
+                               else (batch_starts.index(progress['begin']) if (not staged and progress['begin'] in batch_starts) else 0))
+                    for b_idx in range(b_begin, n_batches):
+                        start = batch_starts[b_idx]
+                        width = min(len(t1), t1_batch_size)
+                        delays = t1[start:start+width]
+                        seeds = [pump[t] for t in delays+[delays[-1]]*(width-len(delays))]
+                        batched = width > 1
+                        resume = progress['resume']
+                        if staged and resume is None and w0 > 0:
+                            if journal:
+                                resume = OpticalCheckpoint(directory / f'batch-{b_idx}-cursor.npz', key).load(
+                                    array=material.restore_array)
+                            else:
+                                resume = batch_cursors[b_idx]
+                        incoming = {}
+                        for paths in families:
+                            if paths:
+                                p = paths[0]
+                                states = [material.apply(material.dagger(x) if p.pump == BRA_UP else x, p.wait, second)
+                                          for x in seeds]
+                                incoming[p.ground_wait] = material.pack(states) if batched else states[0]
 
-                    def waiting_states():
-                        ground_seed = incoming.pop(True, None)
-                        if False in incoming:
-                            pop_seed = incoming.pop(False)
-                            steps = material.stream(pop_seed, t2, ranks[1, 1], guide=guides.get('wait'),
-                                                    batched=batched, resume=None if resume is None else resume[1])
-                            del pop_seed
-                        else:
-                            steps = ((t, None, None) for t in t2 if resume is None or t > resume[0])
-                        for t, population, cursor in steps:
-                            # Evaluate the free propagator at the physical delay. Chaining observed
-                            # gaps would make rounding depend on the save grid.
-                            ground = material.ground(ground_seed, t) if t and ground_seed is not None else ground_seed
-                            yield t, (population, ground), (t, cursor)
+                        def waiting_states():
+                            ground_seed = incoming.pop(True, None)
+                            if False in incoming:
+                                pop_seed = incoming.pop(False)
+                                steps = material.stream(pop_seed, stage_t2, ranks[1, 1], guide=guides.get('wait'),
+                                                        batched=batched, resume=None if resume is None else resume[1])
+                                del pop_seed
+                            else:
+                                steps = ((t, None, None) for t in stage_t2 if resume is None or t > resume[0])
+                            for t, population, cursor in steps:
+                                # Evaluate the free propagator at the physical delay. Chaining observed
+                                # gaps would make rounding depend on the save grid.
+                                ground = material.ground(ground_seed, t) if t and ground_seed is not None else ground_seed
+                                yield t, (population, ground, cursor), (t, cursor)
 
-                    use_read_many = hasattr(material, 'read_many') and hasattr(material, 'dagger_roots')
+                        use_read_many = hasattr(material, 'read_many') and hasattr(material, 'dagger_roots')
 
-                    def observe(t, states):
-                        values = {}
-                        population, ground = states
-                        if use_read_many:
-                            # Conjugate roots only (zero arm copies) and batch all kets per (j, sector) bank.
+                        def observe(t, states):
+                            values = {}
+                            population, ground, cur_inner = states
+                            diag_step = (material.waiting_observables(
+                                population, cur_inner, batched=batched, width=len(delays),
+                                rdm_index=0 if start == 0 else None) if collect_diag else None)
+                            if use_read_many:
+                                # Conjugate roots only (zero arm copies) and batch all kets per (j, sector) bank.
+                                requests = {}
+                                for paths in families:
+                                    if not paths:
+                                        continue
+                                    ref = paths[0]
+                                    current = ground if ref.ground_wait else population
+                                    flipped = material.dagger_roots(current) if any(p.pump != ref.pump for p in paths) else None
+                                    for p in paths:
+                                        is_conj = p.pump != ref.pump
+                                        ket = flipped if is_conj else current
+                                        for j in range(len(readouts)):
+                                            requests.setdefault((j, p.detector), []).append((p, ket, is_conj))
+                                for (j, sector), items in requests.items():
+                                    kets = []
+                                    for p, ket, is_conj in items:
+                                        k_roots, k_arms = material.apply(ket, p.probe, readouts[j].third)
+                                        kets.append((active[p], k_roots, k_arms, is_conj))
+                                    for name_p, row in reader_bank.read_many((j, sector), kets,
+                                                                             batched=batched, width=len(delays)).items():
+                                        values[j, name_p] = row
+                                return values, diag_step
                             requests = {}
                             for paths in families:
                                 if not paths:
                                     continue
                                 ref = paths[0]
                                 current = ground if ref.ground_wait else population
-                                flipped = material.dagger_roots(current) if any(p.pump != ref.pump for p in paths) else None
+                                flipped = material.dagger(current) if any(p.pump != ref.pump for p in paths) else None
                                 for p in paths:
-                                    is_conj = p.pump != ref.pump
-                                    ket = flipped if is_conj else current
+                                    ket = current if p.pump == ref.pump else flipped
                                     for j in range(len(readouts)):
-                                        requests.setdefault((j, p.detector), []).append((p, ket, is_conj))
+                                        requests.setdefault((j, p.detector), []).append((p, ket))
                             for (j, sector), items in requests.items():
-                                kets = []
-                                for p, ket, is_conj in items:
-                                    k_roots, k_arms = material.apply(ket, p.probe, readouts[j].third)
-                                    kets.append((active[p], k_roots, k_arms, is_conj))
-                                for name_p, row in reader_bank.read_many((j, sector), kets,
-                                                                         batched=batched, width=len(delays)).items():
+                                kets = [(active[p], material.apply(ket, p.probe, readouts[j].third)) for p, ket in items]
+                                for name_p, row in reader_bank.read((j, sector), kets,
+                                                                    batched=batched, width=len(delays)).items():
                                     values[j, name_p] = row
-                            return values
-                        requests = {}
-                        for paths in families:
-                            if not paths:
-                                continue
-                            ref = paths[0]
-                            current = ground if ref.ground_wait else population
-                            flipped = material.dagger(current) if any(p.pump != ref.pump for p in paths) else None
-                            for p in paths:
-                                ket = current if p.pump == ref.pump else flipped
-                                for j in range(len(readouts)):
-                                    requests.setdefault((j, p.detector), []).append((p, ket))
-                        for (j, sector), items in requests.items():
-                            kets = [(active[p], material.apply(ket, p.probe, readouts[j].third)) for p, ket in items]
-                            for name_p, row in reader_bank.read((j, sector), kets,
-                                                                batched=batched, width=len(delays)).items():
-                                values[j, name_p] = row
-                        return values
+                            return values, diag_step
 
-                    pending, ids = {}, []
-                    for t, values, cursor in stream_measurements(waiting_states(), observe):
-                        portion = {}
-                        for (j, name), row in values.items():
-                            p = PATHWAYS[name]
-                            if not np.isfinite(row).all():
-                                raise FloatingPointError(f'Nonfinite {active[p]} response at {t*dt:g} fs.')
-                            weights = readouts[j].weights[:, int(p.pump == KET_UP)]
-                            for c in np.flatnonzero(weights):
-                                k = (int(c), active[p])
-                                value = (p.sign*weights[c])*row
-                                portion[k] = value if k not in portion else portion[k]+value
-                        index = wait_index[t]
-                        if not journal:
-                            for (c, path), row in portion.items():
-                                response[channels[c]][path][..., start:start+len(delays), index, :] += row
-                            continue
-                        ids.append(index)
-                        for k, val in portion.items():
-                            pending.setdefault(k, []).append(val)
-                        if len(ids) == checkpoint_stride or t == t2[-1]:
-                            block = dict(begin=start, stop=start+len(delays), wait_indices=ids,
-                                         values={k: np.stack(v, axis=-2) for k, v in pending.items()})
-                            OpticalCheckpoint(directory / f'block-{progress["blocks"]}.npz', key).save(block)
-                            accumulate(block)
-                            end = t == t2[-1]
-                            progress = dict(blocks=progress['blocks']+1, begin=start+len(delays) if end else start,
-                                            resume=None if end else cursor, done=end and start+len(delays) == len(t1),
-                                            report=report)
-                            journal.save(progress)
-                            pending, ids = {}, []
+                        pending, ids, pending_rho, pending_rdm0 = {}, [], [], []
+                        for t, (values, diag_step), cursor in stream_measurements(waiting_states(), observe):
+                            portion = {}
+                            for (j, name), row in values.items():
+                                p = PATHWAYS[name]
+                                if not np.isfinite(row).all():
+                                    raise FloatingPointError(f'Nonfinite {active[p]} response at {t*dt:g} fs.')
+                                weights = readouts[j].weights[:, int(p.pump == KET_UP)]
+                                for c in np.flatnonzero(weights):
+                                    k = (int(c), active[p])
+                                    value = (p.sign*weights[c])*row
+                                    portion[k] = value if k not in portion else portion[k]+value
+                            index = wait_index[t]
+                            stage_end_hit = (t == stage_t2[-1])
+                            hit_stop_t2 = (not staged and n_batches == 1 and stop_at_t2 is not None
+                                           and t >= stop_at_t2 and not stage_end_hit)
+                            hit_stop_sig = (stop_check is not None and bool(stop_check()) and not (stage_end_hit and b_idx == n_batches - 1 and w1 == len(t2)))
+                            if not journal:
+                                for (c, path), row in portion.items():
+                                    response[channels[c]][path][..., start:start+len(delays), index, :] += row
+                                if collect_diag and diag_step is not None:
+                                    rd, r0 = diag_step
+                                    diag_rho[..., start:start+len(delays), index, :] = rd
+                                    if r0 is not None:
+                                        diag_rdm0[..., index, :, :] = r0
+                                if stage_end_hit and staged and w1 < len(t2):
+                                    batch_cursors[b_idx] = cursor
+                                if n_batches == 1 and ((index + 1) % checkpoint_stride == 0 or stage_end_hit or hit_stop_t2 or hit_stop_sig):
+                                    progress['complete_t2'] = index + 1
+                                    _notify('production.step', stage=s_idx, n_stages=len(stage_ranges),
+                                            batch=b_idx, n_batches=n_batches, t2_fs=float(t * dt),
+                                            complete_t2=index + 1, total_t2=len(t2))
+                                    if on_stage is not None:
+                                        on_stage(index + 1, response,
+                                                 dict(rho_diag=diag_rho, rdm_t1_0=diag_rdm0) if collect_diag else None,
+                                                 index + 1 == len(t2))
+                                if hit_stop_t2 or hit_stop_sig:
+                                    stopped_early = True
+                                    break
+                                continue
+                            ids.append(index)
+                            for k, val in portion.items():
+                                pending.setdefault(k, []).append(val)
+                            if collect_diag and diag_step is not None:
+                                rd, r0 = diag_step
+                                pending_rho.append(rd)
+                                if r0 is not None:
+                                    pending_rdm0.append(r0)
+                            if len(ids) == checkpoint_stride or stage_end_hit or hit_stop_t2 or hit_stop_sig:
+                                block = dict(begin=start, stop=start+len(delays), wait_indices=ids,
+                                             values={k: np.stack(v, axis=-2) for k, v in pending.items()})
+                                if pending_rho:
+                                    block['rho_diag'] = np.stack(pending_rho, axis=-2)
+                                if pending_rdm0:
+                                    block['rdm0'] = np.stack(pending_rdm0, axis=-3)
+                                OpticalCheckpoint(directory / f'block-{progress["blocks"]}.npz', key).save(block)
+                                accumulate(block)
+                                if stage_end_hit and staged and w1 < len(t2):
+                                    OpticalCheckpoint(directory / f'batch-{b_idx}-cursor.npz', key).save(cursor)
+                                is_last_batch = (b_idx == n_batches - 1)
+                                new_complete = progress['complete_t2']
+                                if n_batches == 1:
+                                    new_complete = max(new_complete, index + 1)
+                                elif stage_end_hit and is_last_batch:
+                                    new_complete = max(new_complete, w1)
+                                next_stage = s_idx + 1 if (stage_end_hit and is_last_batch) else s_idx
+                                next_batch = (0 if (stage_end_hit and is_last_batch)
+                                              else (b_idx + 1 if stage_end_hit else b_idx))
+                                next_begin = (start + len(delays) if (not staged and stage_end_hit) else start)
+                                done_now = (new_complete == len(t2))
+                                progress = dict(
+                                    blocks=progress['blocks'] + 1,
+                                    begin=next_begin,
+                                    stage_idx=next_stage,
+                                    batch_idx=next_batch,
+                                    complete_t2=new_complete,
+                                    resume=None if stage_end_hit else cursor,
+                                    done=done_now,
+                                    report=report,
+                                )
+                                journal.save(progress)
+                                _notify('production.block', block=progress['blocks'],
+                                        stage=s_idx, n_stages=len(stage_ranges),
+                                        batch=b_idx, n_batches=n_batches, t2_fs=float(t * dt),
+                                        complete_t2=new_complete, total_t2=len(t2), done=done_now)
+                                pending, ids, pending_rho, pending_rdm0 = {}, [], [], []
+                                if (n_batches == 1 or (stage_end_hit and is_last_batch)) and on_stage is not None:
+                                    on_stage(new_complete, response,
+                                             dict(rho_diag=diag_rho, rdm_t1_0=diag_rdm0) if collect_diag else None,
+                                             done_now)
+                                if hit_stop_t2 or hit_stop_sig:
+                                    stopped_early = True
+                                    break
+                        if stopped_early:
+                            break
+                    if stopped_early:
+                        break
+                    if not journal and staged:
+                        progress['complete_t2'] = w1
+                        if on_stage is not None:
+                            on_stage(w1, response,
+                                     dict(rho_diag=diag_rho, rdm_t1_0=diag_rdm0) if collect_diag else None,
+                                     w1 == len(t2))
+                    if staged and stop_at_t2 is not None and t2[w1 - 1] >= stop_at_t2 and w1 < len(t2):
+                        stopped_early = True
+                        break
             finally:
                 reader_bank.release()
+            final_complete = len(t2) if (not journal and not stopped_early) else progress['complete_t2']
+            report['complete_t2'] = int(final_complete)
+            report['stopped_early'] = bool(stopped_early)
+            if collect_diag:
+                tr_drift = None
+                if final_complete > 0:
+                    tr_t = diag_rho[..., :final_complete, :].sum(axis=-1)
+                    tr0 = tr_t[..., :1]
+                    denom = np.maximum(np.abs(tr0), 1e-30)
+                    tr_drift = float(np.max(np.abs(tr_t - tr0) / denom))
+                    report['max_rel_trace_drift'] = tr_drift
+                diagnostics['sources'][group] = dict(
+                    rho_diag=diag_rho[..., :final_complete, :],
+                    rdm_t1_0=diag_rdm0[..., :final_complete, :, :],
+                    complete_t2=int(final_complete),
+                    max_rel_trace_drift=tr_drift,
+                )
             if progress['done']:
                 cleanup_prepared()
     if active:

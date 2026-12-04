@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 from collections import defaultdict
 from contextlib import nullcontext
 from glob import iglob
@@ -40,8 +41,8 @@ def delete_group_sem(estimate, leave_one_out, counts):
     return len(mass) / np.sqrt(len(mass) - 1) * np.std(influence, axis=0)
 
 
-def kinetics(times, values):
-    mask = (times >= 100) & (times <= 6000)
+def kinetics(times, values, *, t_min=100.0, t_max=6000.0):
+    mask = (times >= t_min) & (times <= t_max)
     t, y = times[mask] / 1000, values[mask]
 
     def recovery(t, offset, amplitude, tau):
@@ -56,6 +57,18 @@ def kinetics(times, values):
         maxfev=10000,
     )
     return float(fit[2])
+
+
+def _folder_pulse_energy_nj(folder):
+    match = re.search(r'_(\d+(?:p\d+)?)nJ_', folder or '')
+    return float(match[1].replace('p', '.')) if match else None
+
+
+def _corr_safe(a, b):
+    x, y = a.ravel(), b.ravel()
+    if len(x) < 2 or np.std(x) == 0 or np.std(y) == 0:
+        return None
+    return float(np.corrcoef(x, y)[0, 1])
 
 
 def index_tiles(tiles, grid):
@@ -199,11 +212,21 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                         inputs[str(path)].update(source_tile_fs=[ax.tolist() for ax in tile],
                             source_solver_settings=meta['solver_settings'], source_guide=meta.get('guide'))
                     declared = tuple(np.asarray(ax) for ax in meta.get('material_grid_fs', tile))
-                    if grid is not None and any(
-                        not np.array_equal(a, b) for a, b in zip(grid, declared, strict=True)
-                    ):
-                        raise ValueError(f'Global material grids differ in {path}.')
-                    grid = declared
+                    if grid is not None:
+                        if material_wait_end is not None:
+                            same_coh = (np.array_equal(grid[0], declared[0])
+                                        and np.array_equal(grid[2], declared[2]))
+                            g_pre = grid[1][grid[1] <= material_wait_end]
+                            d_pre = declared[1][declared[1] <= material_wait_end]
+                            if not (same_coh and np.array_equal(g_pre, d_pre)
+                                    and material_wait_end in declared[1]):
+                                raise ValueError(f'Global material grids differ in {path}.')
+                            if len(declared[1]) < len(grid[1]):
+                                grid = (grid[0], declared[1], grid[2])
+                        elif any(not np.array_equal(a, b) for a, b in zip(grid, declared, strict=True)):
+                            raise ValueError(f'Global material grids differ in {path}.')
+                    else:
+                        grid = declared
                     sets[pol].setdefault(draw, []).append((path, tile))
                 else:
                     if draw in zero:
@@ -277,6 +300,13 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
     exp = {pol: models.load_lh2_exp_2des(temperature, pol, zip_path=raw) for pol in pols}
     for pol in pols:
         for draw, tiles in sets[pol].items():
+            if material_wait_end is not None and len(tiles) == 1:
+                path, axes = tiles[0]
+                if (np.array_equal(axes[0], grid[0]) and np.array_equal(axes[2], grid[2])
+                        and len(axes[1]) >= len(grid[1])
+                        and np.array_equal(axes[1][:len(grid[1])], grid[1])):
+                    sets[pol][draw] = [(path, tuple(slice(None) for _ in grid), tuple(map(len, axes)))]
+                    continue
             sets[pol][draw] = index_tiles(tiles, grid)
     analysis_grid = []
     for axis, end in zip(grid, (coherence_window, material_wait_end, coherence_window), strict=True):
@@ -335,6 +365,35 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
     red, blue, se, esa = (11460, 11750, 11370, 11900) if temperature == 293 else (11340, 11590, 11350, 11750)
     pairs = [(red, se), (red, esa), (blue, se), (blue, esa)]
     exp_scale = float(exp['MA']['s_real'][:, np.flatnonzero(exp['MA']['t2'] == 20)[0], :].max())
+    e_ma = _folder_pulse_energy_nj(exp['MA'].get('folder'))
+    ch_scale = {}
+    for pol in pols:
+        e_pol = _folder_pulse_energy_nj(exp[pol].get('folder'))
+        ch_scale[pol] = (e_ma / e_pol) ** 2 if (e_ma and e_pol and pol != 'MA') else 1.0
+    # Cache group-summed time-domain responses once per (pol, group) across all (origin, tail) pairs.
+    # Linearity of material_spectrum reduces N_draws transforms to G group transforms (576 -> 48 for 48 draws).
+    group_list = list(groups.values())
+    cached_group_responses = {}
+    cached_group_esa = {}
+
+    def _group_summed_responses(pol, g_idx, *, esa_only=False):
+        store = cached_group_esa if esa_only else cached_group_responses
+        cache_key = (pol, g_idx)
+        if cache_key not in store:
+            pw = (('R3',), ('R6',)) if esa_only else (('R1', 'R2', 'R3'), ('R4', 'R5', 'R6'))
+            acc = None
+            for draw in group_list[g_idx]:
+                pair = tuple(ordered_responses(sets[pol][draw], shape, pw))
+                if any(not np.all(np.isfinite(arr)) for arr in pair):
+                    raise FloatingPointError(f'Nonfinite material response for {draw}, {pol}.')
+                if acc is None:
+                    acc = [arr.astype(np.complex128, copy=True) for arr in pair]
+                else:
+                    for a, b in zip(acc, pair, strict=True):
+                        a += b
+            store[cache_key] = tuple(acc)
+        return iter(store[cache_key])
+
     for origin in origins:
         delta = offsets[origin]
         if zero:
@@ -345,10 +404,23 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
             arrays[key+'_native_cm'], arrays[key+'_measurement'] = w, absorption[supported]
             arrays[key+'_unnormalized_prediction'] = line
             if 'predicted_B850_height' in calibration:
-                prediction = line/calibration['predicted_B850_height']
+                b850_height = calibration['predicted_B850_height']
+                if delta != 0.0 and 'b850_search_band_cm' in calibration and 'b850_pixel_cm' in calibration:
+                    lo_b, hi_b = calibration['b850_search_band_cm']
+                    freq_b = np.arange(np.ceil(lo_b + delta), hi_b + delta + 0.5, 1.0)
+                    line_b = instrument.linear_spectrum(
+                        linear_times, linear_mean, frame + delta, freq_b,
+                        calibration['b850_pixel_cm'], linear_fwhm)
+                    pk = int(np.argmax(line_b))
+                    if 0 < pk < len(freq_b) - 1 and line_b[pk] > 0:
+                        curv = line_b[pk - 1] - 2 * line_b[pk] + line_b[pk + 1]
+                        off = 0.5 * (line_b[pk - 1] - line_b[pk + 1]) / curv
+                        b850_height = float(line_b[pk] - 0.5 * curv * off ** 2)
+                prediction = line / b850_height
                 arrays[key+'_prediction_over_B850'] = prediction
                 report.setdefault('linear_scores', {})[origin] = dict(
                     rmse=float(np.sqrt(np.mean((prediction-absorption[supported])**2))),
+                    b850_normalization_height=float(b850_height),
                     Qy_interval_cm=[11000., 13000.], native_points=len(w))
         for tail in tails:
             label = f'{origin}_{tail}'
@@ -380,21 +452,19 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                 measured = rec['s_real'][idx]
                 total, weighted_mean, m2, mass = 0., 0., 0., 0
                 esa_total = 0.
-                for group in groups.values():
+                for g_idx, group in enumerate(group_list):
                     n = len(group)
-                    sums = 0.
-                    for draw in group:
-                        maps = instrument.material_spectrum(
-                            t1, t2, t3, ordered_responses(sets[pol][draw], shape),
+                    sums = instrument.material_spectrum(
+                        t1, t2, t3, _group_summed_responses(pol, g_idx, esa_only=False),
+                        frame + delta, w1, target, w3, tail=tail, resolution=resolution,
+                    )
+                    if not np.all(np.isfinite(sums)):
+                        raise FloatingPointError(f'Nonfinite calculated map for group {g_idx}, {pol}.')
+                    if separate_esa:
+                        esa_total += instrument.material_spectrum(
+                            t1, t2, t3, _group_summed_responses(pol, g_idx, esa_only=True),
                             frame + delta, w1, target, w3, tail=tail, resolution=resolution,
                         )
-                        if not np.all(np.isfinite(maps)):
-                            raise FloatingPointError(f'Nonfinite calculated map for {draw}, {pol}.')
-                        sums += maps
-                        if separate_esa:
-                            esa_total += instrument.material_spectrum(
-                                t1, t2, t3, ordered_responses(sets[pol][draw], shape, (('R3',), ('R6',))),
-                                frame + delta, w1, target, w3, tail=tail, resolution=resolution)
                     total += sums
                     if G > 1:
                         if pol == 'MA':
@@ -421,8 +491,12 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                 raise ValueError('Expected a positive calculated MA maximum at 20 fs.')
             fit_t = exp['MA']['t2'][(exp['MA']['t2'] >= 100) & (exp['MA']['t2'] <= 6000)]
             complete_kinetics = len(fit_t) >= 3 and fit_t[0] == 100 and fit_t[-1] == 6000 and np.all(np.isin(fit_t, selected['MA']))
-            score = dict(MA20_experiment=exp_scale, MA20_theory=float(scale), maps={},
-                         complete_100_to_6000_fs_MA_series=bool(complete_kinetics))
+            fit_t2k = exp['MA']['t2'][(exp['MA']['t2'] >= 100) & (exp['MA']['t2'] <= 2000)]
+            complete_kinetics_2k = len(fit_t2k) >= 3 and fit_t2k[0] == 100 and fit_t2k[-1] == 2000 and np.all(np.isin(fit_t2k, selected['MA']))
+            score = dict(MA20_experiment=exp_scale, MA20_theory=float(scale),
+                         exp_channel_energy_scale=dict(ch_scale), maps={},
+                         complete_100_to_6000_fs_MA_series=bool(complete_kinetics),
+                         complete_100_to_2000_fs_MA_series=bool(complete_kinetics_2k))
             readings = {}
             if G > 1:
                 # Omit the same independent group in every channel. Keep the
@@ -437,20 +511,48 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                 normalized_area = leave_one_out['MA'] / loo_scale[:, None]
                 area = np.sum(group_sums['MA'],axis=0) / (N*scale)
                 arrays[label + '_MA_crosspeak_jackknife_sem'] = delete_group_sem(area, normalized_area, counts)
+            cp_b1, cp_b3 = ((12369, 12569), (11495, 11695)) if temperature == 293 else ((12359, 12559), (11348, 11548))
             for pol in pols:
                 key = f'{label}_{pol}'
                 w1, w3, t = (arrays[key + s] for s in ('_pump_cm', '_probe_cm', '_waiting_fs'))
-                maps, measured = results[pol] / scale, observations[pol] / exp_scale
+                maps = results[pol] / scale
+                measured = observations[pol] * (ch_scale[pol] / exp_scale)
                 arrays[key + '_prediction'], arrays[key + '_measurement'] = maps, measured
                 if separate_esa:
                     arrays[key + '_signed_ESA_prediction'] = esa_maps[pol]/scale
                 if pol in sem:
                     arrays[key + '_ensemble_sem_over_MA20'] = sem[pol] / scale
-                score['maps'][pol] = dict(
+                regions = {}
+                for rname, m1, m3 in (
+                    ('B850_diag', w1 <= 12050., w3 <= 12050.),
+                    ('B800_diag', w1 > 12050., w3 > 12050.),
+                    ('B800_to_B850_crosspeak', w1 > 12050., w3 <= 12050.),
+                    ('keil_crosspeak_box', (w1 >= cp_b1[0]) & (w1 <= cp_b1[1]), (w3 >= cp_b3[0]) & (w3 <= cp_b3[1])),
+                ):
+                    if m1.sum() >= 2 and m3.sum() >= 2:
+                        sub_p = maps[np.ix_(m1, np.arange(len(t)), m3)]
+                        sub_m = measured[np.ix_(m1, np.arange(len(t)), m3)]
+                        regions[rname] = dict(
+                            rmse=float(np.sqrt(np.mean((sub_p - sub_m) ** 2))),
+                            correlation=_corr_safe(sub_p, sub_m),
+                        )
+                pol_entry = dict(
                     rmse=float(np.sqrt(np.mean((maps - measured) ** 2))),
-                    correlation=float(np.corrcoef(maps.ravel(), measured.ravel())[0, 1]),
+                    correlation=_corr_safe(maps, measured),
+                    regions=regions,
                 )
+                pre_neg = exp[pol]['t2'][exp[pol]['t2'] <= -100]
+                if len(pre_neg):
+                    pre_idx = np.ix_(np.isin(exp[pol]['w1'], w1), np.isin(exp[pol]['t2'], pre_neg),
+                                     np.isin(exp[pol]['w3'], w3))
+                    pre_map = exp[pol]['s_real'][pre_idx] * (ch_scale[pol] / exp_scale)
+                    pol_entry['exp_pre_overlap_map_rms'] = float(np.sqrt(np.mean(pre_map ** 2)))
+                score['maps'][pol] = pol_entry
                 arrays[key + '_rmse_by_delay'] = np.sqrt(np.mean((maps - measured) ** 2, axis=(0, 2)))
+                arrays[key + '_correlation_by_delay'] = np.array([
+                    np.nan if (c := _corr_safe(maps[:, i, :], measured[:, i, :])) is None else c
+                    for i in range(len(t))
+                ])
                 if pol == 'MA':
                     features = [(b850, b850), (b800, b800), (red, esa)]
                     arrays[key + '_feature_pump_probe_cm'] = features
@@ -461,11 +563,18 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                         trace = fixed_window(w1, w3, stack, temperature)
                         arrays[key + '_' + name + '_crosspeak'] = trace
                         if complete_kinetics:
-                            score[name + '_crosspeak_tau_ps'] = kinetics(t, trace)
+                            score[name + '_crosspeak_tau_ps'] = kinetics(t, trace, t_min=100., t_max=6000.)
                             if name == 'prediction' and G > 1:
-                                taus = [kinetics(t, curve) for curve in normalized_area]
+                                taus = [kinetics(t, curve, t_min=100., t_max=6000.) for curve in normalized_area]
                                 score['prediction_crosspeak_tau_jackknife_sem_ps'] = float(
                                     delete_group_sem(score[name + '_crosspeak_tau_ps'], taus, counts)
+                                )
+                        if complete_kinetics_2k:
+                            score[name + '_crosspeak_tau_2000fs_ps'] = kinetics(t, trace, t_min=100., t_max=2000.)
+                            if name == 'prediction' and G > 1:
+                                taus2k = [kinetics(t, curve, t_min=100., t_max=2000.) for curve in normalized_area]
+                                score['prediction_crosspeak_tau_2000fs_jackknife_sem_ps'] = float(
+                                    delete_group_sem(score[name + '_crosspeak_tau_2000fs_ps'], taus2k, counts)
                                 )
                 else:
                     readings[pol] = (
@@ -480,12 +589,14 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                 )
                 negative = np.intersect1d(exp['AP']['t2'], exp['CP']['t2'])
                 negative = negative[negative <= -100]
+                if not len(negative):
+                    raise ValueError('AP/CP anisotropy scoring requires negative-delay (-1000 fs) baseline maps.')
                 noise = []
                 for pol in ('AP', 'CP'):
                     rec = exp[pol]
-                    pre = rec['s_real'][:, np.searchsorted(rec['t2'], negative), :] / exp_scale
+                    pre = rec['s_real'][:, np.searchsorted(rec['t2'], negative), :] * (ch_scale[pol] / exp_scale)
                     noise.append(feature_values(rec['w1'], rec['w3'], pre, pairs))
-                for gain in [1.0, (0.5 / 0.6) ** 2] if temperature == 80 else [1.0]:
+                for gain in [1.0, (0.6 / 0.5) ** 2] if temperature == 80 else [1.0]:
                     threshold = 3 * np.sqrt(np.mean((noise[0] + 2 * gain * noise[1]) ** 2, axis=0))
                     tag = f'{label}_gain_{gain:.6f}'
                     arrays[tag + '_denominator_noise_3rms'] = threshold

@@ -681,6 +681,92 @@ def detector_inner_many(detectors, items, *, batched=False, ensemble_size=1):
     return results
 
 
+def _contract_pulled_frames(roots, pulled):
+    """Contract each (1,1) site root with its precomputed bath trace vector (zero bath ops)."""
+    frames = []
+    total_log = 0.0
+    for root, (unit_row, log_norm) in zip(roots, pulled, strict=True):
+        site_frame = {}
+        for key, core in root.items():
+            w = core.shape[-2]
+            site_frame[key] = jnp.einsum('...aib,...i->...ab', core, unit_row[..., :w])
+        frames.append(site_frame)
+        total_log = total_log + log_norm
+    return frames, total_log
+
+
+def site_populations_from_pulled(roots, pulled, *, batched=False):
+    """Exact (1,1) site diagonal populations rho_{ss} using precomputed bath trace pullbacks."""
+    frames, total_log = _contract_pulled_frames(roots, pulled)
+    n = len(frames)
+    c0, c3 = (0, 0), (1, 1)
+    sample = next(iter(frames[0].values()))
+    lead = sample.shape[:-2]
+    dtype = sample.dtype
+    left = [None] * n
+    cur = jnp.ones((*lead, 1), dtype=dtype)
+    for s in range(n):
+        left[s] = cur
+        if (c0, c0) in frames[s]:
+            cur = jnp.einsum('...a,...ab->...b', cur, frames[s][c0, c0])
+        else:
+            cur = jnp.zeros((*lead, 0), dtype=dtype)
+    right = [None] * n
+    cur = jnp.ones((*lead, 1), dtype=dtype)
+    for s in range(n - 1, -1, -1):
+        right[s] = cur
+        if (c3, c3) in frames[s]:
+            cur = jnp.einsum('...ab,...b->...a', frames[s][c3, c3], cur)
+        else:
+            cur = jnp.zeros((*lead, 0), dtype=dtype)
+    diag = []
+    for s in range(n):
+        if (c0, c3) in frames[s]:
+            val = jnp.einsum('...a,...ab,...b->...', left[s], frames[s][c0, c3], right[s])
+        else:
+            val = jnp.zeros(lead, dtype=dtype)
+        diag.append(val)
+    raw = jnp.stack(diag, axis=-1)
+    return _restore_scale(raw, total_log[..., None])
+
+
+def rdm_from_pulled(roots, pulled):
+    """Exact unbatched (1,1) full N x N electronic RDM using precomputed bath trace pullbacks."""
+    frames, total_log = _contract_pulled_frames(roots, pulled)
+    n = len(frames)
+    c0, c1, c2, c3 = (0, 0), (0, 1), (1, 0), (1, 1)
+    sample = next(iter(frames[0].values()))
+    dtype = sample.dtype
+    max_b = max((max(m.shape) for site in frames for m in site.values()), default=1)
+    empty = jnp.zeros((max_b, max_b), dtype=dtype)
+
+    def channel(l, r):
+        blocks = []
+        for site in frames:
+            m = site.get((l, r))
+            if m is None:
+                blocks.append(empty)
+            elif m.shape == (max_b, max_b):
+                blocks.append(m)
+            else:
+                blocks.append(jnp.pad(m, ((0, max_b - m.shape[0]), (0, max_b - m.shape[1]))))
+        return jnp.stack(blocks)
+
+    left = comb.prefixes(channel(c0, c0))
+    right = comb.prefixes(channel(c3, c3).swapaxes(1, 2), reverse=True)
+    diagonal = jnp.einsum('sa,sab,sb->s', left, channel(c0, c3), right)
+
+    def coherence(q):
+        starts = jnp.einsum('sa,sab->sb', left, channel(c0, q))
+        ends = jnp.einsum('sab,sb->sa', channel(q, c3), right)
+        return comb.coherences(starts, channel(q, q), ends)
+
+    # q=(1,0): ket at i < j, bra at j -> |i><j| = rho[i, j] (upper triangle).
+    # q=(0,1): bra at i < j, ket at j -> |j><i| = rho[j, i] (lower triangle).
+    rho = jnp.diag(diagonal).astype(jnp.result_type(diagonal, 0j)) + coherence(c2) + coherence(c1).T
+    return _restore_scale(rho, total_log)
+
+
 def detector_inner(detectors, ket_roots, ket_arms, *, batched=False, ensemble_size=1, conj_ket=False):
     """Contract all detectors against one ket or a batch of pump-delay kets."""
     if jax.default_backend() == 'gpu':

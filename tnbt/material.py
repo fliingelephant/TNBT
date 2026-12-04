@@ -301,6 +301,32 @@ class FrenkelMaterial:
                 batched=batched, ensemble_size=n_draws)),
             detectors, states)
 
+    def waiting_observables(self, population, cursor, *, batched=False, width=None, rdm_index=0):
+        """Extract free (1,1) site populations rho_diag and optional t1=0 full RDM from cursor pullbacks."""
+        if population is None or cursor is None:
+            return None
+        carry = cursor[1]
+        if carry is None or len(carry) < 3 or carry[2] is None:
+            return None
+        roots, _ = population
+        pulled = carry[2]
+        if roots and next(iter(roots[-1]))[1] != (1, 1):
+            return None
+        rho_diag = self._draws(
+            lambda r, p: comb.site_populations_from_pulled(r, p, batched=batched), roots, pulled)
+        if batched and width is not None:
+            rho_diag = rho_diag[..., :width, :]
+        rdm0 = None
+        if rdm_index is not None:
+            if batched:
+                axis = len(self.ensemble_shape)
+                take0 = lambda x: x[(slice(None),) * axis + (rdm_index,)]
+                r0, p0 = jax.tree.map(take0, (roots, pulled))
+            else:
+                r0, p0 = roots, pulled
+            rdm0 = self._draws(comb.rdm_from_pulled, r0, p0)
+        return np.asarray(rho_diag), (None if rdm0 is None else np.asarray(rdm0))
+
     def inner(self, detector, state):
         n_draws = math.prod(self.ensemble_shape)
         return self._draws(lambda b, x: comb.comb_inner(

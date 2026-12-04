@@ -603,3 +603,92 @@ def test_blas3_detector_inner_many_and_conj_ket_parity():
     ws_small = fm.pilot_workspace_bytes(k_a[0], (2, 2))
     ws_big = fm.pilot_workspace_bytes(k_a[0], (8, 16))
     assert ws_big > ws_small > 0
+
+
+def test_stop_anytime_staged_resume_and_free_waiting_observables(tmp_path):
+    """Staged stop_at_t2 + resume matches uninterrupted run bit-for-bit and extracts exact rho_diag/RDM."""
+    import jax
+    from tnbt import FrenkelMaterial
+    from tnbt.optical import response_2des
+    from tnbt.polarization import Pump, Readout
+
+    h = np.array([[100., 60., -15.], [60., -40., 45.], [-15., 45., 25.]])
+    baths = [dict(freq=[120., 220.], rate=[20., 15.], hr=[.1, .08], temp=[260., 260.])] * 3
+    fm = FrenkelMaterial(h, baths, 2., degree=2, basis='bargmann', k_exp=1)
+    mu = np.array([0.7, -0.4, 0.3])
+    src = [Pump(mu, mu, (Readout(mu, mu, np.ones((1, 2))),))]
+
+    diag_ref = {}
+    t1_r, t2_r, t3_r, out_ref, _, rep_ref = response_2des(
+        fm, src, ('MA',), 2, 4, 2, arm_rank=2, back_rank=2, observability='trace_only',
+        dual_iters=0, t1_batch_size=2, return_info=True, diagnostics=diag_ref,
+    )
+
+    # Now run with t2_stage_stride=2 (2 batches of t1 since len(t1)=3, t1_batch_size=2),
+    # stopping at t2 step 2 (4 fs), verifying prefix snapshot, then resuming to step 4 (8 fs).
+    ckpt = tmp_path / 'staged_ckpt'
+    snaps = []
+    diag_part = {}
+    _, _, _, out_part, _, rep_part = response_2des(
+        fm, src, ('MA',), 2, 4, 2, arm_rank=2, back_rank=2, observability='trace_only',
+        dual_iters=0, t1_batch_size=2, checkpoint=ckpt, checkpoint_stride=1,
+        t2_stage_stride=2, stop_at_t2=1, return_info=True, diagnostics=diag_part,
+        on_stage=lambda n, r, d, done: snaps.append((n, done)),
+    )
+    assert rep_part[0]['stopped_early'] is True
+    assert rep_part[0]['complete_t2'] == 2
+    assert snaps == [(2, False)]
+    for k in out_ref['MA']:
+        np.testing.assert_allclose(out_part['MA'][k][:, :2, :], out_ref['MA'][k][:, :2, :], atol=1e-13, rtol=1e-13)
+
+    # Resume the same checkpoint to full horizon (t2=0..4).
+    diag_full = {}
+    _, _, _, out_res, _, rep_res = response_2des(
+        fm, src, ('MA',), 2, 4, 2, arm_rank=2, back_rank=2, observability='trace_only',
+        dual_iters=0, t1_batch_size=2, checkpoint=ckpt, checkpoint_stride=1,
+        t2_stage_stride=2, return_info=True, diagnostics=diag_full,
+    )
+    assert rep_res[0]['stopped_early'] is False
+    assert rep_res[0]['complete_t2'] == len(t2_r)
+    for k in out_ref['MA']:
+        np.testing.assert_allclose(out_res['MA'][k], out_ref['MA'][k], atol=1e-13, rtol=1e-13)
+    # Free rho_diag and rdm_t1_0 match across uninterrupted vs resumed runs and preserve trace.
+    rd_ref = diag_ref['sources'][0]['rho_diag']
+    rd_res = diag_full['sources'][0]['rho_diag']
+    rdm_res = diag_full['sources'][0]['rdm_t1_0']
+    np.testing.assert_allclose(rd_res, rd_ref, atol=1e-13, rtol=1e-13)
+    np.testing.assert_allclose(rd_res[0].sum(axis=-1), (mu ** 2).sum(), atol=1e-12)
+    np.testing.assert_allclose(np.diagonal(rdm_res, axis1=-2, axis2=-1), rd_res[0], atol=1e-13)
+    np.testing.assert_allclose(rdm_res, np.swapaxes(rdm_res.conj(), -1, -2), atol=1e-13)
+
+
+def test_runtime_ffi_flop_pricing_and_jit_timing():
+    """CUDA FFI QR/SVD calls are priced with zero opaque regions and measure() separates JIT compile time."""
+    import jax, jax.numpy as jnp
+    from benchmarks import runtime
+
+    for target, shapes in (
+        ('tnbt_hh_qr_z128', ((16, 4), (4, 4))),
+        ('tnbt_hh_qr_large_z128', ((16, 4), (4, 4))),
+        ('tnbt_hh_qr_r_z128', ((4, 4),)),
+        ('tnbt_hh_qr_r_large_z128', ((4, 4),)),
+        ('tnbt_svd_left_z128', ((16, 4), (4,))),
+    ):
+        def fake_ffi(x, t=target, s=shapes):
+            out_types = tuple(jax.ShapeDtypeStruct(sh, x.dtype) for sh in s)
+            return jax.ffi.ffi_call(t, out_types if len(out_types) > 1 else out_types[0])(x)
+
+        jpr = jax.make_jaxpr(fake_ffi)(jnp.zeros((16, 4), dtype=jnp.complex128))
+        flops, dots, unknown = runtime._program_costs({jpr: 2})
+        assert unknown == 0 and flops > 0 and dots == 0, target
+
+    fn = jax.jit(lambda a, b: a @ b)
+    a, b = jnp.ones((8, 8)), jnp.ones((8, 8))
+    with runtime.measure(count_flops=True) as cold:
+        _ = fn(a, b).block_until_ready()
+    with runtime.measure(count_flops=True) as warm:
+        _ = fn(a, b).block_until_ready()
+    assert cold['opaque_regions'] == 0 and warm['opaque_regions'] == 0
+    assert cold['flops_estimate'] == warm['flops_estimate'] >= 2 * 8 * 8 * 8
+    assert warm['jit_compile_s'] == 0.0
+    assert cold['compute_wall_s'] <= cold['wall_s'] + 1e-9

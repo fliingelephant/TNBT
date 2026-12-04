@@ -80,6 +80,8 @@ def linear_origin(t, corr, frame, temp_k, fwhm_cm=0.0, band=None, *, require_b80
             result['predicted_'+name+'_cm'] = float(freq[peak]+offset)
             if name == 'B850':
                 result['predicted_B850_height'] = float(line[peak]-0.5*curvature*offset**2)
+                result['b850_search_band_cm'] = list(search)
+                result['b850_pixel_cm'] = float(pixels[index])
         else:
             result['predicted_'+name+'_cm'] = None
         if name == 'B800':

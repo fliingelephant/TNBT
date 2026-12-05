@@ -648,11 +648,34 @@ def test_stop_anytime_staged_resume_and_free_waiting_observables(tmp_path):
     for k in out_ref['MA']:
         np.testing.assert_allclose(out_part['MA'][k][:, :2, :], out_ref['MA'][k][:, :2, :], atol=1e-13, rtol=1e-13)
 
+    # Re-running with the same already-satisfied stop_at_t2=1 must be idempotent (no advance).
+    diag_idem = {}
+    _, _, _, out_idem, _, rep_idem = response_2des(
+        fm, src, ('MA',), 2, 4, 2, arm_rank=2, back_rank=2, observability='trace_only',
+        dual_iters=0, t1_batch_size=2, checkpoint=ckpt, checkpoint_stride=3,
+        t2_stage_stride=2, stop_at_t2=1, return_info=True, diagnostics=diag_idem,
+    )
+    assert rep_idem[0]['stopped_early'] is True and rep_idem[0]['complete_t2'] == 2
+    for k in out_ref['MA']:
+        np.testing.assert_allclose(out_idem['MA'][k][:, :2, :], out_ref['MA'][k][:, :2, :], atol=1e-13, rtol=1e-13)
+
+    # Mid-stride stop_at_t2=2 must stop at exact wait index 3 (t2=0,1,2) and ignore any orphaned future cursor.
+    orphan = ckpt / 'source-0' / 'batch-0-cursor-w4.npz'
+    orphan.write_bytes(b'stale')
+    _, _, _, out_mid, _, rep_mid = response_2des(
+        fm, src, ('MA',), 2, 4, 2, arm_rank=2, back_rank=2, observability='trace_only',
+        dual_iters=0, t1_batch_size=2, checkpoint=ckpt, checkpoint_stride=3,
+        t2_stage_stride=2, stop_at_t2=2, return_info=True, diagnostics={},
+    )
+    assert rep_mid[0]['stopped_early'] is True and rep_mid[0]['complete_t2'] == 3
+    for k in out_ref['MA']:
+        np.testing.assert_allclose(out_mid['MA'][k][:, :3, :], out_ref['MA'][k][:, :3, :], atol=1e-13, rtol=1e-13)
+
     # Resume the same checkpoint to full horizon (t2=0..4).
     diag_full = {}
     _, _, _, out_res, _, rep_res = response_2des(
         fm, src, ('MA',), 2, 4, 2, arm_rank=2, back_rank=2, observability='trace_only',
-        dual_iters=0, t1_batch_size=2, checkpoint=ckpt, checkpoint_stride=1,
+        dual_iters=0, t1_batch_size=2, checkpoint=ckpt, checkpoint_stride=3,
         t2_stage_stride=2, return_info=True, diagnostics=diag_full,
     )
     assert rep_res[0]['stopped_early'] is False
@@ -667,6 +690,45 @@ def test_stop_anytime_staged_resume_and_free_waiting_observables(tmp_path):
     np.testing.assert_allclose(rd_res[0].sum(axis=-1), (mu ** 2).sum(), atol=1e-12)
     np.testing.assert_allclose(np.diagonal(rdm_res, axis1=-2, axis2=-1), rd_res[0], atol=1e-13)
     np.testing.assert_allclose(rdm_res, np.swapaxes(rdm_res.conj(), -1, -2), atol=1e-13)
+
+    # Step-0 resume (stop_at_t2=0 -> full) must NOT double t2=0 signal.
+    ckpt0 = tmp_path / 'step0_ckpt'
+    _, _, _, _, _, rep0 = response_2des(
+        fm, src, ('MA',), 2, 4, 2, arm_rank=2, back_rank=2, observability='trace_only',
+        dual_iters=0, t1_batch_size=3, checkpoint=ckpt0, checkpoint_stride=1,
+        stop_at_t2=0, return_info=True, diagnostics={},
+    )
+    assert rep0[0]['stopped_early'] is True and rep0[0]['complete_t2'] == 1
+    _, _, _, out0, _, rep0_full = response_2des(
+        fm, src, ('MA',), 2, 4, 2, arm_rank=2, back_rank=2, observability='trace_only',
+        dual_iters=0, t1_batch_size=3, checkpoint=ckpt0, checkpoint_stride=1,
+        return_info=True, diagnostics={},
+    )
+    assert rep0_full[0]['stopped_early'] is False
+    for k in out_ref['MA']:
+        np.testing.assert_allclose(out0['MA'][k], out_ref['MA'][k], atol=1e-13, rtol=1e-13)
+
+    # T2=0 zero-length waiting must still populate exact non-zero rho_diag and rdm_t1_0.
+    diag_t0 = {}
+    response_2des(
+        fm, src, ('MA',), 2, 0, 2, arm_rank=2, back_rank=2, observability='trace_only',
+        dual_iters=0, t1_batch_size=3, diagnostics=diag_t0,
+    )
+    np.testing.assert_allclose(diag_t0['sources'][0]['rho_diag'][0, 0].sum(), (mu ** 2).sum(), atol=1e-12)
+    np.testing.assert_allclose(diag_t0['sources'][0]['rdm_t1_0'][0], rd_ref[0, 0] * 0 + diag_ref['sources'][0]['rdm_t1_0'][0], atol=1e-13)
+
+    # Resuming a no-diagnostics checkpoint with diagnostics enabled must omit incomplete diagnostics rather than emit zeros.
+    ckpt_nod = tmp_path / 'nod_ckpt'
+    response_2des(
+        fm, src, ('MA',), 2, 4, 2, arm_rank=2, back_rank=2, observability='trace_only',
+        dual_iters=0, t1_batch_size=3, checkpoint=ckpt_nod, checkpoint_stride=1, stop_at_t2=1,
+    )
+    diag_inc = {}
+    response_2des(
+        fm, src, ('MA',), 2, 4, 2, arm_rank=2, back_rank=2, observability='trace_only',
+        dual_iters=0, t1_batch_size=3, checkpoint=ckpt_nod, checkpoint_stride=1, diagnostics=diag_inc,
+    )
+    assert 0 not in diag_inc['sources']
 
 
 def test_runtime_ffi_flop_pricing_and_jit_timing():

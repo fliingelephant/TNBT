@@ -648,17 +648,20 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
             raise ValueError('t2_stage_stride must be a positive integer.')
         if stop_at_t2 is not None and n_batches > 1 and t2_stage_stride is None:
             raise ValueError('stop_at_t2 with multiple t1 batches requires t2_stage_stride.')
-        stage_ranges = (
-            [(s, min(len(t2), s + t2_stage_stride)) for s in range(0, len(t2), t2_stage_stride)]
-            if staged else [(0, len(t2))]
-        )
+        stop_limit = (next((i + 1 for i, step in enumerate(t2) if step >= stop_at_t2), len(t2))
+                      if stop_at_t2 is not None else len(t2))
         collect_diag = diagnostics is not None and hasattr(material, 'waiting_observables')
-        diag_rho = (np.zeros((*material.ensemble_shape, len(t1), len(t2), material.n_sites), dtype=material.dtype)
+        has_t1_zero = 0 in t1
+        diag_rho = (np.full((*material.ensemble_shape, len(t1), len(t2), material.n_sites), np.nan, dtype=material.dtype)
                     if collect_diag else None)
-        diag_rdm0 = (np.zeros((*material.ensemble_shape, len(t2), material.n_sites, material.n_sites), dtype=material.dtype)
+        diag_rdm0 = (np.full((*material.ensemble_shape, len(t2), material.n_sites, material.n_sites), np.nan, dtype=material.dtype)
                      if collect_diag else None)
         if collect_diag:
             diagnostics.setdefault('sources', {})
+
+        def _diag_ready(n):
+            return (collect_diag and n > 0 and bool(np.isfinite(diag_rho[..., :n, :]).all())
+                    and (not has_t1_zero or bool(np.isfinite(diag_rdm0[..., :n, :, :]).all())))
 
         def _notify(phase, **kw):
             if on_progress is not None:
@@ -670,13 +673,11 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
         if checkpoint is not None:
             extra_key = ((tuple((s, ranks[s]) for s in _SECTORS), tuple((s, pilots[s]) for s in _SECTORS))
                          if custom_ranks else ())
-            version = 'optical-2des/v5' if staged else 'optical-2des/v4'
-            stage_key = (int(t2_stage_stride),) if staged else ()
+            version = 'optical-2des/v6' if staged else 'optical-2des/v4'
             key = provenance(version, material.fingerprint, source, channels, (n1, n2, n3),
                              t1, t2, t3, wg, default_ranks, default_pilots, pathways, bundle_rank, observability,
                              backbone_bt, dual_iters if observability == 'full' else 0, q_samples,
-                             t2_pilot_samples, t3_pilot_samples, sample_stride, t1_batch_size,
-                             *stage_key, *extra_key)
+                             t2_pilot_samples, t3_pilot_samples, sample_stride, t1_batch_size, *extra_key)
             directory = Path(checkpoint) / f'source-{group}'
             journal = OpticalCheckpoint(directory / 'cursor.npz', key)
 
@@ -693,11 +694,12 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
         with journal.locked() if journal else nullcontext():
             progress = journal.load(array=material.restore_array) if journal else None
             if progress is None:
-                progress = dict(blocks=0, begin=0, stage_idx=0, batch_idx=0, complete_t2=0,
+                progress = dict(blocks=0, begin=0, w_start=0, w_end=None, batch_idx=0, complete_t2=0,
                                 resume=None, done=False)
                 if journal:
                     journal.save(progress)
-            progress.setdefault('stage_idx', 0)
+            progress.setdefault('w_start', 0)
+            progress.setdefault('w_end', None)
             progress.setdefault('batch_idx', 0)
             progress.setdefault('complete_t2', len(t2) if progress.get('done') else 0)
             for j in range(progress['blocks']):
@@ -709,16 +711,18 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                 if journal and not keep_prepared:
                     products.clear()
                     training.clear()
-                    for b in range(n_batches):
-                        p = directory / f'batch-{b}-cursor.npz'
+                    for p in directory.glob('batch-*-cursor*.npz*'):
                         p.unlink(missing_ok=True)
-                        Path(f'{p}.lock').unlink(missing_ok=True)
 
-            if progress['done']:
-                cleanup_prepared()
-                rep = dict(progress.get('report', {}), complete_t2=len(t2), stopped_early=False)
-                if collect_diag:
-                    diagnostics['sources'][group] = dict(rho_diag=diag_rho, rdm_t1_0=diag_rdm0, complete_t2=len(t2))
+            if progress['done'] or (stop_at_t2 is not None and progress['complete_t2'] >= stop_limit):
+                if progress['done']:
+                    cleanup_prepared()
+                done_n = int(progress['complete_t2'])
+                rep = dict(progress.get('report', {}), complete_t2=done_n, stopped_early=not progress['done'])
+                if _diag_ready(done_n):
+                    diagnostics['sources'][group] = dict(
+                        rho_diag=diag_rho[..., :done_n, :], rdm_t1_0=diag_rdm0[..., :done_n, :, :],
+                        complete_t2=done_n)
                 reports.append(rep)
                 return
 
@@ -748,24 +752,29 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
             if training and saved is None:
                 training.save(dict(guides=guides, detector_keys=detector_keys))
             prep.clear()
-            reader_bank.prepare_production(detector_keys)
+            stopped_early = bool(stop_check is not None and stop_check())
+            if not stopped_early:
+                reader_bank.prepare_production(detector_keys)
             reader_mode = ('gpu_resident' if reader_bank._gpu_resident
                            else ('host_cached' if len(reader_bank._store) == len(detector_keys) else 'disk_streamed'))
-            _notify('reader_bank.ready', mode=reader_mode,
-                    reader_gb=sum(reader_bank._sizes.values()) / 1e9)
+            if not stopped_early:
+                _notify('reader_bank.ready', mode=reader_mode,
+                        reader_gb=sum(reader_bank._sizes.values()) / 1e9)
             report = dict(guides['info'], model=material.fingerprint, targets=provenance(source),
                           basis=getattr(material, 'basis', None), pathways=list(active.values()),
                           reader_mode=reader_mode) if return_info or journal or on_progress else {}
             reports.append(report)
             batch_cursors = [None] * n_batches
-            stopped_early = False
             try:
-                start_stage = progress['stage_idx'] if staged else 0
-                for s_idx in range(start_stage, len(stage_ranges)):
-                    w0, w1 = stage_ranges[s_idx]
+                w_start = progress['w_start'] if staged else 0
+                w_end_resume = progress['w_end'] if staged else None
+                b_begin = (progress['batch_idx'] if staged
+                           else (batch_starts.index(progress['begin']) if progress['begin'] in batch_starts else 0))
+                while not stopped_early and (w_start < stop_limit if staged else True):
+                    w0 = w_start
+                    w1 = (w_end_resume or min(stop_limit, w0 + t2_stage_stride)) if staged else len(t2)
+                    w_end_resume = None
                     stage_t2 = t2[w0:w1]
-                    b_begin = (progress['batch_idx'] if (staged and s_idx == start_stage)
-                               else (batch_starts.index(progress['begin']) if (not staged and progress['begin'] in batch_starts) else 0))
                     for b_idx in range(b_begin, n_batches):
                         start = batch_starts[b_idx]
                         width = min(len(t1), t1_batch_size)
@@ -775,7 +784,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                         resume = progress['resume']
                         if staged and resume is None and w0 > 0:
                             if journal:
-                                resume = OpticalCheckpoint(directory / f'batch-{b_idx}-cursor.npz', key).load(
+                                resume = OpticalCheckpoint(directory / f'batch-{b_idx}-cursor-w{w0}.npz', key).load(
                                     array=material.restore_array)
                             else:
                                 resume = batch_cursors[b_idx]
@@ -809,7 +818,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                             population, ground, cur_inner = states
                             diag_step = (material.waiting_observables(
                                 population, cur_inner, batched=batched, width=len(delays),
-                                rdm_index=0 if start == 0 else None) if collect_diag else None)
+                                rdm_index=delays.index(0) if 0 in delays else None) if collect_diag else None)
                             if use_read_many:
                                 # Conjugate roots only (zero arm copies) and batch all kets per (j, sector) bank.
                                 requests = {}
@@ -866,7 +875,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                             index = wait_index[t]
                             stage_end_hit = (t == stage_t2[-1])
                             hit_stop_t2 = (not staged and n_batches == 1 and stop_at_t2 is not None
-                                           and t >= stop_at_t2 and not stage_end_hit)
+                                           and index + 1 == stop_limit and not stage_end_hit)
                             hit_stop_sig = (stop_check is not None and bool(stop_check()) and not (stage_end_hit and b_idx == n_batches - 1 and w1 == len(t2)))
                             if not journal:
                                 for (c, path), row in portion.items():
@@ -880,13 +889,12 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                                     batch_cursors[b_idx] = cursor
                                 if n_batches == 1 and ((index + 1) % checkpoint_stride == 0 or stage_end_hit or hit_stop_t2 or hit_stop_sig):
                                     progress['complete_t2'] = index + 1
-                                    _notify('production.step', stage=s_idx, n_stages=len(stage_ranges),
-                                            batch=b_idx, n_batches=n_batches, t2_fs=float(t * dt),
+                                    _notify('production.step', batch=b_idx, n_batches=n_batches, t2_fs=float(t * dt),
                                             complete_t2=index + 1, total_t2=len(t2))
                                     if on_stage is not None:
-                                        on_stage(index + 1, response,
-                                                 dict(rho_diag=diag_rho, rdm_t1_0=diag_rdm0) if collect_diag else None,
-                                                 index + 1 == len(t2))
+                                        diag_pub = (dict(rho_diag=diag_rho, rdm_t1_0=diag_rdm0)
+                                                    if _diag_ready(index + 1) else None)
+                                        on_stage(index + 1, response, diag_pub, index + 1 == len(t2))
                                 if hit_stop_t2 or hit_stop_sig:
                                     stopped_early = True
                                     break
@@ -909,14 +917,15 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                                 OpticalCheckpoint(directory / f'block-{progress["blocks"]}.npz', key).save(block)
                                 accumulate(block)
                                 if stage_end_hit and staged and w1 < len(t2):
-                                    OpticalCheckpoint(directory / f'batch-{b_idx}-cursor.npz', key).save(cursor)
+                                    OpticalCheckpoint(directory / f'batch-{b_idx}-cursor-w{w1}.npz', key).save(cursor)
                                 is_last_batch = (b_idx == n_batches - 1)
                                 new_complete = progress['complete_t2']
                                 if n_batches == 1:
                                     new_complete = max(new_complete, index + 1)
                                 elif stage_end_hit and is_last_batch:
                                     new_complete = max(new_complete, w1)
-                                next_stage = s_idx + 1 if (stage_end_hit and is_last_batch) else s_idx
+                                next_w_start = w1 if (staged and stage_end_hit and is_last_batch) else w0
+                                next_w_end = None if (not staged or (stage_end_hit and is_last_batch)) else w1
                                 next_batch = (0 if (stage_end_hit and is_last_batch)
                                               else (b_idx + 1 if stage_end_hit else b_idx))
                                 next_begin = (start + len(delays) if (not staged and stage_end_hit) else start)
@@ -924,7 +933,8 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                                 progress = dict(
                                     blocks=progress['blocks'] + 1,
                                     begin=next_begin,
-                                    stage_idx=next_stage,
+                                    w_start=next_w_start,
+                                    w_end=next_w_end,
                                     batch_idx=next_batch,
                                     complete_t2=new_complete,
                                     resume=None if stage_end_hit else cursor,
@@ -932,29 +942,36 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                                     report=report,
                                 )
                                 journal.save(progress)
+                                if stage_end_hit and staged and w0 > 0:
+                                    old_cur = directory / f'batch-{b_idx}-cursor-w{w0}.npz'
+                                    old_cur.unlink(missing_ok=True)
+                                    Path(f'{old_cur}.lock').unlink(missing_ok=True)
                                 _notify('production.block', block=progress['blocks'],
-                                        stage=s_idx, n_stages=len(stage_ranges),
                                         batch=b_idx, n_batches=n_batches, t2_fs=float(t * dt),
                                         complete_t2=new_complete, total_t2=len(t2), done=done_now)
                                 pending, ids, pending_rho, pending_rdm0 = {}, [], [], []
                                 if (n_batches == 1 or (stage_end_hit and is_last_batch)) and on_stage is not None:
-                                    on_stage(new_complete, response,
-                                             dict(rho_diag=diag_rho, rdm_t1_0=diag_rdm0) if collect_diag else None,
-                                             done_now)
+                                    diag_pub = (dict(rho_diag=diag_rho, rdm_t1_0=diag_rdm0)
+                                                if _diag_ready(new_complete) else None)
+                                    on_stage(new_complete, response, diag_pub, done_now)
                                 if hit_stop_t2 or hit_stop_sig:
                                     stopped_early = True
                                     break
                         if stopped_early:
                             break
+                    b_begin = 0
                     if stopped_early:
                         break
-                    if not journal and staged:
+                    if not staged:
+                        break
+                    w_start = w1
+                    if not journal:
                         progress['complete_t2'] = w1
                         if on_stage is not None:
-                            on_stage(w1, response,
-                                     dict(rho_diag=diag_rho, rdm_t1_0=diag_rdm0) if collect_diag else None,
-                                     w1 == len(t2))
-                    if staged and stop_at_t2 is not None and t2[w1 - 1] >= stop_at_t2 and w1 < len(t2):
+                            diag_pub = (dict(rho_diag=diag_rho, rdm_t1_0=diag_rdm0)
+                                        if _diag_ready(w1) else None)
+                            on_stage(w1, response, diag_pub, w1 == len(t2))
+                    if w_start >= stop_limit and w_start < len(t2):
                         stopped_early = True
                         break
             finally:
@@ -962,14 +979,12 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
             final_complete = len(t2) if (not journal and not stopped_early) else progress['complete_t2']
             report['complete_t2'] = int(final_complete)
             report['stopped_early'] = bool(stopped_early)
-            if collect_diag:
-                tr_drift = None
-                if final_complete > 0:
-                    tr_t = diag_rho[..., :final_complete, :].sum(axis=-1)
-                    tr0 = tr_t[..., :1]
-                    denom = np.maximum(np.abs(tr0), 1e-30)
-                    tr_drift = float(np.max(np.abs(tr_t - tr0) / denom))
-                    report['max_rel_trace_drift'] = tr_drift
+            if _diag_ready(final_complete):
+                tr_t = diag_rho[..., :final_complete, :].sum(axis=-1)
+                tr0 = tr_t[..., :1]
+                denom = np.maximum(np.abs(tr0), 1e-30)
+                tr_drift = float(np.max(np.abs(tr_t - tr0) / denom))
+                report['max_rel_trace_drift'] = tr_drift
                 diagnostics['sources'][group] = dict(
                     rho_diag=diag_rho[..., :final_complete, :],
                     rdm_t1_0=diag_rdm0[..., :final_complete, :, :],

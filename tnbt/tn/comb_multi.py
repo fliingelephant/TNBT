@@ -1011,14 +1011,8 @@ def prepare_propagator(hamiltonian, bath, step_fs, degree=6, basis='bargmann', *
 
 
 def _panel_width(lanes, *, batched=True, ensemble=False):
-    """Use CPU pairs, panel=1 for unbatched GPU ensembles, and zero-pad-waste GPU batches >= 4."""
-    if jax.default_backend() != 'gpu':
-        return 2
-    if ensemble and not batched:
-        return 1
-    if batched and lanes >= 4:
-        return lanes
-    return 4 * ((lanes + 3) // 4)
+    """Run exact lane count on GPU (zero pad-waste) and CPU pairs."""
+    return lanes if jax.default_backend() == 'gpu' else 2
 
 
 def stream_state(roots, arms, prep, n_steps, step_fs, *, save_steps, cursor_steps=(), arm_rank=16, back_rank=16,
@@ -1113,7 +1107,7 @@ def _stream_panel(roots, arms, prep, n_steps, step_fs, *, prepare, save_steps, c
 
     pullbacks = None
     weights = None
-    if n_steps and exact is not None and sector[0] == sector[1]:
+    if (n_steps or 0 in save_steps or 0 in cursor_steps) and exact is not None and sector[0] == sector[1]:
         # The adjoint transports the physical identity S⁻ᴴt. Its independent
         # arm-cut action can still involve the reference preparation Sv₀.
         covectors = ([a[:, 0, :, 0] for a in prep['boundaries'][1]] if adjoint else
@@ -1121,20 +1115,21 @@ def _stream_panel(roots, arms, prep, n_steps, step_fs, *, prepare, save_steps, c
         evaluate = mapped(_kernel(_arm_trace_row, True, (0, None)), (0, None))
         pullbacks = tuple(evaluate(a, t) for a, t in zip(arms, covectors))
         weights = jnp.asarray(_identity_weights(len(roots), sector[0]), dtype=pullbacks[0][0].real.dtype)
-    cuts = _identity_cuts([v for v, _ in pullbacks], weights) if pullbacks is not None else None
+    cuts = _identity_cuts([v for v, _ in pullbacks], weights) if (n_steps and pullbacks is not None) else None
 
     admit = partial(sector_sweep.canonicalize, storage=storage, arm_dims=physical if storage else None)
     state = mapped(admit, (0, 0))(ensure_sectors(roots), cuts)
     roots = None
     probes, prepared = prepare(state.shapes, state.blocks[0].dtype) if n_steps else (None, None)
     transfers = None
-    if backbone and resume is None:
+    fresh = resume is None
+    if backbone and fresh:
         overlap = mapped(_kernel(arm_ops.bundle_overlap, True, (None, 0)), (0, 0))
         transfers = tuple(overlap(b, a)[..., :site[0][1][1]]
                           for b, a, site in zip(bases, arms, state.shapes))
 
     start = 0
-    if resume is not None:
+    if not fresh:
         start, carry = resume
         roots, arms, pullbacks, transfers = jax.tree.map(jnp.asarray, carry)
         state = sector_sweep.Backbone.pack(roots)
@@ -1183,7 +1178,7 @@ def _stream_panel(roots, arms, prep, n_steps, step_fs, *, prepare, save_steps, c
     advance_bath = mapped(advance_arms, (0, 0, 0, 0, 0))
     center = len(state.blocks)-1 if start else 0
     spaces = geometry(arms) if geometry is not None else None
-    if not start and resume is None and (0 in save_steps or 0 in cursor_steps):
+    if fresh and (0 in save_steps or 0 in cursor_steps):
         roots = state.unpack()
         closed_state = (roots, arms) if 0 in save_steps else None
         yield 0, closed_state, (0, (roots, arms, pullbacks, transfers))

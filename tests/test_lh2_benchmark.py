@@ -501,7 +501,8 @@ def test_compare_exp_keil_energy_scaling_2000fs_kinetics_regions_and_prefix(tmp_
             zero = np.zeros((2, len(t2_axis), 2), complex)
             np.savez(rp, t1=[0., 2.], t2=t2_axis, t3=[0., 2.], w_ref=12000.,
                      R1=zero + amp, **{f'R{k}': zero for k in range(2, 7)},
-                     meta=json.dumps(dict(base_meta, mode='2des', polarization=pol, solver_settings={})))
+                     meta=json.dumps(dict(base_meta, mode='2des', polarization=pol,
+                                          solver_settings={'t1_batch_size': 31 if d == 0 else 16})))
             responses.append(rp)
 
     out_npz = tmp_path / 'keil_scores.npz'

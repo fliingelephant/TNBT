@@ -122,9 +122,10 @@ class FrenkelMaterial:
         h_max = max(max(a.shape[-2:]) for w in self.prep['mpo'] for a in w.values())
         itemsize = np.dtype(self.dtype).itemsize
         # Backbone.pack pads every site and charge edge densely to (width, max_arm, width).
+        # Each electronic leg environment has shape (4, n_charges, width, h_max, width).
         site_bytes = n_edges * width * max_arm * width * itemsize
         packed = n_sites * site_bytes
-        envs = 2 * n_sites * n_legs * n_charges * h_max * width * width * itemsize
+        envs = 4 * 2 * n_sites * n_legs * n_charges * h_max * width * width * itemsize
         krylov = self.options['krylov_dim'] * site_bytes
         cbe = 0
         if self.options['k_exp'] and n_legs:
@@ -325,8 +326,7 @@ class FrenkelMaterial:
             return None
         rho_diag = self._draws(
             lambda r, p: comb.site_populations_from_pulled(r, p, batched=batched), roots, pulled)
-        if batched and width is not None:
-            rho_diag = rho_diag[..., :width, :]
+        rho_diag = rho_diag[..., :width, :] if batched else rho_diag[..., None, :]
         rdm0 = None
         if rdm_index is not None:
             if batched:

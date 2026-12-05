@@ -195,7 +195,7 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                     {
                         k: v
                         for k, v in meta['solver_settings'].items()
-                        if k not in ('t1_save', 't2_save', 't3_save', 't2_guide')
+                        if k not in ('t1_save', 't2_save', 't3_save', 't2_guide', 't1_batch_size')
                     },
                     meta.get('guide_wait_fs'),
                     meta['dt'],

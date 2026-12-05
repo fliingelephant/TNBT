@@ -71,6 +71,7 @@ def compare(reference, trial, *, pulse='taper', origin='absolute', delays=None):
             ),
             maps={},
             kinetic_fit_100_to_6000_fs=False,
+            kinetic_fit_100_to_2000_fs=False,
         )
         features = {}
         for pol in sorted(pols):
@@ -160,16 +161,24 @@ def compare(reference, trial, *, pulse='taper', origin='absolute', delays=None):
         ):
             raise ValueError('A requested delay has no common acquisition in the selected runs.')
         fit_times = ref[labels[0] + '_MA_waiting_fs']
-        fit_times = fit_times[(fit_times >= 100) & (fit_times <= 6000)]
-        if (
-            all(s['complete_100_to_6000_fs_MA_series'] for s in stats)
-            and np.isin(fit_times, report['maps']['MA']['waiting_fs']).all()
+        for horizon, comp_key, tau_key, flag_key, pair_key, rel_key, pass_key in (
+            (6000, 'complete_100_to_6000_fs_MA_series', 'prediction_crosspeak_tau_ps',
+             'kinetic_fit_100_to_6000_fs', 'MA_tau_ps_reference_trial',
+             'MA_tau_relative_change', 'MA_tau_within_3_percent'),
+            (2000, 'complete_100_to_2000_fs_MA_series', 'prediction_crosspeak_tau_2000fs_ps',
+             'kinetic_fit_100_to_2000_fs', 'MA_tau_2000fs_ps_reference_trial',
+             'MA_tau_2000fs_relative_change', 'MA_tau_2000fs_within_3_percent'),
         ):
-            tau = [s['prediction_crosspeak_tau_ps'] for s in stats]
-            report['kinetic_fit_100_to_6000_fs'] = True
-            report['MA_tau_ps_reference_trial'] = tau
-            report['MA_tau_relative_change'] = abs(tau[1] / tau[0] - 1)
-            report['MA_tau_within_3_percent'] = report['MA_tau_relative_change'] <= 0.03
+            sub_t = fit_times[(fit_times >= 100) & (fit_times <= horizon)]
+            if (
+                all(s.get(comp_key) for s in stats)
+                and np.isin(sub_t, report['maps']['MA']['waiting_fs']).all()
+            ):
+                tau = [s[tau_key] for s in stats]
+                report[flag_key] = True
+                report[pair_key] = tau
+                report[rel_key] = abs(tau[1] / tau[0] - 1)
+                report[pass_key] = report[rel_key] <= 0.03
         if 'AP' in features:
             t, i, j = np.intersect1d(features['AP'][0], features['CP'][0], return_indices=True)
             gain = 1.0
@@ -212,6 +221,8 @@ def compare(reference, trial, *, pulse='taper', origin='absolute', delays=None):
         )
         if report['kinetic_fit_100_to_6000_fs']:
             gates.append(report['MA_tau_within_3_percent'])
+        if report['kinetic_fit_100_to_2000_fs']:
+            gates.append(report['MA_tau_2000fs_within_3_percent'])
         if 'AP_CP_anisotropy' in report:
             gates.append(report['AP_CP_anisotropy']['within_002'])
         report['all_evaluated_gates_within_tolerance'] = (

@@ -451,16 +451,19 @@ def test_antithetic_score_uses_independent_blocks_and_pairs(tmp_path, monkeypatc
 
 def test_compare_exp_keil_energy_scaling_2000fs_kinetics_regions_and_prefix(tmp_path, monkeypatch):
     """Verify Keil AP/CP pulse-energy scaling, 2000 fs kinetics, regional correlations, -1000 fs guard, and mixed prefix."""
-    from benchmarks.lh2_2des import compare_exp as scoring
+    from benchmarks.lh2_2des import compare_exp as scoring, convergence
 
     w = np.array([11370., 11460., 11495., 11595., 11695., 11750., 11900., 12369., 12469., 12569.])
-    t_exp = np.array([-1000., 20., 100., 500., 1000., 2000.])
+    t_exp = np.array([-1000., 20., 100., 500., 1000., 2000., 2100.])
     base_2d = np.outer(np.linspace(0.4, 1.0, len(w)), np.linspace(0.5, 1.0, len(w)))
-    # Synthetic MA map with single-exponential cross-peak rise (tau = 0.85 ps) on [100..2000] fs.
-    ma_stack = np.stack([
-        base_2d * (0.01 if t < 0 else (1.0 if t == 20 else 0.2 + 0.8 * (1.0 - np.exp(-t / 850.0))))
+    bg_2d = 0.05 * base_2d
+    # Physical background-free MA signal with single-exponential cross-peak rise (tau = 0.85 ps) on [100..2000] fs.
+    phys_ma = np.stack([
+        np.zeros_like(base_2d) if t < 0 else base_2d * (1.0 if t == 20 else 0.2 + 0.8 * (1.0 - np.exp(-t / 850.0)))
         for t in t_exp
     ], axis=1)
+    # Raw experimental maps carry a constant pre-overlap (-1000 fs) background that must be subtracted per pixel.
+    ma_stack = phys_ma + bg_2d[:, None, :]
     # Experimental AP/CP recorded at 0.6 nJ vs MA at 0.9 nJ -> raw AP/CP must be scaled by (0.9/0.6)^2 = 2.25.
     ap_raw = ma_stack / 2.25
     cp_raw = (0.5 * ma_stack) / 2.25
@@ -476,14 +479,14 @@ def test_compare_exp_keil_energy_scaling_2000fs_kinetics_regions_and_prefix(tmp_
 
     monkeypatch.setattr(scoring.models, 'load_lh2_exp_2des', fake_exp)
     monkeypatch.setattr(scoring.instrument, 'linear_origin', lambda *a, **k: dict(
-        measured_B800_cm=12469., predicted_B850_height=2.0,
+        measured_B800_cm=12469., measured_B850_cm=11655., predicted_B850_cm=11865., predicted_B850_height=2.0,
         b850_search_band_cm=[11200., 12100.], b850_pixel_cm=10., delta_cm=0.0))
 
-    # Return theory maps equal to the energy-scaled experimental maps (so AP/CP RMSE must hit ~0 only when ch_scale=2.25).
+    # Return background-free theory maps: RMSE hits 0 only when -1000 fs background is subtracted and ch_scale=2.25.
     def fake_material_spectrum(t1, t2, t3, rs, frame, w1, target, w3, **kw):
         amp = next(rs)[0, 0, 0].real
         idx = np.searchsorted(t_exp, target)
-        return amp * ma_stack[:, idx, :]
+        return amp * phys_ma[:, idx, :]
 
     monkeypatch.setattr(scoring.instrument, 'material_spectrum', fake_material_spectrum)
 
@@ -508,9 +511,12 @@ def test_compare_exp_keil_energy_scaling_2000fs_kinetics_regions_and_prefix(tmp_
     out_npz = tmp_path / 'keil_scores.npz'
     rep = scoring.compare(
         responses=responses, linear=linear, raw=None, out=out_npz,
-        delays=[20., 100., 500., 1000., 2000.], tails=['impulsive'], origins=['absolute'],
-        resolution=[0., 0.], linear_fwhm=0., band=None, material_wait_end=2100.,
+        delays=None, tails=['impulsive'], origins=['absolute', 'calibrated_b850'],
+        resolution=[0., 0.], linear_fwhm=0., band=None, material_wait_end=2100., score_wait_end=2000.,
     )
+    assert rep['exp_background_subtracted'] == {'AP': True, 'CP': True, 'MA': True}
+    assert rep['score_wait_end_fs'] == 2000.0
+    assert rep['optical_origin_cm']['calibrated_b850'] == pytest.approx(-210.0)
     sc = rep['metrics']['absolute_impulsive']
     assert sc['exp_channel_energy_scale'] == {'MA': 1.0, 'AP': pytest.approx(2.25), 'CP': pytest.approx(2.25)}
     assert sc['complete_100_to_2000_fs_MA_series'] is True
@@ -524,7 +530,20 @@ def test_compare_exp_keil_energy_scaling_2000fs_kinetics_regions_and_prefix(tmp_
         assert 'B800_to_B850_crosspeak' in sc['maps'][pol]['regions']
         assert sc['maps'][pol]['exp_pre_overlap_map_rms'] > 0
     with np.load(out_npz) as z:
+        # 2100 fs guard delay must be excluded by score_wait_end=2000.
+        assert np.array_equal(z['absolute_impulsive_MA_waiting_fs'], [20., 100., 500., 1000., 2000.])
         assert len(z['absolute_impulsive_MA_correlation_by_delay']) == 5
+
+    # convergence.compare_scores must gate the 100-2000 fs lifetime (catching a 2x tau mismatch).
+    bad_tau_npz = tmp_path / 'bad_tau.npz'
+    with np.load(out_npz) as z:
+        bad_meta = json.loads(str(z['meta']))
+        bad_meta['metrics']['absolute_impulsive']['prediction_crosspeak_tau_2000fs_ps'] = 1.70
+        np.savez(bad_tau_npz, **{k: z[k] for k in z.files if k != 'meta'}, meta=json.dumps(bad_meta))
+    conv_rep = convergence.compare(out_npz, bad_tau_npz, pulse='impulsive', origin='absolute')
+    assert conv_rep['kinetic_fit_100_to_2000_fs'] is True
+    assert conv_rep['MA_tau_2000fs_within_3_percent'] is False
+    assert conv_rep['all_evaluated_gates_within_tolerance'] is False
 
     # Omitting negative-delay (-1000 fs) maps when scoring AP+CP must raise explicitly.
     monkeypatch.setattr(scoring.models, 'load_lh2_exp_2des', lambda t, pol, zip_path=None: dict(

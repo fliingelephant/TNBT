@@ -148,7 +148,8 @@ def ordered_responses(tiles, shape, pathways=(('R1', 'R2', 'R3'), ('R4', 'R5', '
 
 
 def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, linear_fwhm, band,
-            origin_from=None, separate_esa=False, coherence_window=None, material_wait_end=None):
+            origin_from=None, separate_esa=False, coherence_window=None, material_wait_end=None,
+            score_wait_end=None):
     sets = defaultdict(dict)
     grid = linear_times = None
     zero = {}
@@ -276,7 +277,7 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
             linear_times, linear_mean, frame, temperature, fwhm_cm=linear_fwhm, band=band,
             require_b800='calibrated' in origins)
     else:
-        if 'calibrated' in origins:
+        if 'calibrated' in origins or 'calibrated_b850' in origins:
             raise ValueError('Calibrated spectra require independent matched linear trajectories.')
         blue = (native >= 12050.) & (native <= 12850.)
         calibration = dict(measured_B800_cm=float(native[blue][np.argmax(absorption[blue])]),
@@ -284,6 +285,10 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
     offsets = {'absolute': 0.0}
     if 'calibrated' in origins:
         offsets['calibrated'] = calibration['delta_cm']
+    if 'calibrated_b850' in origins:
+        if calibration.get('predicted_B850_cm') is None or calibration.get('measured_B850_cm') is None:
+            raise ValueError('The independent linear B850 calibration is unresolved.')
+        offsets['calibrated_b850'] = float(calibration['measured_B850_cm'] - calibration['predicted_B850_cm'])
     if 'fixed' in origins:
         if origin_from is None:
             raise ValueError('A fixed origin requires the score file with the reference linear calibration.')
@@ -318,8 +323,9 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
     if min(len(t1), len(t3)) < 2:
         raise ValueError('Scoring requires at least two pump and detection samples.')
     selected = {}
+    max_score_t2 = min(t2[-1], 6000.0) if score_wait_end is None else min(t2[-1], float(score_wait_end), 6000.0)
     for pol, rec in exp.items():
-        available = rec['t2'][(rec['t2'] >= 0) & (rec['t2'] <= min(t2[-1], 6000))]
+        available = rec['t2'][(rec['t2'] >= 0) & (rec['t2'] <= max_score_t2)]
         selected[pol] = available if delays is None else np.intersect1d(delays, available)
         if not len(selected[pol]):
             raise ValueError(f'No exact common {pol} delays.')
@@ -329,6 +335,18 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
         raise ValueError(
             'An explicitly requested delay has no measured counterpart inside the material trajectory.'
         )
+    # Subtract per-pixel pre-overlap (-1000 fs) experimental background from positive-delay maps
+    # while keeping raw pre-overlap maps intact for noise RMS and denominator thresholds.
+    exp_bg = {}
+    exp_sub = {}
+    for pol, rec in exp.items():
+        neg_mask = rec['t2'] <= -100
+        if np.any(neg_mask):
+            bg = np.mean(rec['s_real'][:, neg_mask, :], axis=1, keepdims=True)
+            exp_bg[pol] = bg
+            exp_sub[pol] = rec['s_real'] - bg
+        else:
+            exp_sub[pol] = rec['s_real']
     report = dict(
         temperature_K=temperature,
         calibration=calibration,
@@ -344,6 +362,8 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
         ordered_pulse_model=True,
         separate_signed_ESA=separate_esa,
         material_last_wait_fs=float(t2[-1]),
+        score_wait_end_fs=float(max_score_t2),
+        exp_background_subtracted={pol: pol in exp_bg for pol in pols},
         coherence_windows_fs=[float(t1[-1]), float(t3[-1])],
         saved_coherence_spacing_fs=[float(t1[1]), float(t3[1])],
         propagation_dt_fs=settings['2des'][2],
@@ -364,7 +384,7 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
     b850 = 11595 if temperature == 293 else 11448
     red, blue, se, esa = (11460, 11750, 11370, 11900) if temperature == 293 else (11340, 11590, 11350, 11750)
     pairs = [(red, se), (red, esa), (blue, se), (blue, esa)]
-    exp_scale = float(exp['MA']['s_real'][:, np.flatnonzero(exp['MA']['t2'] == 20)[0], :].max())
+    exp_scale = float(exp_sub['MA'][:, np.flatnonzero(exp['MA']['t2'] == 20)[0], :].max())
     e_ma = _folder_pulse_energy_nj(exp['MA'].get('folder'))
     ch_scale = {}
     for pol in pols:
@@ -449,7 +469,7 @@ def compare(*, responses, linear, raw, out, delays, tails, origins, resolution, 
                     target,
                 )
                 idx = np.ix_(np.isin(rec['w1'], w1), np.isin(rec['t2'], target), np.isin(rec['w3'], w3))
-                measured = rec['s_real'][idx]
+                measured = exp_sub[pol][idx]
                 total, weighted_mean, m2, mass = 0., 0., 0., 0
                 esa_total = 0.
                 for g_idx, group in enumerate(group_list):
@@ -655,12 +675,14 @@ def main():
     p.add_argument('--delays', help='Optional exact experimental delays (comma-separated fs).')
     p.add_argument('--pulse', nargs='+', choices=['taper', 'hard', 'impulsive'], default=['taper', 'hard'])
     p.add_argument(
-        '--origins', nargs='+', choices=['absolute', 'calibrated', 'fixed'], default=['absolute', 'calibrated']
+        '--origins', nargs='+', choices=['absolute', 'calibrated', 'calibrated_b850', 'fixed'],
+        default=['absolute', 'calibrated']
     )
     p.add_argument('--origin-from', type=Path, help='Use the linear calibration from this score file for the fixed origin.')
     p.add_argument('--separate-esa', action='store_true', help='Also transform the signed R3 and R6 pathways by themselves.')
     p.add_argument('--coherence-window', type=float, help='Analyze an exact t1 and t3 prefix of the completed material in fs.')
     p.add_argument('--material-wait-end', type=float, help='Analyze a waiting prefix ending at this exact material delay in fs.')
+    p.add_argument('--score-wait-end', type=float, help='Maximum experimental waiting delay to score in fs (independent of material guard).')
     p.add_argument('--resolution', type=float, nargs=2, default=[33.0, 55.0], metavar=('PUMP', 'PROBE'))
     p.add_argument(
         '--linear-fwhm', type=float, default=0.0, help='Additional 1D instrumental Gaussian FWHM, cm⁻¹.'
@@ -691,6 +713,7 @@ def main():
         separate_esa=a.separate_esa,
         coherence_window=a.coherence_window,
         material_wait_end=a.material_wait_end,
+        score_wait_end=a.score_wait_end,
     )
     print(json.dumps(report, indent=2))
 

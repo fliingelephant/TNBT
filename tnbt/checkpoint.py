@@ -195,14 +195,15 @@ class OpticalPreparation:
             return frames
 
         boundaries = set(range(self.stride, end, self.stride)) | {end}
-        cursor = progress['resume'] if progress else None
+        resume = progress.pop('resume', None) if progress else None
         pending = {}
         if getattr(self.material, 'supports_cursor_steps', False):
-            trajectory = self.material.stream(seed, sorted(requested), ranks, resume=cursor,
+            trajectory = self.material.stream(seed, sorted(requested), ranks, resume=resume,
                                               cursor_steps=sorted(boundaries - requested), **options)
         else:
             trajectory = self.material.stream(seed, sorted(requested | boundaries), ranks,
-                                              resume=cursor, **options)
+                                              resume=resume, **options)
+        del resume
         for t, state, cursor in trajectory:
             if t in requested:
                 saved = _host(state) if stage_host else state
@@ -213,6 +214,7 @@ class OpticalPreparation:
                     blocks += 1
                     pending.clear()
                 head.save(dict(blocks=blocks, done=t == end, resume=None if t == end else cursor))
+            state = cursor = None
         return frames
 
     def clear(self, name=None):

@@ -118,13 +118,25 @@ def _default_host_reader_budget_bytes(cached_bytes=0):
 
 def _budget_bytes(env_name, default_gb, explicit=None):
     if explicit is not None:
-        return max(1, int(explicit))
+        return max(0, int(explicit))
     raw = os.environ.get(env_name)
     if raw:
-        return max(1, int(float(raw) * 1e9))
+        return max(0, int(float(raw) * 1e9))
     if callable(default_gb):
         return max(0, int(default_gb()))
-    return max(1, int(default_gb * 1e9))
+    return max(0, int(default_gb * 1e9))
+
+
+def _default_gpu_reader_budget_bytes(reserve_bytes=0):
+    """Max GPU VRAM for resident detector banks after reserving waiting workspace and allocator headroom."""
+    try:
+        stats = jax.devices()[0].memory_stats() or {}
+        limit = int(stats.get('bytes_limit', 0))
+        if limit > 0:
+            return max(0, int(0.85 * limit) - int(reserve_bytes))
+    except Exception:
+        pass
+    return max(0, 32 * _GIB - int(reserve_bytes))
 
 
 def tree_nbytes(tree):
@@ -182,7 +194,9 @@ class ReaderBank:
         self.material = material
         self.on_gpu = on_gpu
         self.ensemble_ndim = len(getattr(material, 'ensemble_shape', ()))
-        self.resident_budget = _budget_bytes('TNBT_GPU_READER_BUDGET_GB', 32.0, resident_budget_bytes)
+        self._explicit_resident_budget = resident_budget_bytes
+        self.resident_budget = _budget_bytes(
+            'TNBT_GPU_READER_BUDGET_GB', _default_gpu_reader_budget_bytes, resident_budget_bytes)
         self.tile_budget = _budget_bytes('TNBT_GPU_READER_TILE_GB', 12.0, tile_budget_bytes)
         self._explicit_host_budget = host_budget_bytes
         self.host_budget = _budget_bytes('TNBT_HOST_READER_BUDGET_GB', _default_host_reader_budget_bytes, host_budget_bytes)
@@ -223,7 +237,7 @@ class ReaderBank:
         else:
             self._store[key] = value
 
-    def prepare_production(self, keys):
+    def prepare_production(self, keys, *, reserve_bytes=0):
         """Choose GPU residency, host caching, or bounded disk streaming before waiting."""
         keys = list(keys)
         if not keys:
@@ -241,6 +255,9 @@ class ReaderBank:
 
         # Reclaim freed host-staged pilot heaps before measuring remaining RAM headroom.
         release_host_memory()
+        self.resident_budget = _budget_bytes(
+            'TNBT_GPU_READER_BUDGET_GB', lambda: _default_gpu_reader_budget_bytes(reserve_bytes),
+            self._explicit_resident_budget)
         already_cached = 0 if self._gpu_resident else sum(self._sizes[k] for k in keys if k in self._store)
         self.host_budget = _budget_bytes(
             'TNBT_HOST_READER_BUDGET_GB', lambda: _default_host_reader_budget_bytes(already_cached),
@@ -290,8 +307,8 @@ class ReaderBank:
             }
 
         if self._gpu_resident:
-            # Bank stays resident; outer stream_measurements syncs all results once per t2 step.
-            return eval_kets(self._store[key])
+            # Sync each bank to host so multiple (readout, sector) contractions cannot pile up on device.
+            return jax.device_get(eval_kets(self._store[key]))
 
         reader = self._store.get(key)
         ephemeral = reader is None
@@ -335,7 +352,7 @@ class ReaderBank:
             }
 
         if self._gpu_resident:
-            return eval_kets(self._store[key])
+            return jax.device_get(eval_kets(self._store[key]))
 
         reader = self._store.get(key)
         ephemeral = reader is None

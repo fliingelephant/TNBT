@@ -86,7 +86,10 @@ def stream_measurements(trajectory, observe):
     continuing the trajectory, so outstanding device work cannot retain states.
     """
     for step, state, cursor in trajectory:
-        yield step, jax.device_get(observe(step, state)), cursor
+        measured = jax.device_get(observe(step, state))
+        state = None
+        yield step, measured, cursor
+        measured = cursor = None
 
 
 def linear_response(material, dipole, n_steps, *, arm_rank=16, back_rank=16, observability='full',
@@ -138,12 +141,12 @@ def linear_response(material, dipole, n_steps, *, arm_rank=16, back_rank=16, obs
             work.clear()
             info = future['info']
             corr = np.empty(material.ensemble_shape + (n_steps+1,), dtype=material.dtype)
-            resume = None
-            if progress and progress['resume'] is not None:
+            resume = progress.pop('resume', None) if progress else None
+            if resume is not None:
                 previous = np.asarray(progress['corr'])
                 corr[..., :previous.shape[-1]] = previous
-                resume = progress['resume']
             trajectory = material.stream(source, range(n_steps+1), ranks, guide=future.get('factor'), resume=resume)
+            del resume
             for t, value, cursor in stream_measurements(trajectory, lambda t, state: material.inner(detector, state)):
                 if not np.isfinite(value).all():
                     raise FloatingPointError(f'Nonfinite linear absorption response at {t*material.step_fs:g} fs.')
@@ -151,6 +154,7 @@ def linear_response(material, dipole, n_steps, *, arm_rank=16, back_rank=16, obs
                 if journal and (t == n_steps or (t+1) % checkpoint_stride == 0):
                     journal.save(dict(corr=corr[..., :t+1], done=t == n_steps, info=info,
                                       resume=None if t == n_steps else cursor))
+                cursor = None
         fitted.clear()
     times = np.arange(n_steps+1, dtype=corr.real.dtype)*material.step_fs
     result = times, corr, material.frame
@@ -694,10 +698,9 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
         with journal.locked() if journal else nullcontext():
             progress = journal.load(array=material.restore_array) if journal else None
             if progress is None:
-                progress = dict(blocks=0, begin=0, w_start=0, w_end=None, batch_idx=0, complete_t2=0,
-                                resume=None, done=False)
+                progress = dict(blocks=0, begin=0, w_start=0, w_end=None, batch_idx=0, complete_t2=0, done=False)
                 if journal:
-                    journal.save(progress)
+                    journal.save(dict(progress, resume=None))
             progress.setdefault('w_start', 0)
             progress.setdefault('w_end', None)
             progress.setdefault('batch_idx', 0)
@@ -754,7 +757,26 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
             prep.clear()
             stopped_early = bool(stop_check is not None and stop_check())
             if not stopped_early:
-                reader_bank.prepare_production(detector_keys)
+                wait_reserve = 0
+                if on_gpu:
+                    wait_width = min(len(t1), t1_batch_size)
+                    ws_sizer = getattr(material, 'pilot_workspace_bytes', None)
+                    st_sizer = getattr(material, 'state_bytes', None)
+                    if ws_sizer is not None:
+                        sample_t1 = pump[t1[-1]]
+                        if families[0]:
+                            p0 = families[0][0]
+                            pop_sample = material.apply(
+                                material.dagger(sample_t1) if p0.pump == BRA_UP else sample_t1, p0.wait, second)
+                            wait_reserve += wait_width * ws_sizer(pop_sample, ranks[1, 1])
+                            del pop_sample
+                        if families[1] and st_sizer is not None:
+                            p1 = families[1][0]
+                            gnd_sample = material.apply(
+                                material.dagger(sample_t1) if p1.pump == BRA_UP else sample_t1, p1.wait, second)
+                            wait_reserve += 2 * wait_width * st_sizer(gnd_sample, (ranks[1, 0][0], 1))
+                            del gnd_sample
+                reader_bank.prepare_production(detector_keys, reserve_bytes=wait_reserve)
             reader_mode = ('gpu_resident' if reader_bank._gpu_resident
                            else ('host_cached' if len(reader_bank._store) == len(detector_keys) else 'disk_streamed'))
             if not stopped_early:
@@ -781,13 +803,16 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                         delays = t1[start:start+width]
                         seeds = [pump[t] for t in delays+[delays[-1]]*(width-len(delays))]
                         batched = width > 1
-                        resume = progress['resume']
+                        resume = progress.pop('resume', None)
                         if staged and resume is None and w0 > 0:
                             if journal:
                                 resume = OpticalCheckpoint(directory / f'batch-{b_idx}-cursor-w{w0}.npz', key).load(
                                     array=material.restore_array)
                             else:
                                 resume = batch_cursors[b_idx]
+                        resume_step = None if resume is None else resume[0]
+                        resume_pop = None if resume is None else resume[1]
+                        resume = None
                         incoming = {}
                         for paths in families:
                             if paths:
@@ -797,19 +822,23 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                                 incoming[p.ground_wait] = material.pack(states) if batched else states[0]
 
                         def waiting_states():
+                            nonlocal resume_pop
                             ground_seed = incoming.pop(True, None)
                             if False in incoming:
                                 pop_seed = incoming.pop(False)
+                                pop_resume, resume_pop = resume_pop, None
                                 steps = material.stream(pop_seed, stage_t2, ranks[1, 1], guide=guides.get('wait'),
-                                                        batched=batched, resume=None if resume is None else resume[1])
-                                del pop_seed
+                                                        batched=batched, resume=pop_resume)
+                                del pop_seed, pop_resume
                             else:
-                                steps = ((t, None, None) for t in stage_t2 if resume is None or t > resume[0])
+                                resume_pop = None
+                                steps = ((t, None, None) for t in stage_t2 if resume_step is None or t > resume_step)
                             for t, population, cursor in steps:
                                 # Evaluate the free propagator at the physical delay. Chaining observed
                                 # gaps would make rounding depend on the save grid.
                                 ground = material.ground(ground_seed, t) if t and ground_seed is not None else ground_seed
                                 yield t, (population, ground, cursor), (t, cursor)
+                                population = ground = cursor = None
 
                         use_read_many = hasattr(material, 'read_many') and hasattr(material, 'dagger_roots')
 
@@ -897,7 +926,9 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                                         on_stage(index + 1, response, diag_pub, index + 1 == len(t2))
                                 if hit_stop_t2 or hit_stop_sig:
                                     stopped_early = True
+                                    cursor = None
                                     break
+                                cursor = None
                                 continue
                             ids.append(index)
                             for k, val in portion.items():
@@ -937,11 +968,11 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                                     w_end=next_w_end,
                                     batch_idx=next_batch,
                                     complete_t2=new_complete,
-                                    resume=None if stage_end_hit else cursor,
                                     done=done_now,
                                     report=report,
                                 )
-                                journal.save(progress)
+                                journal.save(dict(progress, resume=None if stage_end_hit else cursor))
+                                cursor = None
                                 if stage_end_hit and staged and w0 > 0:
                                     old_cur = directory / f'batch-{b_idx}-cursor-w{w0}.npz'
                                     old_cur.unlink(missing_ok=True)
@@ -957,6 +988,7 @@ def response_2des(material, sources, channels, n1, n2, n3, *, arm_rank=16, back_
                                 if hit_stop_t2 or hit_stop_sig:
                                     stopped_early = True
                                     break
+                            cursor = None
                         if stopped_early:
                             break
                     b_begin = 0

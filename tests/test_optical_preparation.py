@@ -761,3 +761,52 @@ def test_runtime_ffi_flop_pricing_and_jit_timing():
     assert cold['flops_estimate'] == warm['flops_estimate'] >= 2 * 8 * 8 * 8
     assert warm['jit_compile_s'] == 0.0
     assert cold['compute_wall_s'] <= cold['wall_s'] + 1e-9
+
+
+def test_reader_bank_reserves_waiting_headroom_and_stream_releases_states(tmp_path, monkeypatch):
+    """ReaderBank subtracts waiting reserve_bytes from GPU headroom and stream_measurements drops states."""
+    import gc, weakref
+    from tnbt import optical_memory
+    from tnbt.optical import stream_measurements
+
+    class _FakeDev:
+        def memory_stats(self):
+            return {'bytes_limit': 10_000}
+
+    monkeypatch.setattr(optical_memory.jax, 'devices', lambda: [_FakeDev()])
+    monkeypatch.delenv('TNBT_GPU_READER_BUDGET_GB', raising=False)
+    mat = ScalarMaterial()
+    products = OpticalPreparation(tmp_path / 'prepared', 'k', mat, 4)
+    bank_data = np.ones((125,), dtype=np.complex128)  # 2000 bytes
+    bank = optical_memory.ReaderBank(products, mat, on_gpu=True, host_budget_bytes=10**9)
+    bank.put((0, 0), bank_data)
+    # 0.85 * 10000 - 5000 = 3500 >= 2000 -> gpu_resident; 0.85 * 10000 - 7000 = 1500 < 2000 -> host_cached.
+    bank.prepare_production([(0, 0)], reserve_bytes=5000)
+    assert bank._gpu_resident is True
+    got = bank.read((0, 0), [('R1', np.ones((1,), dtype=np.complex128))], batched=False, width=1)
+    assert isinstance(got['R1'], np.ndarray)
+    bank.release()
+    bank.put((0, 0), bank_data)
+    bank.prepare_production([(0, 0)], reserve_bytes=7000)
+    assert bank._gpu_resident is False
+
+    # stream_measurements must release previous step's state & cursor before advancing trajectory.
+    class _Token:
+        pass
+
+    refs = []
+
+    def gen():
+        for step in range(3):
+            if refs:
+                gc.collect()
+                assert all(r() is None for r in refs), f'stale state/cursor retained at step {step}'
+            st, cur = _Token(), _Token()
+            refs[:] = [weakref.ref(st), weakref.ref(cur)]
+            yield step, st, cur
+            st = cur = None
+
+    for step, val, cur in stream_measurements(gen(), lambda s, st: np.array([s])):
+        assert int(val[0]) == step
+        cur = None
+

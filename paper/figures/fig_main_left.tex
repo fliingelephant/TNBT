@@ -1,0 +1,278 @@
+% Figure 1, left column (panels a, b): 94 mm x 115 mm.
+% Build: make -C paper figures/fig_main_left.pdf   (standalone; needs only TeX Live)
+% Helvetica with STIX sans math, as in the matplotlib panels c and d.
+% Oblique projection: depth recedes at 28 degrees. Everything is opaque and drawn back to front.
+% The spectrum in b is illustrative. Replace the \modes list to plot a measured one.
+\documentclass[border=0pt]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage[scaled=0.92]{helvet}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{amsmath,amssymb}
+\usepackage[scaled=0.92]{newtxsf}
+\usepackage{tikz}
+\usetikzlibrary{calc,arrows.meta}
+
+% ---- semantic palette: A/B gradient (top/bottom), T top face, S side face, K stroke ----
+\definecolor{bwA}{HTML}{8CB4EB}\definecolor{bwB}{HTML}{5583C9}   % sapphire: backward pass, Q, TNBT
+\definecolor{bwT}{HTML}{BCD3F5}\definecolor{bwS}{HTML}{4470B6}\definecolor{bwK}{HTML}{1D4E89}
+\definecolor{fwA}{HTML}{EA8C6B}\definecolor{fwB}{HTML}{C95B3C}   % terracotta: forward pass, M, SVD
+\definecolor{fwT}{HTML}{F5BBA6}\definecolor{fwS}{HTML}{B04C30}\definecolor{fwK}{HTML}{93391F}
+\definecolor{auA}{HTML}{F7D47C}\definecolor{auB}{HTML}{DBA032}   % amber: 2-design observable
+\definecolor{auT}{HTML}{FCE9B4}\definecolor{auS}{HTML}{BE881E}\definecolor{auK}{HTML}{8F6510}
+\definecolor{agA}{HTML}{E7ECF2}\definecolor{agB}{HTML}{C2CCD8}   % silver: trace caps, pinned m0
+\definecolor{agT}{HTML}{F5F7FA}\definecolor{agS}{HTML}{A9B4C2}\definecolor{agK}{HTML}{1E242B}
+\definecolor{slA}{HTML}{B4BFCC}\definecolor{slB}{HTML}{8793A3}   % slate: system sites of neutral networks
+\definecolor{slS}{HTML}{6F7B8B}\definecolor{slK}{HTML}{1E242B}
+\definecolor{drA}{HTML}{E3E7EC}\definecolor{drB}{HTML}{CDD3DB}   % discarded modes
+\definecolor{ink}{HTML}{1E242B}      % text
+\definecolor{wire}{HTML}{2B323B}     % contracted indices
+\definecolor{mute}{HTML}{5E6875}     % secondary text
+\definecolor{cutc}{HTML}{C1121F}     % the cut
+\definecolor{washB}{HTML}{F2F6FC}\definecolor{washF}{HTML}{FDF3EF}
+\definecolor{plateA}{HTML}{FCFDFE}\definecolor{plateB}{HTML}{EDF0F4}\definecolor{plateS}{HTML}{C9D0DA}
+\definecolor{bwtext}{HTML}{1D4E89}\definecolor{fwtext}{HTML}{BF4F2E}\definecolor{autext}{HTML}{8A5E08}
+
+% ---- projection and tensor sizes (cm) ----
+\newcommand{\ddx}{0.486}\newcommand{\ddy}{0.258}     % one unit of depth on the page
+\newcommand{\pt}[3]{({(#1)+(#2)*\ddx},{(#3)+(#2)*\ddy})}   % (x, depth, height)
+\newcommand{\ha}{0.15}\newcommand{\hc}{0.15}\newcommand{\hb}{0.17}
+
+% ---- b: mode / weight under I / weight under Q / kept by SVD / kept by TNBT ----
+\newcommand{\modes}{1/1.00/1.00/1/1, 2/0.82/0.70/1/1, 3/0.67/0.085/1/0, 4/0.55/0.44/1/1,
+  5/0.45/0.075/1/0, 6/0.36/0.26/0/0, 7/0.29/0.52/0/1, 8/0.23/0.10/0/0, 9/0.18/0.41/0/1,
+  10/0.14/0.07/0/0, 11/0.10/0.05/0/0, 12/0.07/0.03/0/0}
+\newcommand{\cutI}{0.405}   % between the r-th and (r+1)-th weight under I
+\newcommand{\cutQ}{0.335}   % the same under Q
+
+\newcommand{\fs}{\fontsize{8}{9.6}\selectfont}
+\newcommand{\fss}{\fontsize{7}{8.4}\selectfont}
+\newcommand{\panel}[1]{\fontsize{8.5}{10}\selectfont\textbf{#1}}
+\newcommand{\kket}[1]{|#1\rangle\!\rangle}
+
+\tikzset{
+  leg/.style={draw=wire, line width=0.75pt, line cap=round},
+  thick bond/.style={draw=wire, line width=1.25pt, line cap=round},
+  thin bond/.style={draw=wire, line width=0.55pt, line cap=round},
+  face/.style={line width=0.35pt, line join=round},
+  cut/.style={draw=cutc, line width=0.75pt, dash pattern=on 2.2pt off 1.4pt, line cap=butt},
+  lab/.style={inner sep=0.8pt, text=ink},
+  >={Stealth[length=3.4pt,width=2.9pt]},
+}
+
+% cuboid tensor centred at (x, depth 0, z): right face, top face, shaded front face
+\newcommand{\blk}[3]{%
+  \path[face, fill=#3S, draw=#3K] \pt{#1+\ha}{-\hb}{#2-\hc} -- \pt{#1+\ha}{\hb}{#2-\hc} -- \pt{#1+\ha}{\hb}{#2+\hc} -- \pt{#1+\ha}{-\hb}{#2+\hc} -- cycle;
+  \path[face, fill=#3T, draw=#3K] \pt{#1-\ha}{-\hb}{#2+\hc} -- \pt{#1+\ha}{-\hb}{#2+\hc} -- \pt{#1+\ha}{\hb}{#2+\hc} -- \pt{#1-\ha}{\hb}{#2+\hc} -- cycle;
+  \path[face, top color=#3A, bottom color=#3B, draw=#3K] \pt{#1-\ha}{-\hb}{#2-\hc} -- \pt{#1+\ha}{-\hb}{#2-\hc} -- \pt{#1+\ha}{-\hb}{#2+\hc} -- \pt{#1-\ha}{-\hb}{#2+\hc} -- cycle;
+}
+% disc tensor facing the viewer, extruded in depth: x, z, radius, palette, half depth
+\newcommand{\disc}[5]{%
+  \draw[#4K, line width={2*(#3)*1cm+0.7pt}, line cap=round] \pt{#1}{-#5}{#2} -- \pt{#1}{#5}{#2};
+  \draw[#4S, line width={2*(#3)*1cm}, line cap=round] \pt{#1}{-#5}{#2} -- \pt{#1}{#5}{#2};
+  \path[face, top color=#4A, bottom color=#4B, draw=#4K] \pt{#1}{-#5}{#2} circle[radius=#3];
+}
+% hemispherical cap on a leg end: x, z of the base, radius
+\newcommand{\dome}[3]{%
+  \path[face, line width=0.4pt, top color=agA, bottom color=agB, draw=agK]
+    ({#1-#3},{#2}) arc[start angle=180, end angle=0, radius=#3]
+    arc[start angle=0, end angle=-180, x radius=#3, y radius={0.30*#3}] -- cycle;
+}
+% flow chevron on a leg: x, z, +1 (up) or -1 (down), colour
+\newcommand{\chev}[4]{%
+  \draw[#4, line width=0.6pt, line cap=round, line join=round]
+    ({#1-0.052},{#2-#3*0.030}) -- ({#1},{#2+#3*0.034}) -- ({#1+0.052},{#2-#3*0.030});
+}
+% wedge tensor (tapers to the right): x of the left edge, z, palette
+\newcommand{\qwedge}[3]{%
+  \path[face, fill=#3S, draw=#3K] ({#1+0.70},{#2-0.13}) -- ({#1+0.70+0.34*\ddx},{#2-0.13+0.34*\ddy}) -- ({#1+0.70+0.34*\ddx},{#2+0.13+0.34*\ddy}) -- ({#1+0.70},{#2+0.13}) -- cycle;
+  \path[face, fill=#3T, draw=#3K] ({#1},{#2+0.23}) -- ({#1+0.70},{#2+0.13}) -- ({#1+0.70+0.34*\ddx},{#2+0.13+0.34*\ddy}) -- ({#1+0.34*\ddx},{#2+0.23+0.34*\ddy}) -- cycle;
+  \path[face, top color=#3A, bottom color=#3B, draw=#3K] ({#1},{#2-0.23}) -- ({#1+0.70},{#2-0.13}) -- ({#1+0.70},{#2+0.13}) -- ({#1},{#2+0.23}) -- cycle;
+}
+% spectrum bars with rounded tips: x, height, palette
+\newcommand{\barup}[3]{\pgfmathsetmacro{\rr}{min(\bw,#2)}%
+  \path[top color=#3A, bottom color=#3B] ({#1-\bw},{\bz+\bg}) -- ({#1-\bw},{\bz+\bg+#2-\rr})
+    arc[start angle=180, end angle=0, x radius=\bw, y radius=\rr] -- ({#1+\bw},{\bz+\bg}) -- cycle;}
+\newcommand{\bardn}[3]{\pgfmathsetmacro{\rr}{min(\bw,#2)}%
+  \path[top color=#3A, bottom color=#3B] ({#1-\bw},{\bz-\bg}) -- ({#1-\bw},{\bz-\bg-#2+\rr})
+    arc[start angle=180, end angle=360, x radius=\bw, y radius=\rr] -- ({#1+\bw},{\bz-\bg}) -- cycle;}
+
+\begin{document}
+\fss
+\begin{tikzpicture}[x=1cm,y=1cm]
+\useasboundingbox (0,0) rectangle (9.4,11.5);
+
+%% =====================================================================
+%% a  forward and backward networks meeting at the slice t_k
+%% =====================================================================
+\newcommand{\xo}{1.85}\newcommand{\px}{0.98}     % first site, site pitch
+\newcommand{\zo}{5.74}\newcommand{\pz}{0.62}     % initial-state row, layer pitch
+\pgfmathsetmacro{\zk}{\zo+3*\pz+0.74}             % the slice
+\pgfmathsetmacro{\zu}{\zk+0.54}                   % first backward layer
+\pgfmathsetmacro{\ztop}{\zu+3*\pz}                % observable and trace caps
+\pgfmathsetmacro{\xe}{\xo+4*\px}
+\pgfmathsetmacro{\xc}{\xo+1.70*\px}               % the cut between sites 1 and 2
+\newcommand{\Wf}{1.15}\newcommand{\Wb}{0.42}     % slice extent in front of and behind the lattice
+
+% washes
+\fill[washF, rounded corners=3pt] ({\xo-0.56},{\zo-0.44}) rectangle ({\xe+0.72},{\zk});
+\fill[washB, rounded corners=3pt] ({\xo-0.56},{\zk}) rectangle ({\xe+0.72},{\ztop+0.62});
+
+% ---- forward half, bottom to top and left to right ----
+\foreach \j in {0,...,4} { \pgfmathsetmacro{\x}{\xo+\j*\px} \disc{\x}{\zo}{0.155}{fw}{0.10} }
+\foreach \i in {1,2,3} {
+  \pgfmathsetmacro{\z}{\zo+\i*\pz}\pgfmathsetmacro{\zm}{\zo+(\i-0.5)*\pz+0.01}
+  \pgfmathsetmacro{\zl}{\zo+(\i-1)*\pz+(\i==1 ? 0.155 : \hc)}
+  \foreach \j in {0,...,4} {
+    \pgfmathsetmacro{\x}{\xo+\j*\px}
+    \draw[leg] \pt{\x}{0}{\zl} -- \pt{\x}{0}{\z};
+    \chev{\x}{\zm}{1}{fwK}
+    \ifnum\j>0 \draw[leg] \pt{\x-\px+\ha}{0}{\z} -- \pt{\x}{0}{\z}; \fi
+    \blk{\x}{\z}{fw}
+  }
+}
+\foreach \j in {0,...,4} { \pgfmathsetmacro{\x}{\xo+\j*\px}
+  \draw[leg] \pt{\x}{0}{\zo+3*\pz+\hc} -- \pt{\x}{0}{\zk}; }
+
+% ---- the slice: every index of rho(t_k) crosses it; the cut splits them into A | B ----
+\fill[plateS] \pt{\xo-0.62}{-\Wf}{\zk} -- \pt{\xe+0.62}{-\Wf}{\zk} -- \pt{\xe+0.62}{-\Wf}{\zk-0.035} -- \pt{\xo-0.62}{-\Wf}{\zk-0.035} -- cycle;
+\fill[plateS!80!wire] \pt{\xe+0.62}{-\Wf}{\zk} -- \pt{\xe+0.62}{\Wb}{\zk} -- \pt{\xe+0.62}{\Wb}{\zk-0.035} -- \pt{\xe+0.62}{-\Wf}{\zk-0.035} -- cycle;
+\path[top color=plateA, bottom color=plateB, draw=plateS, line width=0.3pt, line join=round]
+  \pt{\xo-0.62}{-\Wf}{\zk} -- \pt{\xe+0.62}{-\Wf}{\zk} -- \pt{\xe+0.62}{\Wb}{\zk} -- \pt{\xo-0.62}{\Wb}{\zk} -- cycle;
+\draw[cut] \pt{\xc}{-\Wf}{\zk} -- \pt{\xc}{\Wb}{\zk};
+\node[lab] at \pt{\xc-0.33}{-0.60}{\zk} {\fss$A$};
+\node[lab] at \pt{\xc+0.33}{-0.60}{\zk} {\fss$B$};
+\foreach \j in {0,...,4} { \pgfmathsetmacro{\x}{\xo+\j*\px}
+  \fill[wire] \pt{\x}{0}{\zk} circle[x radius=0.062, y radius=0.028]; }
+
+% ---- backward half ----
+\foreach \i in {0,1,2} {
+  \pgfmathsetmacro{\z}{\zu+\i*\pz}
+  \pgfmathsetmacro{\zl}{\i==0 ? \zk : \zu+(\i-1)*\pz+\hc}
+  \pgfmathsetmacro{\zm}{\zu+(\i-0.5)*\pz+0.01}
+  \foreach \j in {0,...,4} {
+    \pgfmathsetmacro{\x}{\xo+\j*\px}
+    \draw[leg] \pt{\x}{0}{\zl} -- \pt{\x}{0}{\z};
+    \ifnum\i>0 \chev{\x}{\zm}{-1}{bwK} \fi
+    \ifnum\j>0 \draw[leg] \pt{\x-\px+\ha}{0}{\z} -- \pt{\x}{0}{\z}; \fi
+    \blk{\x}{\z}{bw}
+  }
+}
+\shade[inner color=auT, outer color=washB] ({\xo-0.02},{\ztop-0.01}) circle[radius=0.40];
+\foreach \j in {0,...,4} { \pgfmathsetmacro{\x}{\xo+\j*\px}
+  \draw[leg] \pt{\x}{0}{\zu+2*\pz+\hc} -- \pt{\x}{0}{\ztop};
+  \chev{\x}{\zu+2.5*\pz+0.01}{-1}{bwK} }
+\disc{\xo}{\ztop}{0.20}{au}{0.10}
+\node[lab, text=autext!45!ink] at \pt{\xo}{-0.10}{\ztop} {\fs$O$};
+\foreach \j in {1,...,4} { \pgfmathsetmacro{\x}{\xo+\j*\px} \dome{\x}{\ztop-0.03}{0.15} }
+
+% ---- anchors ----
+\node[lab, text=autext, anchor=south] at ({\xo-0.02},{\ztop+0.32}) {\fss 2-design};
+\node[lab, anchor=south] at ({\xo+2.5*\px},{\ztop+0.30}) {\fss$\mathrm{Tr}_B$};
+\node[lab, anchor=west] at ({\xe+0.40},{\zo}) {\fss$\kket{\rho_0}$};
+\node[lab, text=mute, anchor=east] at ({\xo-0.66},{\zo}) {\fss$0$};
+\node[lab, text=mute, anchor=east] at ({\xo-0.66},{\ztop}) {\fss$t_k{+}\tau$};
+\node[lab, text=mute, anchor=east, xshift=-0.07cm] at \pt{\xo-0.62}{-\Wf}{\zk} {\fss$t_k$};
+
+% ---- the two passes ----
+\pgfmathsetmacro{\xm}{7.05}
+\pgfmathsetmacro{\zb}{0.5*(\zu+\ztop)-0.05}\pgfmathsetmacro{\zf}{0.5*(\zo+\zo+3*\pz)+0.10}
+\draw[draw=bwtext, line width=0.9pt, ->] (\xm,{\zb+0.55}) -- (\xm,{\zb-0.55});
+\node[lab, text=bwtext, anchor=west] at ({\xm+0.22},{\zb+0.30}) {\fs backward};
+\node[lab, text=bwtext, anchor=west] (bT) at ({\xm+0.22},{\zb-0.24}) {\fs$T^{\dagger}$};
+\draw[draw=bwtext, line width=0.6pt, ->] ({\xm+0.62},{\zb-0.24}) -- ({\xm+0.94},{\zb-0.24});
+\qwedge{\xm+1.06}{\zb-0.24}{bw}
+\node[lab, text=white] at ({\xm+1.06+0.33},{\zb-0.245}) {\fss$Q^{1/2}$};
+\draw[draw=fwtext, line width=0.9pt, ->] (\xm,{\zf-0.55}) -- (\xm,{\zf+0.55});
+\node[lab, text=fwtext, anchor=west] at ({\xm+0.22},{\zf+0.30}) {\fs forward};
+\node[lab, text=fwtext, anchor=west] (fT) at ({\xm+0.22},{\zf-0.24}) {\fs$T$};
+\draw[draw=fwtext, line width=0.6pt, ->] ({\xm+0.62},{\zf-0.24}) -- ({\xm+0.94},{\zf-0.24});
+\disc{\xm+1.34}{\zf-0.215}{0.20}{fw}{0.10}
+\node[lab, text=white] at \pt{\xm+1.34}{-0.10}{\zf-0.215} {\fss$M$};
+
+\node[lab, anchor=north west] at (0.06,11.42) {\panel{a}};
+
+%% =====================================================================
+%% b  any bond, two metrics, one set of modes
+%% =====================================================================
+\node[lab, anchor=north west] at (0.06,4.82) {\panel{b}};
+\newcommand{\bz}{2.42}     % shared baseline of the spectrum
+\newcommand{\bg}{0.045}    % gap between the baseline and the bars
+
+% ribbons: each metric with its half of the spectrum, meeting on the shared baseline
+\fill[washF, rounded corners=3pt] (2.92,\bz) rectangle (9.36,{\bz+1.50});
+\fill[washB, rounded corners=3pt] (2.92,{\bz-1.50}) rectangle (9.36,\bz);
+
+% ---- comb: receding backbone, hanging arms; farther sites fade ----
+\begin{scope}[shift={(0.52,3.36)}]
+  \draw[thick bond] \pt{0}{0}{0} -- \pt{0}{3.15}{0};
+  \foreach \k in {3,2,1,0} {
+    \pgfmathsetmacro{\d}{1.05*\k}\pgfmathtruncatemacro{\f}{100-11*\k}
+    \draw[thin bond] \pt{0}{\d}{0} -- \pt{0}{\d}{-0.99};
+    \foreach \m in {1,2,3} \path[face, top color=agT, bottom color=agB!\f!white, draw=agK] \pt{0}{\d}{-0.33*\m} circle[radius=0.085];
+    \path[face, top color=slA!\f!white, bottom color=slB!\f!white, draw=slK] \pt{0}{\d}{0} circle[radius=0.115];
+  }
+  \draw[cut] \pt{-0.166}{1.05}{-0.495} -- \pt{0.166}{1.05}{-0.495};
+  \draw[cut] \pt{0}{2.625}{-0.166} -- \pt{0}{2.625}{0.166};
+\end{scope}
+\node[lab, text=mute, anchor=west] at (0.86,2.30) {\fss comb};
+
+% ---- CCTEMPO: memory chain behind, system line in front ----
+\begin{scope}[shift={(0.52,0.80)}]
+  \draw[thick bond] \pt{-0.16}{0.95}{0} -- \pt{1.84}{0.95}{0};
+  \foreach \t in {0,...,4} \draw[thin bond] \pt{0.42*\t}{0}{0} -- \pt{0.42*\t}{0.95}{0};
+  \foreach \t in {0,...,4} \path[face, top color=slA, bottom color=slB, draw=slK] \pt{0.42*\t}{0.95}{0} circle[radius=0.115];
+  \draw[thin bond] \pt{-0.16}{0}{0} -- \pt{1.84}{0}{0};
+  \foreach \t in {0,...,4} \path[face, top color=agT, bottom color=agB, draw=agK] \pt{0.42*\t}{0}{0} circle[radius=0.085];
+  \draw[cut] \pt{1.05}{0.95}{-0.166} -- \pt{1.05}{0.95}{0.166};
+\end{scope}
+\node[lab, text=mute, anchor=west] at (0.86,0.42) {\fss CCTEMPO};
+
+% ---- the bond under the two metrics ----
+\pgfmathsetmacro{\ys}{\bz+0.66}\pgfmathsetmacro{\yt}{\bz-0.76}
+\draw[thick bond] (3.12,\ys) -- (5.46,\ys);
+\draw[cut] (3.32,{\ys-0.166}) -- (3.32,{\ys+0.166});
+\disc{4.95}{\ys}{0.22}{fw}{0.10}
+\node[lab, text=white] at \pt{4.95}{-0.10}{\ys} {\fss$M$};
+\node[lab, anchor=south west] at (3.08,{\ys+0.36}) {\fs\textbf{\textcolor{fwtext}{SVD}}\fss\ \ $G=I$};
+
+% the trace-pinned direction m0 is carried past the metric and the cut
+\draw[thin bond, rounded corners=3pt] (3.50,\yt) -- (3.62,{\yt+0.42}) -- (5.20,{\yt+0.42}) -- (5.32,\yt);
+\path[face, line width=0.4pt, top color=agA, bottom color=agB, draw=agK] (4.20,{\yt+0.42}) circle[radius=0.085];
+\node[lab, text=mute, anchor=south west] at (4.30,{\yt+0.44}) {\fss$m_0$};
+\draw[thick bond] (3.12,\yt) -- (5.46,\yt);
+\draw[cut] (3.32,{\yt-0.166}) -- (3.32,{\yt+0.166});
+\qwedge{3.74}{\yt}{bw}
+\node[lab, text=white] at ({3.74+0.33},{\yt-0.005}) {\fss$Q^{1/2}$};
+\disc{4.95}{\yt}{0.22}{fw}{0.10}
+\node[lab, text=white] at \pt{4.95}{-0.10}{\yt} {\fss$M_{\!\perp}$};
+\node[lab, anchor=north west] at (3.08,{\yt-0.36}) {\fs\textbf{\textcolor{bwtext}{TNBT}}\fss\ \ $G=Q$};
+
+% ---- the same Schmidt modes v_i of M, weighed twice ----
+\newcommand{\bw}{0.082}
+\pgfmathsetmacro{\bx}{6.20}\pgfmathsetmacro{\bp}{0.247}\pgfmathsetmacro{\bh}{1.16}
+\pgfmathsetmacro{\bxe}{\bx+11*\bp+0.22}
+\foreach \i/\s/\w/\ks/\kw in \modes {
+  \pgfmathsetmacro{\x}{\bx+(\i-1)*\bp}
+  \ifnum\ks=1 \def\cs{fw}\else\def\cs{dr}\fi
+  \ifnum\kw=1 \def\cw{bw}\else\def\cw{dr}\fi
+  \barup{\x}{\s*\bh}{\cs}
+  \bardn{\x}{\w*\bh}{\cw}
+}
+\draw[draw=mute, line width=0.4pt, ->] ({\bx-0.20},\bz) -- ({\bxe+0.04},\bz);
+\node[lab, text=mute, anchor=west] at ({\bxe+0.05},\bz) {\fss$i$};
+\draw[cut, line width=0.55pt] ({\bx-0.20},{\bz+\bg+\cutI*\bh}) -- (\bxe,{\bz+\bg+\cutI*\bh});
+\draw[cut, line width=0.55pt] ({\bx-0.20},{\bz-\bg-\cutQ*\bh}) -- (\bxe,{\bz-\bg-\cutQ*\bh});
+\node[lab, text=cutc, anchor=south east] at ({\bxe+0.02},{\bz+\bg+\cutI*\bh+0.02}) {\fss rank $r$};
+\node[lab, rotate=90, anchor=south] at ({\bx-0.27},{\bz+\bg+0.5*\bh}) {\fss$\|M v_i\|$};
+\node[lab, rotate=90, anchor=south] at ({\bx-0.27},{\bz-\bg-0.5*\bh}) {\fss$\|Q^{1/2}M v_i\|$};
+
+% the four modes whose fate changes
+\pgfmathsetmacro{\xthree}{\bx+2*\bp}\pgfmathsetmacro{\xfive}{\bx+4*\bp}
+\pgfmathsetmacro{\xseven}{\bx+6*\bp}\pgfmathsetmacro{\xnine}{\bx+8*\bp}
+\draw[draw=bwtext, line width=0.45pt, line join=round] (\xseven,{\bz+\bg+0.29*\bh+0.06}) -- (\xseven,{\bz+1.00}) -- (\xnine,{\bz+1.00}) -- (\xnine,{\bz+\bg+0.18*\bh+0.06});
+\node[lab, text=bwtext, anchor=south] at ({0.5*(\xseven+\xnine)},{\bz+1.03}) {\fss observable};
+\draw[draw=fwtext, line width=0.45pt, line join=round] (\xthree,{\bz-\bg-0.085*\bh-0.06}) -- (\xthree,{\bz-1.00}) -- (\xfive,{\bz-1.00}) -- (\xfive,{\bz-\bg-0.075*\bh-0.06});
+\node[lab, text=fwtext, anchor=north west] at ({\xthree-0.05},{\bz-1.04}) {\fss unobservable};
+
+\end{tikzpicture}
+\end{document}

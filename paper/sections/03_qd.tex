@@ -1,8 +1,6 @@
 \subsection{Quantum-Dot Superradiance}
 \label{sec:qd}
 
-\todo{Draft QD superradiance text.}
-
 \begin{figure}[t]
     \centering
     \includegraphics[width=\columnwidth]{figures/fig_qd_pareto.pdf}
@@ -13,6 +11,28 @@
 \begin{figure*}[t]
     \centering
     \includegraphics[width=\textwidth]{figures/fig_qd_physics.pdf}
-    \caption{Collective waveguide superradiance beyond previous numerical limits ($T = 4\ \mathrm{K}$). (a) Normalized peak intensity $I^*/I_D$ vs emitter count $N$ up to $N = 40$ (Hilbert-space dimension $2^{40}$) with no-phonon exact Dicke check to $N = 48$ and CCTEMPO benchmarks at $N = 4, 12$. (b) Inhomogeneous broadening $\sigma_\omega$ for $N = 8, 16, 30$ with and without acoustic phonons, matching CCTEMPO at $N = 8$ to $0.09\%$ ($4\ \mathrm{K}$, $\sigma_\omega = 0.05\ \mathrm{meV}$) at $2570\times$ fewer FLOPs ($1.17$ vs $3014\ \mathrm{TFLOPs}$).}
+    \caption{Collective waveguide superradiance up to $N = 40$ quantum dots ($2^{40}$ Hilbert-space dimension, $T = 4\ \mathrm{K}$). (a) Scaled emission bursts $I(t)/(N\gamma)$ at $1/\gamma = 50\ \mathrm{ps}$ for $N = 8$--$40$, comparing $4\ \mathrm{K}$ acoustic phonons (solid) against the ideal phonon-free Dicke limit (dashed). (b) Normalized peak intensity $I^*/I_D$ vs emitter count $N$ across $1/\gamma = 5, 50, 500\ \mathrm{ps}$, extending past the previous $N = 20$ CCTEMPO limit while agreeing with exact no-phonon and CCTEMPO benchmarks.}
     \label{fig:qd_physics}
 \end{figure*}
+
+We evaluate TNBT on collective superradiant emission from $N$ semiconductor quantum dots (QDs) coupled in phase to a common one-dimensional waveguide~\cite{kim_2018_superradiant,richter_2026_comb}.
+Radiative decay is governed by a collective Lindblad dissipator $\mathcal{L}_S\rho = \gamma(L\rho L^\dagger - \tfrac{1}{2}\{L^\dagger L, \rho\})$ with collapse operator $L = \sum_{i=1}^N \sigma_i^-$ and single-emitter lifetime $\gamma^{-1} \in \{5, 50, 500\}\ \mathrm{ps}$.
+Each QD also couples linearly to an independent super-Ohmic acoustic-phonon bath at $T = 4\ \mathrm{K}$ with standard GaAs parameters~\cite{krummheuer_2005_pure,wiercinski_2024_polaron}.
+Starting from all $N$ emitters excited, the system decays down the Dicke ladder and emits a collective intensity burst $I(t) = -\frac{d}{dt}\sum_{i=1}^N \langle \sigma_i^+ \sigma_i^- \rangle$.
+We track the peak intensity $I^*$ normalized by the ideal phonon-free Dicke peak $I_D$.
+Unlike the single-excitation FMO model, this problem spans the full $2^N$-dimensional many-body Hilbert space and evolves through strongly mixed, globally entangled states across all $N$ sites.
+
+Figure~\ref{fig:qd_pareto} compares accuracy against computational cost at $N = 12$ ($T = 4\ \mathrm{K}$, $\gamma^{-1} = 50\ \mathrm{ps}$) relative to a converged CCTEMPO reference ($332\ \mathrm{TFLOPs}$, $I^*/I_D = 0.8881$).
+Standard CCTEMPO (SVD) requires $38.3\ \mathrm{TFLOPs}$ to push the peak-intensity error below $10^{-2}$ ($8.5 \times 10^{-3}$).
+Trace-pinned Comb (SVD) gives an error of $5.0 \times 10^{-2}$ at $b = 8$ ($0.27\ \mathrm{TFLOPs}$) and levels off near $3.5 \times 10^{-3}$ at $b = 36$ ($3.5\ \mathrm{TFLOPs}$).
+Replacing SVD with TNBT reaches $5.5 \times 10^{-3}$ already at $b = 8$ ($0.27\ \mathrm{TFLOPs}$)---$140\times$ fewer FLOPs than CCTEMPO (SVD) below $10^{-2}$ and $9\times$ lower error than Comb (SVD) at the same bond dimension.
+At $b = 24$ ($1.45\ \mathrm{TFLOPs}$), Comb (TNBT) reaches $8.1 \times 10^{-4}$ error, $4.5\times$ more accurate than Comb (SVD) at equal cost and $229\times$ cheaper than the reference.
+
+This compression reaches system sizes beyond previous path-integral limits (Fig.~\ref{fig:qd_physics}).
+Previously, CCTEMPO reached $N = 20$ identical QDs before saturating $128\ \mathrm{GB}$ of memory~\cite{richter_2026_comb}.
+With TNBT, we simulate up to $N = 40$ phonon-coupled QDs ($2^{40}$ Hilbert-space dimension, $12.0\ \mathrm{TFLOPs}$ at $\gamma^{-1} = 50\ \mathrm{ps}$).
+Figure~\ref{fig:qd_physics}(a) shows the scaled superradiant bursts $I(t)/(N\gamma)$ from $N = 8$ to $40$ at $\gamma^{-1} = 50\ \mathrm{ps}$: as $N$ grows, the collective burst sharpens and shifts to earlier times, while $4\ \mathrm{K}$ acoustic phonons damp the peak from the ideal Dicke value $I_D$ to $I^*$.
+Figure~\ref{fig:qd_physics}(b) tracks the normalized peak ratio $I^*/I_D$ across $N$, agreeing with CCTEMPO references at $N = 4$ and $12$ and with the exact phonon-free Dicke limit up to $N = 40$.
+Unlike Markovian local dephasing, where $I^*/I_D \to 1$ as $N \to \infty$, non-Markovian acoustic phonons maintain a nearly flat suppression at $\gamma^{-1} = 50\ \mathrm{ps}$ ($I^*/I_D = 0.889$ at $N = 12$ to $0.874$ at $N = 40$) and $500\ \mathrm{ps}$.
+By contrast, at $\gamma^{-1} = 5\ \mathrm{ps}$, the burst delay shrinks below the phonon memory time as $N$ grows, causing $I^*/I_D$ to turn upward.
+TNBT also treats emitter frequency disorder directly without assuming permutation symmetry: for Gaussian broadening $\sigma_\omega = 0.05\ \mathrm{meV}$ at $N = 8$ ($4\ \mathrm{K}$), it matches CCTEMPO to $0.09\%$ ($I^*/I_D = 0.8599$ vs.\ $0.8607$) using $2{,}570\times$ fewer FLOPs ($1.17$ vs.\ $3{,}014\ \mathrm{TFLOPs}$).

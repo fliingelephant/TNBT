@@ -1,25 +1,27 @@
 \subsection{Fenna--Matthews--Olson Complex}
 \label{sec:fmo}
 
-\todo{Draft FMO7 text.}
-
-\begin{figure}[t]
-    \centering
-    \includegraphics[width=\columnwidth]{figures/fig_fmo_pareto.pdf}
-    \caption{Same-task accuracy--cost Pareto frontier for the 7-site FMO complex ($T = 77\ \mathrm{K}$, initial site-1 laser excitation, $1\ \mathrm{ps}$), comparing DAMPF, Comb (SVD, trace-pinned), Comb (TNBT), and CCTEMPO (TNBT) under identical $\max_t \|\rho(t) - \rho_{\mathrm{ref}}(t)\|_\infty$ error.}
-    \label{fig:fmo_pareto}
-\end{figure}
-
 \begin{figure*}[t]
     \centering
-    \includegraphics[width=\textwidth]{figures/fig_fmo_dyn_scale.pdf}
-    \caption{Exciton dynamics and system-size scaling. (a) FMO7 site populations $\rho_{ii}(t)$ at $T = 77\ \mathrm{K}$ over $1\ \mathrm{ps}$: Comb (TNBT) at $0.16\ \mathrm{TFLOPs}$ (solid) matches the converged DAMPF reference (dashed). (b) Compute cost vs system size $N = 4$--$48$ ($31$ bath modes per site, up to $1{,}488$ modes total) across chain, periodic ring, and all-to-all dipolar ($1/r^3$) couplings, with exact $\mathcal{O}(N)$ linear scaling on chains and flat $< 0.4\%$ max density-matrix error across $N$ (inset).}
-    \label{fig:fmo_dyn_scale}
+    \includegraphics[width=\textwidth]{figures/fig_fmo.pdf}
+    \caption{Exciton dynamics of the 7-site FMO complex ($T = 77\ \mathrm{K}$, laser-excited initial state, $1\ \mathrm{ps}$). (a) Same-task accuracy--cost Pareto frontier comparing DAMPF against two solver families under identical $\max_t \|\rho(t) - \rho_{\mathrm{ref}}(t)\|_\infty$ error: the Wigner--Hermite operator comb (blue, $\Delta t = 8\ \mathrm{fs}$) and single-excitation CCTEMPO (red, $\Delta t = 8\ \mathrm{fs}$). Within each family, truncation progresses systematically from unweighted SVD (dotted) to trace-pinned SVD (dashed) to TNBT (solid). (b) Site populations $\rho_{ii}(t)$ over $1\ \mathrm{ps}$: Comb (TNBT) at $0.16\ \mathrm{TFLOPs}$ (solid) matches the converged DAMPF reference (dashed).}
+    \label{fig:fmo}
 \end{figure*}
 
-\begin{figure*}[t]
-    \centering
-    \includegraphics[width=\textwidth]{figures/fig_fmo_ablation.pdf}
-    \caption{Methodological breakdown on FMO7. (a) Drop-in temporal balanced truncation at $\Delta t = 8\ \mathrm{fs}$ ($77\ \mathrm{K}$): comparing CCTEMPO (SVD), CCTEMPO (SVD, trace-pinned), and CCTEMPO (TNBT). (b) Component ablation at $300\ \mathrm{K}$ ($\Delta t = 8\ \mathrm{fs}$) across bond dimension cap $r$, isolating trace pinning, local metric weighting, arm TNBT, and full-tree TNBT.}
-    \label{fig:fmo_ablation}
-\end{figure*}
+We benchmark TNBT on the seven-site Fenna--Matthews--Olson (FMO) photosynthetic complex~\cite{ishizaki_2009_theoretical,adolphs_2006_proteins,lorenzoni_2025_full}.
+The electronic system follows a single-excitation Frenkel-exciton Hamiltonian with seven coupled bacteriochlorophyll sites.
+Each site couples linearly to an independent structured vibrational bath represented by $31$ damped harmonic oscillators ($217$ modes in total) at $T = 77\ \mathrm{K}$~\cite{somoza_2019_dissipation,lorenzoni_2025_full}.
+This model is challenging because electronic and vibrational energy scales are comparable, sharp spectral peaks induce long non-Markovian memory, and finite temperature strengthens effective system--bath coupling.
+Starting from a laser-excited dipole superposition~\cite{lorenzoni_2025_full}, we evolve the reduced density matrix $\rho(t)$ for $1\ \mathrm{ps}$ and measure the worst-case entrywise error $\max_t \|\rho(t) - \rho_{\mathrm{ref}}(t)\|_\infty$ against a converged DAMPF reference~\cite{somoza_2019_dissipation,lorenzoni_2025_full}.
+
+Figure~\ref{fig:fmo}(a) compares accuracy against computational cost across both solver families and DAMPF.
+DAMPF requires $1.9 \times 10^3\ \mathrm{TFLOPs}$ ($\chi = 12$) to reach an error below $10^{-2}$ ($9.6 \times 10^{-3}$).
+In the Hilbert--Schmidt orthonormal Wigner--Hermite comb ($\Delta t = 8\ \mathrm{fs}$), unweighted SVD stays above $0.16$ even at $r = 20$ ($2.8\ \mathrm{TFLOPs}$).
+Pinning the physical trace lowers the error across all ranks, yet stays at $2.7 \times 10^{-2}$ at $r = 20$ ($2.9\ \mathrm{TFLOPs}$).
+Replacing SVD with TNBT crosses $10^{-2}$ at $r = 6$ ($9.6 \times 10^{-3}$ in $0.14\ \mathrm{TFLOPs}$) and reaches $6.4 \times 10^{-3}$ at $r = 12$ ($0.73\ \mathrm{TFLOPs}$)---over $10^4\times$ fewer FLOPs than DAMPF and over $20\times$ fewer than trace-pinned SVD at lower error.
+The low-cost Comb (TNBT) trajectory reproduces all seven site populations over $1\ \mathrm{ps}$ [Fig.~\ref{fig:fmo}(b)].
+
+The same progression holds when TNBT is used as a drop-in truncation rule inside single-excitation CCTEMPO~\cite{richter_2026_comb} ($\Delta t = 8\ \mathrm{fs}$) [Fig.~\ref{fig:fmo}(a)].
+Unweighted SVD fails to reach $10^{-2}$, stopping at $5.3 \times 10^{-2}$ error ($0.023\ \mathrm{TFLOPs}$) with a $17.5\%$ trace violation.
+Trace-pinned SVD restores trace conservation and reaches $9.6 \times 10^{-3}$ at $r = 8$ ($0.079\ \mathrm{TFLOPs}$).
+Replacing SVD with TNBT reaches $8.8 \times 10^{-3}$ at $r = 6$ in $0.031\ \mathrm{TFLOPs}$ ($2.6\times$ lower cost than trace-pinned SVD and $6.2 \times 10^4\times$ fewer FLOPs than DAMPF) and cuts the $r = 4$ error nearly fourfold ($1.4 \times 10^{-2}$ vs.\ $5.4 \times 10^{-2}$).

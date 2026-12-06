@@ -21,7 +21,7 @@ def default_t_max_ps(n_sites, gamma_inv_ps):
 
 
 def qd_param_text(out_file, n_sites, gamma_inv_ps, t_max_ps, dt_ps, thr,
-                  temp_k=4.0, t_mem=25.6, det_mev=None, record_trace=False):
+                  temp_k=4.0, t_mem=25.6, det_mev=None, record_trace=True):
     lines = [
         f'te         {t_max_ps}',
         f't_mem      {min(t_mem, t_max_ps)}',
@@ -60,7 +60,7 @@ def parse_max_rss_mb(stderr_text):
     return float(m.group(1)) / 1024.0 if m else float('nan')
 
 
-def run_job(ace_bin, flop_so, out_dir, job, skip_existing=True, record_trace=False, reference=None):
+def run_job(ace_bin, flop_so, out_dir, job, skip_existing=True, record_trace=True, reference=None):
     tag = job['tag']
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -243,7 +243,7 @@ def main():
     p.add_argument('--group', default='all', choices=['fig4_ref', 'pareto', 'detuning', 'all'])
     p.add_argument('--shard', default='0/1')
     p.add_argument('--out-dir', default='output/qd_ace')
-    p.add_argument('--record-trace', action='store_true')
+    p.add_argument('--record-trace', action=argparse.BooleanOptionalAction, default=True)
     p.add_argument('--reference', type=Path, help='All-site N=12 SI archive for the Pareto grid.')
     p.add_argument('--no-skip', action='store_true')
     args = p.parse_args()

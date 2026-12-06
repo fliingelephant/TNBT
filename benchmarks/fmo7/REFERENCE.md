@@ -63,3 +63,13 @@ python -m benchmarks.fmo7.run --temp 300 --variant s1 --t-max-fs 1000 --dt-fs 4 
 ```
 
 Use `--shadows 0` for all 48 orthonormal traceless Hermitian sensors. A positive count uses seeded shadow sensors. Compare the two on a short trajectory and check the scored matrix elements on held-out times. Use `--variant s4` or `--variant e7` at 77 K for the matched secondary records. `--observability trace_only` gives the conserved-trace control. The output stores `times_fs`, the complete complex `rho`, the eigenvectors used for scoring, and JSON metadata under `meta`. Partial snapshots use the same columns and set `complete` to false.
+
+## Single-excitation JAX CCTEMPO
+
+Run our temporal comb with the same cap on the arm and on each backbone charge sector. The integration step and output step are independent. This example uses full memory and all 125 positive 8 fs scoring times.
+
+```bash
+python -m benchmarks.cctempo fmo7 --duration-fs 1000 --step-fs 4 --output-step-fs 8 --arm-rank 6 --back-rank 6 --observability full --save output/fmo7/temporal.npz
+```
+
+Use `none`, `trace_only`, and `full` for unpinned SVD, trace-pinned SVD, and TNBT. Omit `--memory-lags` for full history. The fitted guide reaches every retained temporal lag. The benchmark writes all complex density matrices and a measurement record with warm wall time, CPU allocation, CPU model, and separate setup, guide, and evolution costs.

@@ -98,3 +98,17 @@ def test_shared_trace_row_is_transported_through_every_mode():
     actions = arm.transported_functional(chain, gates, shared)
     for action in actions:
         np.testing.assert_allclose(action, [2.], rtol=0., atol=0.)
+
+
+def test_symmetric_bargmann_conserves_undamped_adjoint_coherence_norm():
+    spec = dict(freq=[35., 180.], rate=[0., 0.], hr=[0.08, 0.04], temp=[293., 293.])
+    gf, gb, _, _ = bath.compile_local_bath(spec, 1, 2.0, 10, 'bargmann')
+    v = jnp.zeros((2, gb[0].shape[-1]), dtype=gb[0].dtype).at[:, 0].set(1.0)
+    for _ in range(40):
+        v = jnp.einsum('mij,mj->mi', gb[0][:, 1], v)
+    np.testing.assert_allclose(jnp.linalg.norm(v, axis=1), 1.0, rtol=1e-6, atol=1e-6)
+    g_rat = bath.brownian_pair_gate(0.05, 0.0, 1e-3, 0.0, 0.0, 0.0, 2.0, degree=10, adjoint=True)
+    vr = jnp.zeros((g_rat.shape[-1],), dtype=g_rat.dtype).at[0].set(1.0)
+    for _ in range(40):
+        vr = g_rat[1] @ vr
+    np.testing.assert_allclose(jnp.linalg.norm(vr), 1.0, rtol=1e-6, atol=1e-6)

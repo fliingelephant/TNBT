@@ -18,6 +18,7 @@ from benchmarks import runtime
 def test_provenance_revision(tmp_path, monkeypatch, override, checkout, result, expected):
     monkeypatch.setattr(tnbt, '__file__', str(tmp_path / 'tnbt' / '__init__.py'))
     monkeypatch.setattr(runtime.jax, 'devices', lambda: [Mock(device_kind='cpu')])
+    monkeypatch.setattr(runtime, 'cpu_resources', lambda: {})
     monkeypatch.delenv('TNBT_REVISION', raising=False)
     if override:
         monkeypatch.setenv('TNBT_REVISION', override)

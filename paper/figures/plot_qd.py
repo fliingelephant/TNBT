@@ -123,7 +123,8 @@ ax.text(ref_flops * 0.86, 0.0014, f'CCTEMPO ref.\n({ref_flops:.0f} TFLOPs)',
         ha='right', va='bottom', fontsize=7.6, color='#5e3c87')
 
 # Clean horizontal 1% error guide + speedup callout
-ax.axhline(1e-2, color='#888888', ls=':', lw=0.8, alpha=0.6)
+ax.axhline(1e-2, color='#666666', ls=':', lw=0.95, alpha=0.8)
+ax.text(0.155, 1.18e-2, r'$10^{-2}$ (1%)', ha='left', va='bottom', fontsize=7.2, color='#555555')
 ax.annotate('', xy=(0.72, 0.0085), xytext=(37.0, 0.0085),
             arrowprops=dict(arrowstyle='<->', color='#1d4e89', lw=1.2))
 ax.text(11.5, 0.0050, r'$\sim 56\times$ fewer FLOPs',

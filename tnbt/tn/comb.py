@@ -10,7 +10,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from tnbt import bt
-from tnbt.basis import normalized_maps
+from tnbt.basis import LocalMetric, normalized_maps
+from tnbt.optical_memory import balanced_ranges
 from tnbt.tn import arm
 
 
@@ -257,6 +258,26 @@ def validate_guide(guide):
         bt.require_finite_weights(tuple(guide.get(k) for k in ('bundles', 'back_bundle', 'back_arm_bases')))
 
 
+def to_host(tree):
+    """Copy JAX array leaves to host NumPy arrays one leaf at a time (no async thread burst)."""
+    return jax.tree.map(lambda x: np.asarray(x) if isinstance(x, jax.Array) else x, tree)
+
+
+def transfer_guide(guide, move):
+    """Move a guide between host and device without duplicating shared arm bases."""
+    if guide is None:
+        return None
+    bundles, bases = guide.get('bundles'), guide.get('back_arm_bases')
+    aliased = (bundles is not None and bases is not None
+               and len(bundles) == len(bases)
+               and all((b is None and a is None) or (b is not None and a is b[0])
+                       for b, a in zip(bundles, bases)))
+    moved = move({**guide, 'back_arm_bases': None} if aliased else guide)
+    if aliased:
+        moved['back_arm_bases'] = [None if b is None else b[0] for b in moved['bundles']]
+    return moved
+
+
 def initial_overlaps(guide, arms):
     """Overlap each sample arm with the guide's backbone coordinates."""
     if guide is None or guide['back_bundle'] is None:
@@ -371,31 +392,57 @@ def project_root(core, overlaps, index, left, right):
     return jnp.pad(core, pad)
 
 
+@jax.jit
+def _project_root_batch(cores, transfers):
+    return bt.contract('taib,tik->takb', cores, transfers)
+
+
+def project_sector_site(terms, overlap, *, width=None):
+    """Express one site's sector-packed roots in the common learned arm basis."""
+    keys = set().union(*(r.keys() for r in terms))
+    left_dims, right_dims = {}, {}
+    for root in terms:
+        for (l, r), v in root.items():
+            left_dims[l] = max(left_dims.get(l, 0), v.shape[0])
+            right_dims[r] = max(right_dims.get(r, 0), v.shape[2])
+    n_terms = len(terms)
+    blocks = {}
+    for key in sorted(keys):
+        left, right = left_dims[key[0]], right_dims[key[1]]
+        present = [(i, root[key]) for i, root in enumerate(terms) if key in root]
+        max_p = max(v.shape[1] for _, v in present)
+        target_p = max_p if overlap is not None else max(max_p, width or 0)
+        src_dtype = jnp.result_type(*(v.dtype for _, v in present))
+        if all(isinstance(v, np.ndarray) for _, v in present):
+            if len(present) == n_terms and all(v.shape == (left, target_p, right) for _, v in present):
+                buf = np.stack([v for _, v in present])
+            else:
+                buf = np.zeros((n_terms, left, target_p, right), dtype=src_dtype)
+                for i, v in present:
+                    l_i, p_i, r_i = v.shape
+                    buf[i, :l_i, :p_i, :r_i] = v
+            cores = jnp.asarray(buf)
+        else:
+            if len(present) == n_terms and all(v.shape == (left, target_p, right) for _, v in present):
+                cores = jnp.stack([v for _, v in present])
+            else:
+                zero = jnp.zeros((left, target_p, right), dtype=src_dtype)
+                items = [zero] * n_terms
+                for i, v in present:
+                    l_i, p_i, r_i = v.shape
+                    v_cast = v.astype(src_dtype) if v.dtype != src_dtype else v
+                    items[i] = (v_cast if (l_i, p_i, r_i) == (left, target_p, right)
+                                else jnp.pad(v_cast, ((0, left - l_i), (0, target_p - p_i), (0, right - r_i))))
+                cores = jnp.stack(items)
+        blocks[key] = cores if overlap is None else _project_root_batch(cores, overlap[:, :target_p, :])
+    return blocks
+
+
 def project_sectors(roots, overlaps):
     """Express an ensemble of sector-packed roots in the common learned arm basis."""
     projected = []
     for site, terms in enumerate(roots):
-        keys = set().union(*(r.keys() for r in terms))
-        left_dims, right_dims = {}, {}
-        for root in terms:
-            for (l, r), v in root.items():
-                left_dims[l] = max(left_dims.get(l, 0), v.shape[0])
-                right_dims[r] = max(right_dims.get(r, 0), v.shape[2])
-        blocks = {}
-        for key in sorted(keys):
-            values = [r[key] for r in terms if key in r]
-            left, right = left_dims[key[0]], right_dims[key[1]]
-            overlap = overlaps[site]
-            width = 1 if overlap is None else overlap.shape[-1]
-            samples = []
-            for i, root in enumerate(terms):
-                if key in root:
-                    v = project_root(root[key], overlap, i, left, right)
-                else:
-                    v = jnp.zeros((left, width, right), dtype=values[0].dtype)
-                samples.append(v)
-            blocks[key] = jnp.stack(samples)
-        projected.append(blocks)
+        projected.append(project_sector_site(terms, overlaps[site]))
         roots[site] = None
     return projected
 
@@ -403,9 +450,12 @@ def project_sectors(roots, overlaps):
 def compress_gaussian_arm(chains, grams, rank, **options):
     """Stack equal local dimensions to scan over modes. Only tip column zero is physical."""
     width = grams[0].shape[0]
-    data = jnp.stack([bt.pad_chain(chain, width) for chain in chains], axis=1)
+    if isinstance(chains[0], np.ndarray):
+        data = jnp.asarray(np.stack([bt.pad_chain(chain, width) for chain in chains], axis=1))
+    else:
+        data = jnp.stack([bt.pad_chain(chain, width) for chain in chains], axis=1)
     tensors, heads, overlap = bt.compress_chain(data, jnp.stack(grams), rank, **options)
-    if isinstance(chains[0], jax.Array):
+    if isinstance(chains[0], (jax.Array, np.ndarray)):
         return tensors.at[-1, :, :, 1:].set(0), heads, overlap
     return (*tensors[:-1], tensors[-1][:, :, :1]), tuple(heads), overlap
 
@@ -426,6 +476,97 @@ def _weight_sample(first, marginals, weight):
     # A single core carries the amplitude factor for the whole backbone.
     return (jax.tree.map(lambda x: x * jnp.sqrt(weight), first),
             jax.tree.map(lambda x: x * weight, marginals))
+
+
+@partial(jax.jit, static_argnames=('cap', 'exact', 'adjoint_guide', 'has_metric'))
+def _compress_gaussian_arm_group(data, grams, probes, to_ortho, cap, exact, adjoint_guide, has_metric):
+    def one(chain, gram, probe, mat):
+        metric = LocalMetric(to_ortho=mat) if has_metric else None
+        if adjoint_guide and metric is not None:
+            chain = bt._map_chain(chain, metric, 2, True, True)
+        cores, heads, overlap = bt._fit_chain(chain, gram, probe, cap, exact, True)
+        if not adjoint_guide and metric is not None:
+            cores = bt._map_chain(cores, metric, 1, False, True)
+        return cores.at[-1, :, :, 1:].set(0), heads, overlap
+
+    in_axes = (0, 0, 0 if probes is not None else None, 0 if has_metric else None)
+    return jax.vmap(one, in_axes=in_axes)(data, grams, probes, to_ortho)
+
+
+def _fit_gaussian_arms_gpu(arms, grams, arm_rank, *, metrics, primal, seed):
+    """Group sites with matching packed arm shapes and vmap _fit_chain across each group."""
+    bundles = [None] * len(arms)
+    overlaps = [None] * len(arms)
+    groups = {}
+    for i, chains in enumerate(arms):
+        if not chains:
+            continue
+        first = chains[0]
+        if not isinstance(first, (jax.Array, np.ndarray)):
+            groups[('seq', i)] = [i]
+            continue
+        width = grams[i][0].shape[0]
+        metric = metrics[i] if metrics else None
+        mkey = None if (metric is None or metric.is_ortho) else (metric.to_ortho.shape, metric.to_ortho.dtype)
+        gkey = (first.shape[0], width, first.shape[2], first.dtype, mkey)
+        groups.setdefault(gkey, []).append(i)
+
+    for gkey, site_ids in groups.items():
+        if gkey[0] == 'seq' or len(site_ids) == 1:
+            for i in site_ids:
+                tensors, heads, overlap = compress_gaussian_arm(
+                    arms[i], grams[i], arm_rank, seed=seed + i,
+                    metric=metrics[i] if metrics else None, adjoint_guide=primal,
+                )
+                arms[i].clear()
+                grams[i].clear()
+                bundles[i] = (tensors, heads)
+                overlaps[i] = overlap
+            continue
+        length, width, dim, _, mkey = gkey
+        sample_0 = arms[site_ids[0]][0]
+        dtype = jnp.result_type(sample_0, grams[site_ids[0]][0])
+        terms = len(arms[site_ids[0]])
+        per_site_bytes = length * terms * width * dim * width * np.dtype(dtype).itemsize
+        budget = 600_000_000 if isinstance(sample_0, jax.core.Tracer) else 2_000_000_000
+        max_sites = max(1, int(budget // max(1, per_site_bytes)))
+        sketch_w = bt._sketch_width(terms * width, dim * arm_rank, arm_rank, None)
+        exact = not sketch_w
+        has_metric = mkey is not None
+        for start, stop in balanced_ranges(len(site_ids), max_sites):
+            chunk = site_ids[start:stop]
+            if len(chunk) == 1:
+                i = chunk[0]
+                tensors, heads, overlap = compress_gaussian_arm(
+                    arms[i], grams[i], arm_rank, seed=seed + i,
+                    metric=metrics[i] if metrics else None, adjoint_guide=primal,
+                )
+                arms[i].clear()
+                grams[i].clear()
+                bundles[i] = (tensors, heads)
+                overlaps[i] = overlap
+                continue
+            if isinstance(arms[chunk[0]][0], np.ndarray):
+                data = jnp.asarray(np.stack([
+                    np.stack([bt.pad_chain(c, width) for c in arms[i]], axis=1) for i in chunk
+                ]))
+                gram_arr = jnp.stack([jnp.stack(grams[i]) for i in chunk])
+            else:
+                data = jnp.stack([
+                    jnp.stack([bt.pad_chain(c, width) for c in arms[i]], axis=1) for i in chunk
+                ])
+                gram_arr = jnp.stack([jnp.stack(grams[i]) for i in chunk])
+            probes = (jnp.stack([bt._normal_probe(jax.random.key(seed + i), (length, dim * arm_rank, sketch_w), dtype)
+                                 for i in chunk]) if sketch_w else None)
+            to_ortho = jnp.stack([metrics[i].to_ortho for i in chunk]) if has_metric else None
+            b_tensors, b_heads, b_overlaps = _compress_gaussian_arm_group(
+                data, gram_arr, probes, to_ortho, arm_rank, exact, primal, has_metric)
+            for k, i in enumerate(chunk):
+                arms[i].clear()
+                grams[i].clear()
+                bundles[i] = (b_tensors[k], b_heads[k])
+                overlaps[i] = b_overlaps[k]
+    return bundles, overlaps
 
 
 def fit_samples(samples, n_sites, arm_rank, fit_backbone, *, arm_bt, backbone_bt,
@@ -457,20 +598,24 @@ def fit_samples(samples, n_sites, arm_rank, fit_backbone, *, arm_bt, backbone_bt
                     arms[i].append(chain)
                     grams[i].append(marginals[i])
 
-    bundles, overlaps = [], []
-    for i, chains in enumerate(arms):
-        if not chains:
-            bundles.append(None)
-            overlaps.append(None)
-            continue
-        tensors, heads, overlap = compress_arm(
-            chains, grams[i], arm_rank, seed=seed + i,
-            metric=metrics[i] if metrics else None, adjoint_guide=primal,
-        )
-        chains.clear()
-        grams[i].clear()
-        bundles.append((tensors, heads))
-        overlaps.append(overlap)
+    if jax.default_backend() == 'gpu' and compress_arm is compress_gaussian_arm:
+        bundles, overlaps = _fit_gaussian_arms_gpu(
+            arms, grams, arm_rank, metrics=metrics, primal=primal, seed=seed)
+    else:
+        bundles, overlaps = [], []
+        for i, chains in enumerate(arms):
+            if not chains:
+                bundles.append(None)
+                overlaps.append(None)
+                continue
+            tensors, heads, overlap = compress_arm(
+                chains, grams[i], arm_rank, seed=seed + i,
+                metric=metrics[i] if metrics else None, adjoint_guide=primal,
+            )
+            chains.clear()
+            grams[i].clear()
+            bundles.append((tensors, heads))
+            overlaps.append(overlap)
     backbone = fit_backbone(roots, overlaps) if roots and count else None
     bt.require_finite_weights((bundles, backbone))
     bases = [None if b is None else b[0] for b in bundles]

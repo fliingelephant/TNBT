@@ -9,12 +9,14 @@ import math
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 from jax.experimental.buffer_callback import buffer_callback
 
-from tnbt import basis
+from tnbt import _gpu_ffi, basis
 
 _OVERSAMPLE = 8
+_SKETCH_POWER_ITERS = 3
 
 
 # ---------------------------------------------------------------------------
@@ -47,25 +49,21 @@ def _component_size(x):
     return jnp.maximum(jnp.abs(x.real), jnp.abs(x.imag)) if jnp.iscomplexobj(x) else jnp.abs(x)
 
 
-def _householder_qr(matrix, q_columns=None):
-    """Pure-JAX reduced Householder QR (real/complex, any shape, GPU/vmap-native)."""
+def _householder_qr(matrix, q_columns=None, *, need_q=True):
+    """Pure-JAX scale-safe reduced Householder QR (WY accumulation, zero lax.cond on GPU)."""
     m, n = matrix.shape
     k = min(m, n)
     width = k if q_columns is None else q_columns
     if k == 0:
+        if not need_q:
+            return jnp.zeros((0, n), dtype=matrix.dtype)
         return jnp.eye(m, width, dtype=matrix.dtype), jnp.zeros((0, n), dtype=matrix.dtype)
     rows = jnp.arange(m)
-
-    # A unitary update bounds each column by its original 2-norm. All lanes
-    # share the fast branch whenever the inputs have ordinary magnitudes.
     headroom = 2. ** math.ceil(math.log2(4 * m))
     finfo = jnp.finfo(matrix.dtype)
     limit = finfo.max / headroom
-    magnitude = _component_size(matrix)
-    ordinary = _all_lanes(jnp.all((magnitude <= limit)
-                                 & ((magnitude == 0) | (magnitude >= finfo.tiny * headroom))))
 
-    def eliminate(r, j, *, guard):
+    def eliminate(r, j):
         col = jnp.where(rows >= j, r[:, j], 0.)
         peak = jnp.max(_component_size(col))
         scaled_col = col / jnp.where(peak > 0, peak, 1)
@@ -76,48 +74,89 @@ def _householder_qr(matrix, q_columns=None):
         phase = jnp.where(modulus > 0, alpha / jnp.where(modulus > 0, modulus, 1), 1)
         v = direction.at[j].add(phase)
         # Leave a triangular column in its original phase.
-        v = jnp.where(jnp.any((rows > j) & (col != 0)), v, 0)
+        active_col = jnp.any((rows > j) & (col != 0))
+        v = jnp.where(active_col, v, 0)
         # Unit leading entry and LAPACK's tau avoid a rounded sqrt(2) in an
         # exact coordinate interchange. Half updates keep 2 P A representable.
         tau = 1 + modulus
         v /= tau
         half = .5 * tau
 
-        if guard:
-            active = jnp.where(v[:, None] != 0, r, 0)
-            amplitude = _component_size(active)
-            largest_term = jnp.max(jnp.abs(v)[:, None] * amplitude, axis=0)
-            small = jnp.max(amplitude, axis=0) < finfo.tiny * headroom
-            scale = jnp.where(small, finfo.tiny, jnp.where(largest_term > limit, headroom, 1.)).astype(r.real.dtype)
-            scaled = active / scale
-            projection = jnp.outer(v, half * (v.conj() @ scaled))
-            # Round a tiny update in raised units. For large inputs, restore
-            # only the projection, preserving the original small entries of R.
-            change = projection * scale
-            updated = jnp.where(small, ((scaled - projection) - projection) * scale, (r - change) - change)
-        else:
-            projection = jnp.outer(v, half * (v.conj() @ r))
-            updated = (r - projection) - projection
-        return jnp.where(v[:, None] == 0, r, updated), (v, tau)
+        active = jnp.where(v[:, None] != 0, r, 0)
+        amplitude = _component_size(active)
+        largest_term = jnp.max(jnp.abs(v)[:, None] * amplitude, axis=0)
+        small = jnp.max(amplitude, axis=0) < finfo.tiny * headroom
+        scale = jnp.where(small, finfo.tiny, jnp.where(largest_term > limit, headroom, 1.)).astype(r.real.dtype)
+        scaled = active / scale
+        projection = jnp.outer(v, half * (v.conj() @ scaled))
+        # Round a tiny update in raised units. For large inputs, restore
+        # only the projection, preserving the original small entries of R.
+        change = projection * scale
+        updated = jnp.where(small, ((scaled - projection) - projection) * scale, (r - change) - change)
+        return jnp.where(v[:, None] == 0, r, updated), (v, jnp.where(active_col, tau, 0.))
 
-    def reduce(guard):
-        return lax.scan(partial(eliminate, guard=guard), matrix, jnp.arange(k))
+    unroll = k if (jax.default_backend() == 'gpu' and k <= 8) else 1
+    r, (vs, taus) = lax.scan(eliminate, matrix, jnp.arange(k), unroll=unroll)
+    r_out = jnp.triu(r[:k, :])
+    if not need_q:
+        return r_out
+    # Schreiber-Van Loan WY accumulation: Q = I - V T V^H with (I + diag(tau) U) T = diag(tau).
+    v_mat = vs.T
+    hi = lax.Precision.HIGHEST
+    gram = jnp.matmul(v_mat.conj().T, v_mat, precision=hi)
+    a_tri = jnp.eye(k, dtype=matrix.dtype) + taus[:, None] * jnp.triu(gram, k=1)
+    t_mat = lax.linalg.triangular_solve(a_tri, jnp.diag(taus).astype(matrix.dtype), left_side=True, lower=False)
+    tv = jnp.matmul(t_mat, v_mat[:width, :].conj().T, precision=hi)
+    q = jnp.eye(m, width, dtype=matrix.dtype) - jnp.matmul(v_mat, tv, precision=hi)
+    return q, r_out
 
-    r, reflectors = lax.cond(ordinary, lambda _: reduce(False), lambda _: reduce(True), None)
 
-    def accumulate(q, reflector):
-        v, tau = reflector
-        return q - jnp.outer(v, tau * (v.conj() @ q)), None
-
-    q, _ = lax.scan(accumulate, jnp.eye(m, width, dtype=matrix.dtype), reflectors, reverse=True)
-    return q, jnp.triu(r[:k, :])
+def _tsqr_ffi(matrix, *, need_q):
+    """Exact recursive scale-safe TSQR tiling tall matrices into SMEM CUDA FFI QR."""
+    m, n = matrix.shape
+    # Use the Q-bearing SMEM threshold for both qr and qr_r so both follow the exact same tile tree.
+    max_rows = _gpu_ffi.hh_qr_max_smem_rows(n, need_q=True)
+    if max_rows >= m:
+        return _gpu_ffi.hh_qr(matrix) if need_q else _gpu_ffi.hh_qr_r(matrix)
+    # Require >= 2 balanced tiles with every tile (including the padded tail) having >= n real rows
+    # so zero-padded tail rows stay strictly outside the Householder reflector support.
+    if max_rows >= 2 * n and m >= 2 * n:
+        n_tiles = (m + max_rows - 1) // max_rows
+        tile = (m + n_tiles - 1) // n_tiles
+        pad = n_tiles * tile - m
+        if tile - pad >= n:
+            padded = jnp.pad(matrix, ((0, pad), (0, 0))) if pad else matrix
+            blocks = padded.reshape(n_tiles, tile, n)
+            if need_q:
+                q_tiles, r_tiles = jax.vmap(_gpu_ffi.hh_qr)(blocks)
+                q_top, r_out = _tsqr_ffi(r_tiles.reshape(n_tiles * n, n), need_q=True)
+                q_out = jnp.matmul(q_tiles, q_top.reshape(n_tiles, n, n), precision=lax.Precision.HIGHEST)
+                q_flat = q_out.reshape(n_tiles * tile, n)
+                return (q_flat[:m] if pad else q_flat), r_out
+            r_tiles = jax.vmap(_gpu_ffi.hh_qr_r)(blocks)
+            return _tsqr_ffi(r_tiles.reshape(n_tiles * n, n), need_q=False)
+    return _gpu_ffi.hh_qr(matrix) if need_q else _gpu_ffi.hh_qr_r(matrix)
 
 
 def qr(matrix):
-    """Reduced QR: LAPACK on CPU, scale-safe Householder on GPU."""
+    """Reduced QR: LAPACK on CPU, scale-safe CUDA FFI (with SMEM TSQR) or WY Householder on GPU."""
     if jax.default_backend() == 'cpu':
         return jnp.linalg.qr(matrix, mode='reduced')
+    m, n = matrix.shape
+    if matrix.dtype == jnp.complex128 and _gpu_ffi.hh_qr_supports(m, n, need_q=True):
+        return _tsqr_ffi(matrix, need_q=True)
     return _householder_qr(matrix)
+
+
+def qr_r(matrix):
+    """Upper-triangular R factor only, skipping Q accumulation."""
+    if jax.default_backend() == 'cpu':
+        raw, _ = jnp.linalg.qr(matrix, mode='raw')
+        return jnp.triu(raw.T[:min(matrix.shape)])
+    m, n = matrix.shape
+    if matrix.dtype == jnp.complex128 and _gpu_ffi.hh_qr_supports(m, n, need_q=False):
+        return _tsqr_ffi(matrix, need_q=False)
+    return _householder_qr(matrix, need_q=False)
 
 
 def svd_right(matrix, cap=math.inf):
@@ -148,7 +187,13 @@ def svd_right(matrix, cap=math.inf):
 
 def leading_left(matrix, cap=math.inf):
     """Dominant orthonormal left singular vectors and their singular values."""
-    rows, values = _thin_right_svd(matrix.conj().T, min(cap, *matrix.shape))
+    m, n = matrix.shape
+    rank = min(cap, m, n)
+    if (jax.default_backend() == 'gpu' and matrix.dtype == jnp.complex128
+            and not (m > 32 >= n) and _gpu_ffi.svd_left_supports(m, n)):
+        u, s = _gpu_ffi.svd_left(matrix)
+        return u[:, :rank], s[:rank]
+    rows, values = _thin_right_svd(matrix.conj().T, rank)
     return rows.conj().T, values
 
 
@@ -184,8 +229,7 @@ def _weighted_frame(active, weight, kept, action_tol=None):
 
     def _with_null(_):
         if active.shape[1] > active.shape[0]:
-            _, r_t = qr(active.T.conj())
-            r_mat = r_t.T.conj()
+            r_mat = qr_r(active.T.conj()).T.conj()
         else:
             r_mat = active
         u_act = jnp.where(obs_mask[None, :], u_obs, 0.0)
@@ -273,6 +317,11 @@ class TraceFrame(NamedTuple):
         if stride == 1:
             return phase * (rows - change)
         return phase * rows.at[:, ::stride].add(-change)
+
+    def apply_left(self, cols, *, inverse=False):
+        phase = self.phase if inverse else self.phase.conj()
+        change = jnp.outer(self.beta * self.vector, self.vector.conj() @ cols)
+        return phase * (cols - change)
 
 
 def _supported_split(matrix, cap, weight, threshold, *, measured_state=None, column_scale=None, extent=None,
@@ -510,17 +559,8 @@ def _cut_left(matrix, cap, *, include=None, action=None, weight=None):
     return q, q.conj().T @ matrix
 
 
-def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=False, trace_stride=1):
-    """Golub-Hoffman-Stewart optimal rank-<=cap cut `M ~= L Q` preserving `(L Q) t == M t`.
-
-    A compact covector sets `t[::trace_stride]`; its other entries are zero.
-    Active rows are orthonormal and `Q t == tau e_0` with real nonnegative tau.
-    `active=True` sets unused rows to zero so an empty state direction cannot carry trace.
-    Minimizes `||(M - L Q) W^H||_F` (or `||M - L Q||_F` when `weight is None`).
-    In the full-column fast path (`columns <= min(cap, rows)`), `Q` is a square isometry so
-    `L Q == M` exactly and `tau == ||t||`. Otherwise, when `M t == 0` within dot-product
-    backward error (or `t == 0`), uses all `cap` directions with `tau == 0`.
-    """
+@partial(jax.jit, static_argnames=('cap', 'pad', 'active', 'trace_stride', 'trim_tol'))
+def _cut_anchored_core(matrix, covector, cap=16, *, weight=None, pad=False, active=False, trace_stride=1, trim_tol=0.0):
     rows, columns = matrix.shape
     dtype = jnp.result_type(matrix, covector)
     if weight is not None:
@@ -534,17 +574,20 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
     has_t = t_norm > 0
     rotation = TraceFrame.from_unit(that)
     real_dtype = matrix.real.dtype
+    active_mode = bool(active or trim_tol)
+    rank_dtype = jnp.zeros((), dtype=int).dtype
 
     k_out = min(cap, rows, columns)
     if k_out == 0:
         left = jnp.zeros((rows, 0), dtype=dtype)
         basis = jnp.zeros((0, columns), dtype=dtype)
         tau0 = jnp.asarray(0.0, dtype=real_dtype)
-        return (*_pad_cut_factors(left, basis, cap), tau0) if pad else (left, basis, tau0)
+        r0 = jnp.asarray(0, dtype=rank_dtype)
+        return (*_pad_cut_factors(left, basis, cap), tau0, r0) if pad else (left, basis, tau0, r0)
 
     m_trace = matrix[:, ::trace_stride]
     image = m_trace @ that
-    if not active and columns <= min(cap, rows):
+    if not active_mode and columns <= min(cap, rows):
         eye_c = jnp.eye(columns, dtype=dtype)
         left, basis, tau = lax.cond(
             has_t,
@@ -553,7 +596,8 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
             lambda _: (matrix, eye_c, jnp.asarray(0.0, dtype=real_dtype)),
             None,
         )
-        return (*_pad_cut_factors(left, basis, cap), tau) if pad else (left, basis, tau)
+        rc = jnp.asarray(columns, dtype=rank_dtype)
+        return (*_pad_cut_factors(left, basis, cap), tau, rc) if pad else (left, basis, tau, rc)
 
     m_rot = rotation.apply(matrix, stride=trace_stride).at[:, 0].set(image)
     w_rot = None if weight is None else rotation.apply(weight, stride=trace_stride)
@@ -564,12 +608,15 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
     gamma_n = columns * jnp.finfo(dtype).eps
     has_m0 = has_t & (m0_n > gamma_n * bound_n)
 
-    threshold = max(rows, columns) * jnp.finfo(dtype).eps * unit_norm(matrix.ravel())[1] if active else 0
+    threshold = (trim_tol or max(rows, columns) * jnp.finfo(dtype).eps) * unit_norm(matrix.ravel())[1] if active_mode else 0
+    rank_dtype = jnp.zeros((), dtype=int).dtype
 
     def residual_split(m, k, w, column_scale=None):
-        if active:
-            return _supported_split(m, k, w, threshold, column_scale=column_scale)[:2]
-        return _cut_unconstrained(m, k, w)
+        if active_mode:
+            left, right, rank = _supported_split(m, k, w, threshold, column_scale=column_scale)
+            return left, right, jnp.asarray(rank, dtype=rank_dtype)
+        left, right = _cut_unconstrained(m, k, w)
+        return left, right, jnp.asarray(right.shape[0], dtype=rank_dtype)
 
     def _with_m0(_):
         tail = m_rot[:, 1:]
@@ -578,17 +625,17 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
         if k_sub == 0:
             l_sub = jnp.zeros((rows, 0), dtype=dtype)
             v_sub = jnp.zeros((0, columns - 1), dtype=dtype)
+            r_sub = jnp.asarray(0, dtype=rank_dtype)
         else:
             # In this frame the constrained column is ||Mt|| e₀. Its row
             # has already been kept. Only the (rows-1) x (columns-1) block
             # enters the free cut, including its rank and weight tests.
             row_frame = TraceFrame.from_unit(u0)
-            residual = row_frame.apply(tail.conj().T).conj().T[1:]
+            residual = row_frame.apply_left(tail)[1:]
             column_scale = (unit_norm(tail.T)[1]
-                            if active and w_sub is not None and k_sub >= min(residual.shape) else None)
-            small_left, v_sub = residual_split(residual, k_sub, w_sub, column_scale)
-            l_sub = row_frame.apply(jnp.pad(small_left.conj().T, ((0, 0), (1, 0))),
-                                    inverse=True).conj().T
+                            if active_mode and w_sub is not None and k_sub >= min(residual.shape) else None)
+            small_left, v_sub, r_sub = residual_split(residual, k_sub, w_sub, column_scale)
+            l_sub = row_frame.apply_left(jnp.pad(small_left, ((1, 0), (0, 0))), inverse=True)
         r0_tail = v0_tail - v_sub.conj().T @ (v_sub @ v0_tail)
         r0_tail = r0_tail - v_sub.conj().T @ (v_sub @ r0_tail)
         r0 = jnp.concatenate((m0_n[None].astype(dtype), r0_tail))
@@ -596,34 +643,59 @@ def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=Fa
         tau_val = (q0[0].real * t_norm).astype(real_dtype)
         q_rot = jnp.vstack((q0.conj()[None, :], jnp.pad(v_sub, ((0, 0), (1, 0)))))
         l_mat = jnp.concatenate(((r0_n * u0)[:, None], jnp.outer(u0, (v_sub @ v0_tail).conj()) + l_sub), axis=1)
-        return l_mat, rotation.apply(q_rot, inverse=True, stride=trace_stride), tau_val
+        return l_mat, rotation.apply(q_rot, inverse=True, stride=trace_stride), tau_val, r_sub + jnp.asarray(1, dtype=rank_dtype)
 
     def _without_m0(_):
-        l_sub, v_sub = residual_split(m_rot[:, 1:], k_out, w_sub)
+        l_sub, v_sub, r_sub = residual_split(m_rot[:, 1:], k_out, w_sub)
         q_rot = jnp.pad(v_sub, ((0, 0), (1, 0)))
         l_sub, q_rot = _pad_cut_factors(l_sub, q_rot, k_out)
-        return l_sub, rotation.apply(q_rot, inverse=True, stride=trace_stride), jnp.asarray(0.0, dtype=real_dtype)
+        return l_sub, rotation.apply(q_rot, inverse=True, stride=trace_stride), jnp.asarray(0.0, dtype=real_dtype), r_sub
 
     def _unconstrained(_):
-        l_u, q_u = residual_split(matrix, k_out, weight)
-        return l_u, q_u, jnp.asarray(0.0, dtype=real_dtype)
+        l_u, q_u, r_u = residual_split(matrix, k_out, weight)
+        return l_u, q_u, jnp.asarray(0.0, dtype=real_dtype), r_u
 
     if jax.default_backend() == 'gpu':
-        # Dispatch each factorization once for a batch that contains its
-        # support class. The lane mask also covers nested disorder batches.
-        zeros = (jnp.zeros((rows, k_out), dtype), jnp.zeros((k_out, columns), dtype),
-                 jnp.zeros((), real_dtype))
-        def active_cut(mask, factor):
-            return lax.cond(_all_lanes(~mask), lambda _: zeros, factor, None)
-        measured = active_cut(has_m0, _with_m0)
-        dark = active_cut(has_t & ~has_m0, _without_m0)
-        free = active_cut(~has_t, _unconstrained)
-        left, basis, tau = jax.tree.map(
-            lambda m, d, f: jnp.where(has_m0, m, jnp.where(has_t, d, f)), measured, dark, free)
+        # Fast path when every lane has a supported trace image (98%+ of modes):
+        # 1 predicate sync instead of 3, with exact mixed-lane fallback.
+        def _mixed(_):
+            zeros = (jnp.zeros((rows, k_out), dtype), jnp.zeros((k_out, columns), dtype),
+                     jnp.zeros((), real_dtype), jnp.zeros((), rank_dtype))
+            def active_cut(mask, factor):
+                return lax.cond(_all_lanes(~mask), lambda _: zeros, factor, None)
+            measured = active_cut(has_m0, _with_m0)
+            dark = active_cut(has_t & ~has_m0, _without_m0)
+            free = active_cut(~has_t, _unconstrained)
+            return jax.tree.map(
+                lambda m, d, f: jnp.where(has_m0, m, jnp.where(has_t, d, f)), measured, dark, free)
+
+        left, basis, tau, rank = lax.cond(_all_lanes(has_m0), _with_m0, _mixed, None)
     else:
-        left, basis, tau = lax.cond(
+        left, basis, tau, rank = lax.cond(
             has_t, lambda _: lax.cond(has_m0, _with_m0, _without_m0, None), _unconstrained, None)
-    return (*_pad_cut_factors(left, basis, cap), tau) if pad else (left, basis, tau)
+    if trim_tol and not pad:
+        return left, basis, tau, rank
+    return (*_pad_cut_factors(left, basis, cap), tau, rank) if pad else (left, basis, tau, rank)
+
+
+def _cut_anchored(matrix, covector, cap=16, *, weight=None, pad=False, active=False, trace_stride=1, trim_tol=0.0):
+    """Golub-Hoffman-Stewart optimal rank-<=cap cut `M ~= L Q` preserving `(L Q) t == M t`.
+
+    A compact covector sets `t[::trace_stride]`; its other entries are zero.
+    Active rows are orthonormal and `Q t == tau e_0` with real nonnegative tau.
+    `active=True` sets unused rows to zero so an empty state direction cannot carry trace.
+    Minimizes `||(M - L Q) W^H||_F` (or `||M - L Q||_F` when `weight is None`).
+    In the full-column fast path (`columns <= min(cap, rows)`), `Q` is a square isometry so
+    `L Q == M` exactly and `tau == ||t||`. Otherwise, when `M t == 0` within dot-product
+    backward error (or `t == 0`), uses all `cap` directions with `tau == 0`.
+    """
+    left, basis, tau, rank = _cut_anchored_core(
+        matrix, covector, cap, weight=weight, pad=pad, active=active,
+        trace_stride=trace_stride, trim_tol=trim_tol)
+    if trim_tol and not pad:
+        width = max(1, int(rank))
+        return left[:, :width], basis[:width], tau
+    return left, basis, tau
 
 
 @jax.jit
@@ -695,10 +767,12 @@ def _sketch_width(rows, cols, rank, exact):
     width = rank + _OVERSAMPLE
     if exact is True or width >= short:
         return 0
-    # Bidiagonalizing the full matrix versus three rectangular products and
+    # Bidiagonalizing the full matrix versus (2q+1) rectangular products and
     # the thin QR/SVDs of the trial space, counted in real multiply-add work.
     dense = 4 * long * short**2
-    sampled = 6 * rows * cols * width + 4 * (2 * rows + cols) * width**2 + 22 * width**3
+    sampled = (2 * (2 * _SKETCH_POWER_ITERS + 1) * rows * cols * width
+               + 4 * (_SKETCH_POWER_ITERS * (rows + cols) + rows) * width**2
+               + 22 * width**3)
     return width if exact is False or sampled < dense else 0
 
 
@@ -713,31 +787,58 @@ def _thin_right_svd(x_mat, rank):
     """Exact leading `rank` right singular vectors and singular values of `x_mat` (no `X^H X`)."""
     rows, cols = x_mat.shape
     backend = jax.default_backend()
-    # CUDA batches Jacobi factorizations through 32 x 32. Keep any surplus
-    # null vectors in the QR completion outside this small square problem.
-    small_cuda = backend == 'gpu' and min(rows, cols) <= 32 < max(rows, cols)
     if rows == 0:
         return jnp.eye(rank, cols, dtype=x_mat.dtype), jnp.zeros(rank, dtype=x_mat.real.dtype)
+    if (backend == 'gpu' and x_mat.dtype == jnp.complex128
+            and not (cols > 32 >= rows) and _gpu_ffi.svd_left_supports(cols, rows)):
+        v, sv = _gpu_ffi.svd_left(x_mat.conj().T)
+        return v[:, :rank].conj().T, sv[:rank]
+    # CUDA FFI batches complex128 Jacobi SVDs up to 64 x 64 (cuSOLVER up to 32 x 32).
+    # Keep any surplus null vectors in the QR completion outside this small square problem.
+    short, long = (rows, cols) if rows <= cols else (cols, rows)
+    small_cuda = backend == 'gpu' and short < long and (
+        short <= 32 or (x_mat.dtype == jnp.complex128 and _gpu_ffi.svd_left_supports(short, short))
+    )
     if rows < rank and not small_cuda:
         x_mat = jnp.pad(x_mat, ((0, rank - rows), (0, 0)))
         rows = rank
     reduce = small_cuda or (backend == 'cpu' and max(rows, cols) > 2 * min(rows, cols))
-    alg = lax.linalg.SvdAlgorithm.QR if backend == 'cpu' else None
-    lift = None
+    alg = lax.linalg.SvdAlgorithm.QR
+    lift = packed = None
     if reduce and rows > cols:
-        _, x_mat = qr(x_mat)
+        x_mat = qr_r(x_mat)
     elif reduce:
         adjoint = x_mat.conj().T
-        lift, r = _householder_qr(adjoint, rank) if rows < rank else qr(adjoint)
+        if backend == 'cpu' and rank < rows:
+            raw, taus = jnp.linalg.qr(adjoint, mode='raw')
+            packed = raw.T
+            r = jnp.triu(packed[:rows])
+        else:
+            lift, r = _householder_qr(adjoint, rank) if rows < rank else qr(adjoint)
         x_mat = r.conj().T
-    _, sv, vh = lax.linalg.svd(x_mat, full_matrices=False, algorithm=alg)
-    right = vh[:rank]
-    if lift is not None:
+    if (backend == 'gpu' and x_mat.dtype == jnp.complex128
+            and _gpu_ffi.svd_left_supports(x_mat.shape[1], x_mat.shape[0])):
+        v, sv = _gpu_ffi.svd_left(x_mat.conj().T)
+        right, sv = v[:, :rank].conj().T, sv[:rank]
+    else:
+        if backend == 'gpu':
+            # cuSOLVER QR-based gesvd can hang on nonfinite entries; sanitize and mask per lane.
+            finite = jnp.all(jnp.isfinite(x_mat))
+            _, sv, vh = lax.linalg.svd(jnp.where(finite, x_mat, 0), full_matrices=False, algorithm=alg)
+            right = jnp.where(finite, vh[:rank], jnp.nan)
+            sv = jnp.where(finite, sv[:rank], jnp.nan)
+        else:
+            _, sv, vh = lax.linalg.svd(x_mat, full_matrices=False, algorithm=alg)
+            right, sv = vh[:rank], sv[:rank]
+    if packed is not None:
+        subspace = jnp.pad(right.conj().T, ((0, cols - rows), (0, 0)))
+        right = lax.linalg.ormqr(packed, taus, subspace).conj().T
+    elif lift is not None:
         right = right @ lift[:, :rows].conj().T
         if rows < rank:
             right = jnp.concatenate((right, lift[:, rows:].conj().T))
             sv = jnp.pad(sv, (0, rank - rows))
-    return right, sv[:rank]
+    return right, sv
 
 
 def _normal_probe(key, shape, dtype):
@@ -745,6 +846,19 @@ def _normal_probe(key, shape, dtype):
         parts = jax.random.normal(key, (2, *shape), dtype=jnp.empty((), dtype=dtype).real.dtype)
         return lax.complex(*parts)
     return jax.random.normal(key, shape, dtype=dtype)
+
+
+def exact_right_basis(x_mat, cap, *, return_head=True):
+    """Exact leading right frame (and optional square-root head) of `x_mat`."""
+    rows, cols = x_mat.shape
+    rank = min(cap, cols)
+    if cols <= cap:
+        basis = jnp.eye(cols, dtype=x_mat.dtype)
+        head = qr_r(x_mat) if return_head else None
+    else:
+        basis, singular = _thin_right_svd(x_mat, rank)
+        head = jnp.diag(singular).astype(basis.dtype)[:min(rows, rank)] if return_head else None
+    return (basis, head) if return_head else basis
 
 
 def sketch_basis(tails, left_gram, cap, *, key=None, test=None, exact=None,
@@ -762,9 +876,9 @@ def sketch_basis(tails, left_gram, cap, *, key=None, test=None, exact=None,
     rank = min(cap, cols)
     x_mat = jnp.einsum('tab,tbc->tac', c_fac, tails).reshape(rows, cols)
     if cols <= cap:
-        basis, overlap = jnp.eye(cols, dtype=tails.dtype), tails
-        if return_head:
-            _, head = qr(x_mat)
+        basis, head = exact_right_basis(x_mat, cap, return_head=True) if return_head else (
+            exact_right_basis(x_mat, cap, return_head=False), None)
+        overlap = tails
     else:
         width = _sketch_width(rows, cols, rank, exact)
         if width:
@@ -773,17 +887,18 @@ def sketch_basis(tails, left_gram, cap, *, key=None, test=None, exact=None,
             # Thin QR completes a user-supplied trial with fewer than rank
             # columns. The retained frame keeps its prescribed interface width.
             trial = jnp.pad(test, ((0, 0), (0, rank - test.shape[1]))) if test.shape[1] < rank else test
-            # Sample the range, pull it back to the right, and evaluate
-            # the original square-root measurement on that orthonormal trial.
-            left, _ = qr(x_mat @ trial)
-            trial, _ = qr(x_mat.conj().T @ left)
+            # Sample the range with orthonormalized subspace iterations so the
+            # retained right frame is invariant to upstream right-gauge rotations.
+            for _ in range(_SKETCH_POWER_ITERS):
+                left, _ = qr(x_mat @ trial)
+                trial, _ = qr(x_mat.conj().T @ left)
             right, singular = _thin_right_svd(x_mat @ trial, rank)
             basis = right @ trial.conj().T
+            head = jnp.diag(singular).astype(basis.dtype)[:min(rows, rank)] if return_head else None
         else:
-            basis, singular = _thin_right_svd(x_mat, rank)
+            basis, head = exact_right_basis(x_mat, cap, return_head=True) if return_head else (
+                exact_right_basis(x_mat, cap, return_head=False), None)
         overlap = jnp.einsum('tac,kc->tak', tails, basis.conj())
-        if return_head:
-            head = jnp.diag(singular).astype(basis.dtype)[:min(rows, rank)]
 
     if not return_head:
         return basis, overlap
@@ -794,11 +909,12 @@ def sketch_basis(tails, left_gram, cap, *, key=None, test=None, exact=None,
 
 def pad_chain(chain, bond):
     """Stack or zero-pad a chain to (..., L, bond, d, bond)."""
-    if isinstance(chain, jnp.ndarray):
+    if isinstance(chain, (jax.Array, np.ndarray)):
         left, _, right = chain.shape[-3:]
         if left == right == bond:
             return chain
-        return jnp.pad(chain, ((0, 0),) * (chain.ndim - 3) + ((0, bond - left), (0, 0), (0, bond - right)))
+        pad = ((0, 0),) * (chain.ndim - 3) + ((0, bond - left), (0, 0), (0, bond - right))
+        return np.pad(chain, pad) if isinstance(chain, np.ndarray) else jnp.pad(chain, pad)
     return jnp.stack([
         jnp.pad(core, ((0, bond - core.shape[0]), (0, 0), (0, bond - core.shape[2])))
         for core in chain
@@ -807,20 +923,20 @@ def pad_chain(chain, bond):
 
 def _fit_chain(chains, boundary, probes, cap, exact, from_gram):
     """QR marginals toward the tip, followed by square-root cuts toward the root."""
-    packed = isinstance(chains, jax.Array)
+    packed = isinstance(chains, (jax.Array, np.ndarray))
     terms, bond = chains[0].shape[:2]
     factors = _gram_sqrt_factor(boundary) if from_gram else boundary
     factors = factors.astype(jnp.result_type(chains[0], factors))
     if packed and factors.shape[1] != bond:
         # Represent a rectangular boundary as a square factor for the static scan.
         if factors.shape[1] > bond:
-            _, factors = jax.vmap(qr)(factors)
+            factors = jax.vmap(qr_r)(factors)
         else:
             factors = jnp.pad(factors, ((0, 0), (0, bond - factors.shape[1]), (0, 0)))
 
     def left_step(factor, core):
         moved = jnp.einsum('tab,tbps->taps', factor, core).reshape(terms, -1, core.shape[-1])
-        _, following = jax.vmap(qr)(moved)
+        following = jax.vmap(qr_r)(moved)
         return unit_factors(following), factor
 
     def right_step(overlap, data):
@@ -877,7 +993,7 @@ def compress_chain(chains, grams, cap, *, seed=0, metric=None, adjoint_guide=Fal
     Supply either a positive semidefinite boundary Gram or its square-root
     factor C with G = Cᴴ C. A provided factor retains the original precision.
     """
-    packed = isinstance(chains, jax.Array)
+    packed = isinstance(chains, (jax.Array, np.ndarray))
     if adjoint_guide:
         chains = _map_chain(chains, metric, 2, True, packed)
     from_gram = left_factor is None

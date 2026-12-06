@@ -13,12 +13,12 @@ Here $\rho_S(t_k)$ is the reduced density matrix of an $N$-level system, and $\o
 For clarity we use the notation of a density operator, but every equation below applies identically to any linear open-system TN representation with linear readout of $\rho_S$, including auxiliary operator hierarchies (HEOM) and path-integral contractions.
 We first take $T$ to be time-independent. For a sequence of propagators and pulses, the adjoint of each operation enters in reverse order.
 
-\begin{figure}[tbp]
+\begin{figure*}[t]
   \centering
-  \fbox{$\{z_i,w_i\}\ \longrightarrow\ Q_A=\sum_i w_i\operatorname{Tr}_B|z_i\rangle\langle z_i|\ \longrightarrow\ Q_A^{1/2}M_\perp\ \longrightarrow\ \widetilde{M}_\perp$}
-  \caption{A local truncation across a partition $A|B$. The pilots determine a measurement factor on $A$. Its action on the current state residual selects the retained subspace.}
+  \includegraphics[width=\textwidth]{figures/fig_tnbt.pdf}
+  \caption{Tensor-network balanced truncation (TNBT). (a)~Forward evolution $T^k$ from $|\rho_0\rangle\!\rangle$ and backward adjoint evolution $(T^\dagger)^\tau$ from target or random system observables $O$ and bath traces $\operatorname{Tr}_B$ meet across a bipartition cut $A|B$ at time $t_k$, defining the observability factor $Q_A^{1/2}$. (b)~Applicable across topologies (e.g., comb and CCTEMPO), each local cut pins the conserved trace $m_0$ and compresses the residual $M_\perp$ under $Q_A^{1/2}$ to rank~$r$. (c)~Unlike unweighted SVD ($G = I$), TNBT ($G = Q_A$) discards large unobservable modes and retains small modes that govern future reduced system dynamics.}
   \label{fig:tnbt}
-\end{figure}
+\end{figure*}
 
 Suppose a bond truncation at step $k$ introduces an error $\delta\rho$.
 After $\tau$ subsequent steps, this error shifts the reduced system state by $\delta\rho_S(t_{k+\tau}) = \operatorname{Tr}_B[T^\tau \delta\rho]$.
@@ -30,14 +30,16 @@ Choose a finite set of measured lags $\mathcal T$ and nonnegative quadrature wei
 where $\bbraket{A}{B} = \operatorname{Tr}(A^\dagger B)$ and $\|A\|_F^2 = \bbraket{A}{A}$.
 For a closed unitary evolution ($T = U$, no bath trace), $\|\delta\rho(t_{k+\tau})\|_F = \|\delta\rho\|_F$ for all $\tau$, so Eq.~\eqref{eq:future_error} reduces to standard SVD.
 
-To write Eq.~\eqref{eq:future_error} as a quadratic form in $\delta\rho$, we insert a resolution of the identity on the traceless system operators.
-Let $O$ be a random traceless Hermitian observable drawn from a traceless 2-design, satisfying $\operatorname{Tr} O = 0$ and
+To write Eq.~\eqref{eq:future_error} as a quadratic form in $\delta\rho$, we insert a resolution of the identity on system operators.
+When specific physical observables $\{O_j\}$ are targeted (such as emission intensity, position moments, or optical transition dipoles), we weight directly by $\sum_j \kket{O_j}\bbra{O_j}$.
+When the full reduced density matrix $\rho_S(t)$ is targeted, we use either a complete orthonormal operator basis or a stochastic trace (Hutchinson) estimator with isotropic random observables $O$ satisfying
 \begin{equation}
-  \Exp_O\!\left[\kket{O}\bbra{O}\right] = \mathcal{I}_S - \frac{1}{N}\kket{I_S}\bbra{I_S},
+  \Exp_O\!\left[\kket{O}\bbra{O}\right] = \mathcal{I}_S,
   \label{eq:2design}
 \end{equation}
-where $\mathcal{I}_S$ is the identity superoperator on the system and $I_S$ is the $N\times N$ identity matrix.
-For any traceless error $\delta\rho_S$ ($\bbraket{I_S}{\delta\rho_S} = 0$), inserting Eq.~\eqref{eq:2design} into $\|\delta\rho_S(t_{k+\tau})\|_F^2$ and switching to the Heisenberg picture gives
+where $\mathcal{I}_S$ is the identity superoperator on the system.
+For trace-preserving dynamics where the trace is conserved separately ($\bbraket{I_S}{\delta\rho_S} = 0$), we remove the non-decaying identity mode $I_S$ and restrict $O$ to the traceless Hermitian subspace ($\Exp_O[\kket{O}\bbra{O}] = \mathcal{I}_S - \tfrac{1}{N}\kket{I_S}\bbra{I_S}$), realized for instance by Gaussian traceless Hermitian matrices or state 2-designs.
+Inserting Eq.~\eqref{eq:2design} into $\|\delta\rho_S(t_{k+\tau})\|_F^2$ and switching to the Heisenberg picture gives
 \begin{align}
   \|\delta\rho_S(t_{k+\tau})\|_F^2
   &= \Exp_O\!\left[\left|\bbraket{O}{\delta\rho_S(t_{k+\tau})}\right|^2\right] \nonumber \\
@@ -58,7 +60,7 @@ Summing Eq.~\eqref{eq:heisenberg} with the declared weights gives the future-err
   \label{eq:gramian}
 \end{equation}
 where $Q$ is the observability Gramian~\cite{moore_1981_principal,antoulas_2005_approximation}.
-A complete orthonormal traceless Hermitian frame realizes the system resolution of identity exactly. A finite ensemble of random observables estimates it. For selected outputs $c_j$, replace the expectation by their weighted outer products. With future operations $\Phi_{j\leftarrow k}$, each measured channel contributes $z_{jk}z_{jk}^\dagger$ with $z_{jk}=\Phi_{j\leftarrow k}^\dagger c_j$. This definition permits nonuniform times, noncommuting pulse operations and undamped baths. An infinite sum requires decay of the measured directions on the admissible error subspace. Dissipation can coexist with observable stationary states.
+With future operations $\Phi_{j\leftarrow k}$, each measured output channel $c_j$ contributes $z_{jk}z_{jk}^\dagger$ with $z_{jk}=\Phi_{j\leftarrow k}^\dagger c_j$. This definition permits nonuniform times, noncommuting pulse operations and undamped baths. An infinite sum requires decay of the measured directions on the admissible error subspace. Dissipation can coexist with observable stationary states.
 
 \paragraph{Conserved functionals.}
 For a density operator the constraint on each cut is preservation of the physical trace. A right-side covector $t$ defines the evaluation $M t$ of a local state matrix $M$. A split can fix the direction $t$ in the new coordinates, or retain the image $M t$ and use the remaining rank for the weighted residual. Pinning $t$ itself also transports this functional for later states. During an electronic step the bath arms are fixed. In a hard-core population sector $(n,n)$ the restricted trace is the electronic identity tensored with the physical trace pulled back onto each arm. Each reachable diagonal bond charge $(a,a)$ has one partial identity. On a side of $j$ sites containing $a$ excitations, its empty and occupied parent blocks have amplitudes $\sqrt{(j-a)/j}$ and $\sqrt{a/j}$. Both sweep orientations retain this direction, including during bond expansion. The adjoint backbone retains the stationary physical identity in dual coordinates. For each diagonal site or bond generator $K_c$, the Krylov update starts from $K_c x$ and evaluates $x-ih\,\varphi_1(-ihK_c)K_cx$ for the signed substep $h$. Its increment lies in the range of the unmodified Hermitian commutator. Optical coherence sectors are measured through a dipole pairing. These evaluations have different physical meanings.

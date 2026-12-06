@@ -13,12 +13,21 @@ TRAJECTORIES = {
 }
 
 
-def load_case(temp_k, variant='s1', *, t_max_fs=1000., dt_out_fs=1.):
-    """Load a matching Hamiltonian, preparation, fitted bath and untouched author array."""
+def case_files(temp_k, variant):
     if (temp_k, variant) not in TRAJECTORIES:
         raise ValueError(f'No deposited {variant} trajectory at {temp_k} K.')
     h_file = 'hamiltonian_refined_table_s4.csv' if variant == 's4' else 'hamiltonian_table_s1.csv'
-    h = np.loadtxt(DATA / h_file, delimiter=',', skiprows=1)[:, 1:]
+    files = dict(hamiltonian=DATA / h_file, modes=DATA / f'pseudomodes_{temp_k}K.csv',
+                 reference=DATA / f'dampf_site_density_{temp_k}K.npz')
+    if variant != 'e7':
+        files['dipoles'] = DATA / 'site_dipoles.csv'
+    return files
+
+
+def load_case(temp_k, variant='s1', *, t_max_fs=1000., dt_out_fs=1.):
+    """Load a matching Hamiltonian, preparation, fitted bath and untouched author array."""
+    files = case_files(temp_k, variant)
+    h = np.loadtxt(files['hamiltonian'], delimiter=',', skiprows=1)[:, 1:]
     h -= 11000. * np.eye(len(h))
     _, u = np.linalg.eigh(h)
     # The largest-magnitude site amplitude of each real eigenvector is positive.
@@ -26,14 +35,14 @@ def load_case(temp_k, variant='s1', *, t_max_fs=1000., dt_out_fs=1.):
     if variant == 'e7':
         psi = u[:, -1]
     else:
-        dipoles = np.loadtxt(DATA / 'site_dipoles.csv', delimiter=',', skiprows=1)[:, 1:]
+        dipoles = np.loadtxt(files['dipoles'], delimiter=',', skiprows=1)[:, 1:]
         psi = dipoles @ [0.25, 0.85, 0.]
     rho0 = np.outer(psi, psi) / (psi @ psi)
-    modes = np.loadtxt(DATA / f'pseudomodes_{temp_k}K.csv', delimiter=',', skiprows=1)
+    modes = np.loadtxt(files['modes'], delimiter=',', skiprows=1)
     bath = dict(zip(('freq', 'rate', 'hr', 'temp'), modes[:, 1:].T, strict=True))
     case = dict(hamiltonian=h, rho0=rho0, bath=bath, t_max=t_max_fs, dt_out=dt_out_fs)
     key, grid = TRAJECTORIES[temp_k, variant]
-    with np.load(DATA / f'dampf_site_density_{temp_k}K.npz') as archive:
+    with np.load(files['reference']) as archive:
         return case, u, archive[grid], archive[key]
 
 
@@ -82,3 +91,20 @@ def score(times, rhos, ref_times, ref_rhos, eigenvectors):
             exciton_36_max_error=float(np.abs(de[:, 2, 5]).max()),
         )
     return scores
+
+
+def score_8fs(times, rhos, ref_times, ref_rhos, eigenvectors, *, end_fs):
+    """Score every positive native 8 fs endpoint in the declared FMO window."""
+    times, rhos = np.asarray(times), np.asarray(rhos)
+    if not np.isfinite(end_fs) or end_fs < 0 or rhos.shape != (len(times), 7, 7):
+        raise ValueError('Use a nonnegative window and one 7×7 density for each FMO time.')
+    grid = np.arange(0., end_fs + 1e-9, 8.)
+    if times.ndim != 1 or not len(times) or not np.isfinite(times).all() or not np.all(np.diff(times) > 0):
+        raise ValueError('Use a finite increasing native FMO time axis.')
+    indices = np.searchsorted(times, grid - 1e-9)
+    if indices[-1] >= len(times) or not np.allclose(times[indices], grid, atol=1e-9, rtol=0):
+        raise ValueError('The trajectory must contain every native 8 fs scoring endpoint.')
+    scores = score(grid, rhos[indices], ref_times, ref_rhos, eigenvectors)
+    if scores['n_scored'] != len(grid) - 1:
+        raise ValueError('The DAMPF reference must contain every positive native 8 fs scoring endpoint.')
+    return dict(scores, score_step_fs=8.)

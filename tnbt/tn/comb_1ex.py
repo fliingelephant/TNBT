@@ -1158,8 +1158,12 @@ def _apply_onsite_phase(root, phase):
 
 
 @partial(jax.jit, static_argnames=('cap', 'exact', 'center_right', 'swap'))
-def _pair_gate_swap(root_l, root_r, phi, cap, exact, center_right, prefix_sites, suffix_sites, swap=True):
-    """Exact 2-site unitary `exp(-i (phi |A><B| + phi^* |B><A|))` (optionally composed with site SWAP) and split."""
+def _pair_gate_swap(root_l, root_r, phi, cap, exact, center_right, prefix_sites, suffix_sites, swap=True,
+                    *, right_weights=None):
+    """Apply the two-site hopping unitary, optionally swap, and split in the chosen direction.
+
+    A right-isometric split can use square-root weights in the outgoing Hermitian sector coordinates.
+    """
     if jnp.iscomplexobj(phi):
         mag = jnp.abs(phi)
         phase = jnp.where(mag > 0.0, phi / jnp.where(mag > 0.0, mag, 1.0), 1.0 + 0.0j)
@@ -1230,6 +1234,7 @@ def _pair_gate_swap(root_l, root_r, phi, cap, exact, center_right, prefix_sites,
         b_r_dims = {r: swapped[left_keys[0], m, r].shape[3] for r in right_keys}
         a_left = swapped[left_keys[0], m, right_keys[0]].shape[1]
         a_right = swapped[left_keys[0], m, right_keys[0]].shape[2]
+        weight = None if right_weights is None else right_weights[m]
 
         if m == 0:
             cols_blocks = {
@@ -1251,7 +1256,9 @@ def _pair_gate_swap(root_l, root_r, phi, cap, exact, center_right, prefix_sites,
                     sites_f = jnp.asarray(suffix_sites, dtype=mat.dtype)
                     sine, cosine = jnp.sqrt(1.0 / sites_f), jnp.sqrt((sites_f - 1.0) / sites_f)
                     mat = _givens(mat, pop_col, cosine, sine, 1)
-                q_l, r_fac = bt.cut(mat, cap=cap, exact=exact)
+                    if weight is not None:
+                        weight = _givens(weight, pop_col, cosine, sine, 1)
+                q_l, r_fac = bt._cut(mat, cap=cap, exact=exact, weight=weight)
                 if rotate_trace:
                     r_fac = _givens(r_fac, pop_col, cosine, -sine, 1)
             rank = q_l.shape[1]
@@ -1283,7 +1290,7 @@ def _pair_gate_swap(root_l, root_r, phi, cap, exact, center_right, prefix_sites,
                 if rotate_trace:
                     q_l = _givens(q_l, prefix_row, sine, -cosine, 0)
             else:
-                q_l, r_fac = bt.cut(mat, cap=cap, exact=exact)
+                q_l, r_fac = bt._cut(mat, cap=cap, exact=exact, weight=weight)
             rank = q_l.shape[1]
             for (l, _), blk in _unpack(q_l, row_layout, 0, row_inv).items():
                 blk3 = blk.reshape(b_l_dims[l], a_left, rank)
@@ -1305,7 +1312,7 @@ def _pair_gate_swap(root_l, root_r, phi, cap, exact, center_right, prefix_sites,
                 r_t, q_lt = bt.svd_right(mat.T.conj(), cap)
                 q_l, r_fac = q_lt.T.conj(), r_t.T.conj()
             else:
-                q_l, r_fac = bt.svd_right(mat, cap)
+                q_l, r_fac = bt._cut(mat, cap=cap, weight=weight)
             rank = q_l.shape[1]
             off = 0
             for l, sz in row_offsets:
@@ -1393,7 +1400,7 @@ def _backbone_left_factor_step(left_factors, site_blocks):
     nxt = {}
     for r, plist in pieces.items():
         stacked = plist[0] if len(plist) == 1 else jnp.concatenate(plist, axis=1)
-        _, nxt[r] = jax.vmap(bt.qr)(stacked)
+        nxt[r] = jax.vmap(bt.qr_r)(stacked)
     if 1 in nxt:
         nxt[2] = nxt[1].conj()
     return bt.unit_factors(nxt)
@@ -1414,7 +1421,7 @@ def _compress_backbone_site(site_blocks, left_factors, right_overlap, site, cap,
         tails, layout, inverse = _pack(sub_flat, 2, real=real_bond)
         rank = min(cap, tails.shape[2])
         basis, heads[q], ov = bt.sketch_basis(
-            tails, None, cap, key=jax.random.key(seed + 31 * site + q), left_factor=left_factors[q],
+            tails, None, cap, key=jax.random.key(seed + 31 * site + q), left_factor=left_factors[q], exact=True,
         )
         for k, block in _unpack(basis, layout, 1, inverse).items():
             block = block.reshape(rank, *sub_shapes[k])

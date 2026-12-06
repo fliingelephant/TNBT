@@ -241,8 +241,51 @@ def test_packed_ragged_cbe_preserves_generator_and_trial(reverse):
         # The compact physical columns consume consecutive rows of this charge's Gaussian stream.
         omega = np.asarray(streams[qi, :generator.shape[1]*samples]).reshape(-1, samples)
         basis = np.linalg.qr(generator @ omega, mode='reduced')[0]
+        if samples < min(generator.shape):
+            for _ in range(tdvp._CBE_POWER_ITERS):
+                right_q = np.linalg.qr((basis.conj().T @ generator).conj().T, mode='reduced')[0]
+                basis = np.linalg.qr(generator @ right_q, mode='reduced')[0]
         u, singular, _ = np.linalg.svd(basis.conj().T @ generator, full_matrices=False)
         count = min(cap, np.count_nonzero(singular > max(generator.shape)*np.finfo(float).eps*singular.max(initial=0)))
         expected = basis @ u[:, :count]
         actual = np.concatenate([np.asarray(grown[e, :, :, :cap]).reshape(b*a, cap) for e, _ in rows])
         np.testing.assert_allclose(actual@actual.conj().T, expected@expected.conj().T, atol=1e-11)
+
+
+def test_zero_charge_dust_is_not_promoted_to_unit_basis():
+    """Floating-point dust in empty charge blocks stays zero through leave_arm and sector_cut.split."""
+    sector = (2, 1)
+    charges, edges = charge_edges(sector)
+    b, a = 3, 2
+    root = {}
+    for e in edges:
+        root[e] = jnp.zeros((1, a, 1), dtype=jnp.complex128)
+    # Populate one edge in local charge (0, 1) while leaving its sibling ((0,0),(0,1)) identically zero.
+    nonzero_edge = ((1, 0), (1, 1))
+    zero_edge = ((0, 0), (0, 1))
+    root[nonzero_edge] = jnp.array([[[1.0 + 0.2j], [-0.4 + 0.7j]]], dtype=jnp.complex128)
+    local_charges = tuple(sorted({sparse._local_charge(*k) for k in root}))
+    factors, centers = sparse.enter_arm(root, local_charges)
+    restored = sparse.leave_arm(root, factors, centers, local_charges)
+    np.testing.assert_array_equal(np.asarray(restored[zero_edge]), 0.0)
+
+    # Inject 1e-35 dust directly into an empty charge block and verify both unweighted and weighted splits ignore it.
+    packed = np.zeros((len(edges), b, a, b), dtype=np.complex128)
+    packed[edges.index(nonzero_edge), 0, :, 0] = [1.0 + 0.2j, -0.4 + 0.7j]
+    packed[edges.index(zero_edge), 0, :, 0] = [1.7e-35, -2.3e-35j]
+    active = jnp.array([e in (nonzero_edge, zero_edge) for e in edges])
+    dims = jnp.ones(len(charges), dtype=jnp.int32)
+    side = sector_cut.CutSide(active, dims, dims, a, jnp.full(len(charges), 4, dtype=jnp.int32),
+                              dims, jnp.ones(a, dtype=bool), None, 2)
+    sizes, _ = frame_sizes(side, sector, True, 2, 2, False, {})
+    indices = cut_indices(side, sector, True, b, a, sizes)
+    weights = np.zeros((len(edges), 2, a, b), dtype=np.complex128)
+    weights[edges.index(zero_edge), 0, :, 0] = [1.0, 0.5j]
+    weights[edges.index(nonzero_edge), 0, :, 0] = [0.7, -0.3]
+    head_rows = jnp.ones(len(charges), dtype=jnp.int32)
+    for sensor in (None, (jnp.asarray(weights), head_rows)):
+        iso, center = jax.jit(partial(sector_cut.split, sector=sector, right=True, cap=2))(
+            jnp.asarray(packed), side, sensor, indices=indices,
+        )
+        np.testing.assert_array_equal(np.asarray(iso[edges.index(zero_edge)]), 0.0)
+        np.testing.assert_array_equal(np.asarray(center[charges.index((0, 1))]), 0.0)

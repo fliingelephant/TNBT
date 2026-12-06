@@ -502,8 +502,12 @@ def _split_right_impl(a, cap=math.inf, *, exact='e0', trim_tol=0.0, full=None, b
         arm = True if full.arm is None else full.arm
         viable = (jnp.arange(b_l) < full.parents[()])[:, None, None] & arm
         mask = jnp.broadcast_to(viable, a.shape[:-1]).ravel()
-    left, right = comb.physical_frame(mat.T, mask, full, budget, lambda:
-        bt.cut(mat.T, cap, exact=exact, trim_tol=trim_tol, active=True))
+    def factor():
+        if exact == 'action':
+            return bt._cut_anchored(mat.T, jnp.ones(1, dtype=mat.dtype), cap,
+                                    active=True, trace_stride=mat.shape[0], trim_tol=trim_tol)[:2]
+        return bt._cut(mat.T, cap, exact=exact, trim_tol=trim_tol, active=True)
+    left, right = comb.physical_frame(mat.T, mask, full, budget, factor)
     q, r = right.T, left.T
     return q.reshape(b_l, 4, a_s, q.shape[1]), r
 
@@ -532,8 +536,12 @@ def _split_left_impl(b, cap=math.inf, *, exact='e0', weight=None, trim_tol=0.0, 
         arm = True if full.arm is None else full.arm[:, None]
         viable = arm & (jnp.arange(b_r) < full.parents[()])
         mask = jnp.broadcast_to(viable, b.shape[1:]).ravel()
-    left, right = comb.physical_frame(mat, mask, full, budget, lambda:
-        bt._cut(mat, cap, exact=exact, weight=weight, trim_tol=trim_tol, active=True))
+    def factor():
+        if exact == 'action':
+            return bt._cut_anchored(mat, jnp.ones(1, dtype=mat.dtype), cap, weight=weight,
+                                    active=True, trace_stride=mat.shape[1], trim_tol=trim_tol)[:2]
+        return bt._cut(mat, cap, exact=exact, weight=weight, trim_tol=trim_tol, active=True)
+    left, right = comb.physical_frame(mat, mask, full, budget, factor)
     return left, right.reshape(right.shape[0], 4, a_s, b_r)
 
 
@@ -939,7 +947,7 @@ def _backbone_left_factor_step(left_factor, site_core):
     terms, r_l, _ = left_factor.shape
     _, _, d_p, p_arm, b_r = site_core.shape
     moved = jnp.einsum('tab,tbpur->tapur', left_factor, site_core).reshape(terms, r_l * d_p * p_arm, b_r)
-    _, c_next = jax.vmap(bt.qr)(moved)
+    c_next = jax.vmap(bt.qr_r)(moved)
     return bt.unit_factors(c_next)
 
 
@@ -993,7 +1001,7 @@ def strip_global_identity(roots, arms=None, id_vecs=None):
     return out
 
 
-def compress_backbone(proj_roots, cap, seed=0, *, metric=None, adjoint_guide=False, exact=None):
+def compress_backbone(proj_roots, cap, seed=0, *, metric=None, adjoint_guide=False, exact=True):
     if metric is not None and adjoint_guide:
         proj_roots = [pullback_leg(p, metric, axis=2, adjoint_guide=True) for p in proj_roots]
     terms = proj_roots[0].shape[0]

@@ -219,17 +219,15 @@ def polynomial_map(transport, displacement, query, scalar_exponent, degree=6):
 
 @partial(jax.jit, static_argnames=('degree', 'adjoint'))
 def mode_gates(parameters, duration_fs, degree=6, adjoint=False):
-    """Conditional Gaussian mode maps `(M, 4, d, d)` in thermal Bargmann coordinates."""
-    sqrt2 = math.sqrt(2)
-
+    """Conditional Gaussian mode maps `(M, 4, d, d)` in symmetric thermal Bargmann coordinates."""
     def one_mode(values):
         freq, rate, coupling, width = values[0], values[1], values[2], values[3]
         ints = integrals(freq, rate, duration_fs * CM_TO_RAD_FS)
         transport, first, second = ints[0], ints[1], ints[2]
         zero = jnp.zeros(2, dtype=values.dtype)
-        alpha = jnp.asarray([1j * sqrt2 * coupling * width, 0.0])
-        beta = jnp.asarray([1j * coupling * width / sqrt2, coupling / (sqrt2 * width)])
-        pop_beta = jnp.asarray([0.0, sqrt2 * coupling / width])
+        alpha = jnp.asarray([1j * coupling * width, 0.0])
+        beta = jnp.asarray([1j * coupling * width, coupling / width])
+        pop_beta = jnp.asarray([0.0, 2.0 * coupling / width])
         disp, query, scalar = first @ beta, first.T @ alpha, alpha @ (second @ beta)
         pop_disp = first @ pop_beta
         if adjoint:
@@ -248,15 +246,13 @@ def mode_gates(parameters, duration_fs, degree=6, adjoint=False):
 @partial(jax.jit, static_argnames=('degree',))
 def coherence_rows(parameters, durations_fs, degree=6):
     """Exact coherence readout rows `G_1(dt)[0, :]`, shape `(len(durations), M, d)`."""
-    sqrt2 = math.sqrt(2)
-
     def one_duration(duration_fs):
         def one_mode(values):
             freq, rate, coupling, width = values[0], values[1], values[2], values[3]
             ints = integrals(freq, rate, duration_fs * CM_TO_RAD_FS)
             first, second = ints[1], ints[2]
-            alpha = jnp.asarray([1j * sqrt2 * coupling * width, 0.0])
-            beta = jnp.asarray([1j * coupling * width / sqrt2, coupling / (sqrt2 * width)])
+            alpha = jnp.asarray([1j * coupling * width, 0.0])
+            beta = jnp.asarray([1j * coupling * width, coupling / width])
             return coherent_coefficients(first.T @ alpha, jnp.exp(alpha @ (second @ beta)), degree)
 
         return lax.map(one_mode, parameters)
@@ -638,7 +634,7 @@ def brownian_pair_gate(freq, damp, a, b, c, d_cos, dt, degree=6,
     else:
         transport, first, second = integrals(freq, damp, dt)
         amplitude = jnp.hypot(a, b)
-    scale = jnp.sqrt(2. * jnp.maximum(amplitude, jnp.maximum(jnp.abs(c), jnp.abs(d_cos))))
+    scale = jnp.sqrt(jnp.maximum(amplitude, jnp.maximum(jnp.abs(c), jnp.abs(d_cos))))
     divisor = jnp.where(scale > 0, scale, 1.)
     sign = -1. if hyperbolic else 1.
     gates = []

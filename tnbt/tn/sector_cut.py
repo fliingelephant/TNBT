@@ -10,7 +10,7 @@ import numpy as np
 
 from tnbt import bt
 from tnbt.evolve import tdvp
-from tnbt.tn.sector_electronic import add_terms, charge_edges, electronic_plan
+from tnbt.tn.sector_electronic import absorb_left, add_terms, charge_edges, electronic_plan
 
 
 class CutSide(NamedTuple):
@@ -49,11 +49,13 @@ def _choose_frame(condition, yes, no, empty, active):
 
 
 def _cut_frame(matrix, mask, trace, pinned, weight, weight_rows, height, width, allocated, columns, count,
-               budget, cap):
+               budget, cap, site_norm=0.):
     """Select a frame in the live matrix. Padding cannot consume a physical direction."""
     bond, n = matrix.shape
     limit = min(bond, n) if cap == math.inf else min(cap, bond, n)
-    tolerance = jnp.maximum(height, columns) * jnp.finfo(matrix.dtype).eps * bt.unit_norm(matrix.ravel())[1]
+    block_norm = bt.unit_norm(matrix.ravel())[1]
+    tolerance = jnp.maximum(height, columns) * jnp.finfo(matrix.dtype).eps * jnp.maximum(block_norm, site_norm)
+    matrix = jnp.where(block_norm > tolerance, matrix, 0)
     empty = jnp.zeros((bond, bond), matrix.dtype), jnp.zeros_like(matrix)
     present = (height != 0) & (columns != 0)
     needs_cut = present if count is None else present & (count > budget)
@@ -162,9 +164,11 @@ def split(root, side, weight=None, *, indices, sector, right, cap):
             live & (exterior < side.parents[jnp.asarray(parents)[edge]]) & side.arm_mask[physical])
     ncharges = gather.shape[0]
     trace = None
+    pinned_flags = (False,) * ncharges
     pinned = jnp.zeros(ncharges, dtype=bool)
     if side.identity is not None:
-        pinned = jnp.asarray([k == b for k, b in charge_edges(sector)[0]])
+        pinned_flags = tuple(k == b for k, b in charge_edges(sector)[0])
+        pinned = jnp.asarray(pinned_flags)
         occupation = jnp.asarray(occ)[edge]
         row = side.identity[jnp.arange(ncharges)[:, None], jnp.maximum(0, occupation), physical]
         trace = jnp.where(live & pinned[:, None] & (exterior == 0) & (occupation >= 0), row, 0)
@@ -177,10 +181,35 @@ def split(root, side, weight=None, *, indices, sector, right, cap):
 
     dtype = jnp.result_type(matrix, *jax.tree.leaves((trace, w)))
     matrix, trace, w = jax.tree.map(lambda x: x.astype(dtype), (matrix, trace, w))
+    site_norm = bt.unit_norm(matrix.ravel())[1]
     data = (matrix, mask, trace, pinned, w, weight_rows, *indices.frame_shape, indices.columns, side.count)
     def factor(x):
-        return _cut_frame(*x, side.budget, cap)
-    factors, basis = jax.vmap(factor)(data) if jax.default_backend() == 'gpu' else lax.map(factor, data)
+        return _cut_frame(*x, side.budget, cap, site_norm)
+    if jax.default_backend() == 'gpu':
+        if any(pinned_flags) and not all(pinned_flags):
+            # Statically separate pinned (diagonal) vs unpinned (off-diagonal) charges so
+            # vmap does not execute both protect() and free() on every charge.
+            pin_idx = [i for i, p in enumerate(pinned_flags) if p]
+            free_idx = [i for i, p in enumerate(pinned_flags) if not p]
+            take_sub = lambda idx, drop_trace: tuple(
+                None if (arr is None or (drop_trace and pos == 2))
+                else arr[jnp.asarray(idx)]
+                for pos, arr in enumerate(data)
+            )
+            f_pin, b_pin = jax.vmap(factor)(take_sub(pin_idx, False))
+            f_free, b_free = jax.vmap(factor)(take_sub(free_idx, True))
+            perm = np.empty(ncharges, dtype=np.int32)
+            for out_i, orig_i in enumerate(pin_idx):
+                perm[orig_i] = out_i
+            for out_i, orig_i in enumerate(free_idx):
+                perm[orig_i] = len(pin_idx) + out_i
+            order = jnp.asarray(perm)
+            factors = jnp.concatenate((f_pin, f_free), axis=0)[order]
+            basis = jnp.concatenate((b_pin, b_free), axis=0)[order]
+        else:
+            factors, basis = jax.vmap(factor)(data)
+    else:
+        factors, basis = lax.map(factor, data)
     basis = basis.swapaxes(0, 1).reshape(bond, -1)
     restored = jnp.take(basis, indices.scatter, axis=1, mode='fill', fill_value=0)
     if right:
@@ -255,18 +284,18 @@ def _factors(left, right, wl, wr, el, er, plan, parents, children):
         prefix = jnp.zeros((4, e, b, a, h, b), left.dtype)
         suffix = jnp.zeros((4, e, h, b, a, b), right.dtype)
         dst, src, _, _, m = paths.starts
-        terms = jnp.einsum('txib,th->txihb', left[src], w[0, m, 0])
+        terms = bt.contract('txib,th->txihb', left[src], w[0, m, 0])
         prefix = prefix.at[m, dst].set(terms, unique_indices=True)
         dst, src, ql, _, m = paths.site[1]
-        tensors = jnp.einsum('txhy,th,tyib->txib', le[m, ql], w[m, 3, :, 0], left[src])
+        tensors = jnp.einsum('txy,tyib->txib', bt.contract('txhy,th->txy', le[m, ql], w[m, 3, :, 0]), left[src])
         direct_terms = add_terms(prefix[3, :, :, :, 0], dst, tensors, paths.closing_edges)
         prefix = prefix.at[3, :, :, :, 0].set(direct_terms)
-        closed = jnp.einsum('th,tbiz->thbiz', v[m, 3, :, 0], right[src])
+        closed = bt.contract('th,tbiz->thbiz', v[m, 3, :, 0], right[src])
         suffix = suffix.at[m, dst].set(closed, unique_indices=True)
         dst, src, ql, qr, m = paths.site[2]
-        passed = jnp.einsum('txhy,thv,tyib->txivb', le[m, ql], w[m, m], left[src])
+        passed = jnp.einsum('txvy,tyib->txivb', bt.contract('txhy,thv->txvy', le[m, ql], w[m, m]), left[src])
         prefix = prefix.at[m, dst].add(passed, unique_indices=True)
-        passed = jnp.einsum('thv,tzvu,tbiu->thbiz', v[m, m], re[m, qr], right[src])
+        passed = jnp.einsum('tzhu,tbiu->thbiz', bt.contract('thv,tzvu->tzhu', v[m, m], re[m, qr]), right[src])
         suffix = suffix.at[m, dst].add(passed, unique_indices=True)
         # Parents/children are lexicographic. For fixed q the source charge
         # of channel 2 precedes q, and the source of channel 1 follows q.
@@ -286,9 +315,11 @@ def expand(iso, bond, left, right, wl, wr, el, er, side, probes, extent, *,
     if not any(sector) or probes.shape[-1] == 0:
         return iso, bond
     plan = electronic_plan(sector)
+    iso_raw = iso
+    rebuild_return = reverse and right is None
     # Reverse charge index is Q-1-i in the rectangular lexicographic lattice.
     if reverse:
-        left, right = (r[plan.mirror].swapaxes(1, 3) for r in (right, left))
+        left, right = (None if rebuild_return else right[plan.mirror].swapaxes(1, 3)), left[plan.mirror].swapaxes(1, 3)
         iso = iso[plan.mirror].swapaxes(1, 3)
         wl, wr = (w[::-1, ::-1].transpose(1, 0, 3, 2) for w in (wr, wl))
         el, er = (tuple(None if e is None else e[::-1, ::-1] for e in pair) for pair in (er, el))
@@ -309,7 +340,8 @@ def expand(iso, bond, left, right, wl, wr, el, er, side, probes, extent, *,
             (counts > side.budget) & jnp.any(probes != 0, axis=1))
 
     def enrich(_):
-        direct, lhs, rhs = _factors(left, right, wl, wr, el, er, plan, parents, children)
+        local_left = absorb_left(bond, iso_raw, plan)[plan.mirror].swapaxes(1, 3) if rebuild_return else left
+        direct, lhs, rhs = _factors(local_left, right, wl, wr, el, er, plan, parents, children)
         count = min(capacity, frame.shape[1], direct.shape[-1] + lhs.shape[1]*rhs.shape[-1])
         samples = min(count + tdvp._CBE_OVERSAMPLE, direct.shape[-1] + lhs.shape[1]*rhs.shape[-1])
         return tdvp._grow_cbe(frame, direct * mask[:, :, None], lhs * mask[:, None, :, None], rhs,

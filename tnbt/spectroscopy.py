@@ -27,14 +27,15 @@ def linear_absorption(hamiltonian, bath, dipole, n_steps, step_fs, *,
 
 
 def isotropic_linear(hamiltonian, bath, dipole_vectors, n_steps, step_fs, *, degree=6,
-                     basis='bargmann', frame_freq=None, custom_metric=None, k_exp=2, krylov_dim=6,
-                     observability='full', return_info=False, checkpoint=None, **settings):
+                     basis='bargmann', frame_freq=None, custom_metric=None, site_energy_shifts=None,
+                     k_exp=2, krylov_dim=6, observability='full', return_info=False, checkpoint=None, **settings):
     """Average the three Cartesian dipole correlations of one shared material."""
     vecs = np.asarray(dipole_vectors)
     if vecs.shape != (len(hamiltonian), 3):
         raise ValueError('Supply one three-dimensional dipole per site.')
     material = FrenkelMaterial(hamiltonian, bath, step_fs, degree=degree, basis=basis, frame_freq=frame_freq,
-        custom_metric=custom_metric, k_exp=k_exp, krylov_dim=krylov_dim, dtype=vecs.dtype)
+        custom_metric=custom_metric, site_energy_shifts=site_energy_shifts, k_exp=k_exp, krylov_dim=krylov_dim,
+        dtype=vecs.dtype)
     rows, info = [], []
     for axis, mu in enumerate(vecs.T):
         directory = None if checkpoint is None else Path(checkpoint) / f'axis-{axis}'
@@ -48,10 +49,13 @@ def isotropic_linear(hamiltonian, bath, dipole_vectors, n_steps, step_fs, *, deg
 
 def solve_2des(hamiltonian, bath, dipoles, n1, n2, n3, step_fs, *,
                degree=6, arm_rank=16, back_rank=16, bundle_rank=16, dual_arm_rank=None, dual_back_rank=None,
+               sector_ranks=None, dual_sector_ranks=None,
                k_exp=2, krylov_dim=6, observability='full', backbone_bt=True, dual_iters=1, frame_freq=None,
                t2_save=None, t1_save=None, t3_save=None, t2_guide=None, pathways=tuple(PATHWAYS), q_samples=24,
                t2_pilot_samples=4, t3_pilot_samples=2, sample_stride=1, t1_batch_size=16, basis='bargmann',
-               custom_metric=None, site_energy_shifts=None, return_info=False, checkpoint=None, checkpoint_stride=32):
+               custom_metric=None, site_energy_shifts=None, return_info=False, checkpoint=None, checkpoint_stride=32,
+               keep_prepared=False, t2_stage_stride=None, stop_at_t2=None, stop_check=None,
+               on_stage=None, on_progress=None, diagnostics=None):
     """Compute the six signed pathways for one ordered quartet of projected dipoles.
 
     Full observability uses a forward pilot to guide the detection trajectory.
@@ -70,10 +74,14 @@ def solve_2des(hamiltonian, bath, dipoles, n1, n2, n3, step_fs, *,
     sources = [source] if np.any(mu, axis=1).all() else []
     t1, t2, t3, channels, frame, *info = response_2des(material, sources, ('oriented',), n1, n2, n3,
         arm_rank=arm_rank, back_rank=back_rank, bundle_rank=bundle_rank, dual_arm_rank=dual_arm_rank,
-        dual_back_rank=dual_back_rank, observability=observability, backbone_bt=backbone_bt, dual_iters=dual_iters,
+        dual_back_rank=dual_back_rank, sector_ranks=sector_ranks, dual_sector_ranks=dual_sector_ranks,
+        observability=observability, backbone_bt=backbone_bt, dual_iters=dual_iters,
         t2_save=t2_save, t1_save=t1_save, t3_save=t3_save, t2_guide=t2_guide, pathways=pathways, q_samples=q_samples,
         t2_pilot_samples=t2_pilot_samples, t3_pilot_samples=t3_pilot_samples, sample_stride=sample_stride,
-        t1_batch_size=t1_batch_size, checkpoint=checkpoint, checkpoint_stride=checkpoint_stride, return_info=return_info)
+        t1_batch_size=t1_batch_size, checkpoint=checkpoint, checkpoint_stride=checkpoint_stride,
+        keep_prepared=keep_prepared, return_info=return_info, t2_stage_stride=t2_stage_stride,
+        stop_at_t2=stop_at_t2, stop_check=stop_check, on_stage=on_stage,
+        on_progress=on_progress, diagnostics=diagnostics)
     result = (t1, t2, t3, channels['oriented'], frame)
     if return_info:
         return (*result, info[0][0] if info[0] else dict(passes=[], dual_iters=0, observability=observability,

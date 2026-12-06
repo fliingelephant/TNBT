@@ -29,7 +29,10 @@ def bond_probes(shapes, arms, cap, extra, dtype, *, arm_rank=1):
     addresses = [(i, q) for i, (left, right) in enumerate(requests) for q in sorted(set(left) | set(right))]
     bank = {}
     if addresses:
-        rank = max(cap + extra, *(max(l, r) for site in shapes for _, (l, _, r) in site))
+        init_rank = max(max(l, r) for site in shapes for _, (l, _, r) in site)
+        pinned = int(sector[0] == sector[1])
+        # Diagonal sectors pin one trace direction per uncapped sweep (move, pre, forward).
+        rank = max(cap + extra + pinned, init_rank + 3 * pinned)
         # One bond for each local channel; a hopping channel can address every
         # opposite-root occupation, bath coordinate, and incoming bond slot.
         orbitals = 2 ** sum(bool(k) for k in sector)
@@ -222,8 +225,7 @@ def _evolve(state, el, er, op, dt, *, sector, krylov_dim, conserve, bond):
 
 
 def _absorb_left(bond, root, *, sector):
-    left = electronic.electronic_plan(sector).edges[:, 0]
-    return jnp.einsum('exy,eyar->exar', bond[left], root)
+    return electronic.absorb_left(bond, root, electronic.electronic_plan(sector))
 
 
 def _absorb_right(root, bond, *, sector):
@@ -245,7 +247,8 @@ def _factor(roots, layout, physical, weight, *, sector, right, budget, cap):
     return jax.lax.map(lane, (roots, physical, weight))
 
 
-def _expand(iso, bond, left, right, wl, wr, el, er, event, physical, probes, *, sector, reverse, budget, capacity):
+def _expand(iso, bond, left, right, wl, wr, el, er, event, physical, probes, *,
+            sector, reverse, budget, capacity):
     geometry, extent = event
     side = cut.CutSide(*geometry, *physical, budget)
     return cut.expand(iso, bond, left, right, wl, wr, el, er, side, probes, extent,
@@ -288,7 +291,9 @@ def _sweep(sector, cap, extra, krylov_dim, conserve, weighted):
     left_split = partial(_factor, sector=sector, budget=cap, right=False, cap=math.inf)
     return_split = partial(_factor, sector=sector, budget=cap, right=False, cap=cap)
     expand_axes = (0, 0, 0, 0, None, None, 0, 0, None, 0, None)
+    return_axes = (0, 0, 0, None, None, None, 0, 0, None, 0, None)
     enrich_left = panel(_expand, expand_axes, budget=cap, reverse=True, capacity=cap)
+    enrich_return = panel(_expand, return_axes, budget=cap, reverse=True, capacity=cap)
     enrich_right = panel(_expand, expand_axes, budget=cap, reverse=False, capacity=cap + extra)
 
     def forward_split(site, left, right, el, er):
@@ -305,8 +310,8 @@ def _sweep(sector, cap, extra, krylov_dim, conserve, weighted):
         iso, bond = (return_split if returning else left_split)(right, (event.here, event.indices), physical, weight)
         neighbor, probes = site.before
         if extra and probes is not None:
-            source = absorb_left(bond, iso) if returning else right
-            iso, bond = enrich_left(iso, bond, left, source, neighbor, site.op.value, el, er, (event.here, event.extent), physical, probes)
+            fn = enrich_return if returning else enrich_left
+            iso, bond = fn(iso, bond, left, None if returning else right, neighbor, site.op.value, el, er, (event.here, event.extent), physical, probes)
         return bond, iso
 
     def move_left(site, left, right):
@@ -378,6 +383,9 @@ def apply(state, mpo, duration, center, cap, *, probes, k_exp, krylov_dim, space
     operators, streams, guide = prepared
     arm = max(site[0][1][1] for site in state.shapes)
     packed = state.resized(width, arm)
+    work_dtype = jnp.result_type(packed[0], operators[0], 0j)
+    if packed[0].dtype != work_dtype:
+        packed = tuple(block.astype(work_dtype) for block in packed)
     lanes = packed[0].shape[0]
     physical = _physical(spaces, identities, sector=sector, arm=arm, budget=cap, lanes=lanes, length=len(packed))
     sites = []
@@ -395,7 +403,7 @@ def apply(state, mpo, duration, center, cap, *, probes, k_exp, krylov_dim, space
     edge = tuple(zero if q else None for q in sector)
     transfer = None
     if guide is not None:
-        seeds = jnp.zeros((lanes, len(charges), guide[-1].cores.shape[1], width), packed[0].dtype)
+        seeds = jnp.zeros((lanes, len(charges), guide[-1].cores.shape[1], width), jnp.result_type(packed[0], 0j))
         last = jnp.arange(len(charges)) == len(charges)-1
         transfer = seeds.at[:, -1, 0, 0].set(1), jnp.broadcast_to(last, (lanes, len(charges)))
     sweep = _sweep(sector, cap, k_exp, krylov_dim, identities is not None, guide is not None)

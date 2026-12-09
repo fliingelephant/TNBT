@@ -11,7 +11,7 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 import numpy as np
 
-FIG_DIR = Path('/Users/zhou/autoresearch/tnbt/paper/figures')
+FIG_DIR = Path(__file__).resolve().parents[2] / 'output' / 'figures'
 ART_DIR = Path('/Users/zhou/.gemini/antigravity-cli/brain/1816127c-6e4c-4064-9feb-386434ddd672')
 FIG_DIR.mkdir(parents=True, exist_ok=True)
 

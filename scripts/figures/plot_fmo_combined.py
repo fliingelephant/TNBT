@@ -16,9 +16,11 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 import numpy as np
 
-ROOT = Path('/Users/zhou/autoresearch/tnbt/benchmarks/fmo7')
-REF_CSV = Path('/Users/zhou/autoresearch/tnbt-fmo7-qd/output/fmo7_qd_refresh/reference_measurements.csv')
-FIG_DIR = Path(__file__).resolve().parent
+REPO = Path(__file__).resolve().parents[2]
+ROOT = REPO / 'benchmarks' / 'fmo7'
+REF_CSV = REPO / 'output' / 'archive' / 'fmo7-qd' / 'fmo7_qd_refresh' / 'reference_measurements.csv'
+FIG_DIR = REPO / 'output' / 'figures'
+FIG_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def load_jsons(pattern):

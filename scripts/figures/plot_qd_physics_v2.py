@@ -14,8 +14,10 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 import numpy as np
 
-ROOT = Path('/Users/zhou/autoresearch/tnbt/benchmarks/qd_superradiance')
-FIG_DIR = Path(__file__).resolve().parent
+REPO = Path(__file__).resolve().parents[2]
+ROOT = REPO / 'benchmarks' / 'qd_superradiance'
+FIG_DIR = REPO / 'output' / 'figures'
+FIG_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def load_jsons(pattern):

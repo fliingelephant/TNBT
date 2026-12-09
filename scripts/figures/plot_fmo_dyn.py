@@ -9,7 +9,8 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 import numpy as np
 
-FIG_DIR = Path(__file__).resolve().parent
+FIG_DIR = Path(__file__).resolve().parents[2] / 'output' / 'figures'
+FIG_DIR.mkdir(parents=True, exist_ok=True)
 
 plt.rcParams.update({
     'font.family': 'sans-serif',

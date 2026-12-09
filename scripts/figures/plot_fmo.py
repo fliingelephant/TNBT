@@ -11,8 +11,9 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
 
-ROOT = Path('/Users/zhou/autoresearch/tnbt/benchmarks/fmo7')
-FIG_DIR = Path('/Users/zhou/autoresearch/tnbt/paper/figures')
+REPO = Path(__file__).resolve().parents[2]
+ROOT = REPO / 'benchmarks' / 'fmo7'
+FIG_DIR = REPO / 'output' / 'figures'
 ART_DIR = Path('/Users/zhou/.gemini/antigravity-cli/brain/1816127c-6e4c-4064-9feb-386434ddd672')
 FIG_DIR.mkdir(parents=True, exist_ok=True)
 

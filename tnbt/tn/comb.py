@@ -454,6 +454,7 @@ def compress_gaussian_arm(chains, grams, rank, **options):
         data = jnp.asarray(np.stack([bt.pad_chain(chain, width) for chain in chains], axis=1))
     else:
         data = jnp.stack([bt.pad_chain(chain, width) for chain in chains], axis=1)
+    options.setdefault('exact', True)
     tensors, heads, overlap = bt.compress_chain(data, jnp.stack(grams), rank, **options)
     if isinstance(chains[0], (jax.Array, np.ndarray)):
         return tensors.at[-1, :, :, 1:].set(0), heads, overlap
@@ -478,19 +479,19 @@ def _weight_sample(first, marginals, weight):
             jax.tree.map(lambda x: x * weight, marginals))
 
 
-@partial(jax.jit, static_argnames=('cap', 'exact', 'adjoint_guide', 'has_metric'))
-def _compress_gaussian_arm_group(data, grams, probes, to_ortho, cap, exact, adjoint_guide, has_metric):
-    def one(chain, gram, probe, mat):
+@partial(jax.jit, static_argnames=('cap', 'adjoint_guide', 'has_metric'))
+def _compress_gaussian_arm_group(data, grams, to_ortho, cap, adjoint_guide, has_metric):
+    def one(chain, gram, mat):
         metric = LocalMetric(to_ortho=mat) if has_metric else None
         if adjoint_guide and metric is not None:
             chain = bt._map_chain(chain, metric, 2, True, True)
-        cores, heads, overlap = bt._fit_chain(chain, gram, probe, cap, exact, True)
+        cores, heads, overlap = bt._fit_chain(chain, gram, None, cap, True, True)
         if not adjoint_guide and metric is not None:
             cores = bt._map_chain(cores, metric, 1, False, True)
         return cores.at[-1, :, :, 1:].set(0), heads, overlap
 
-    in_axes = (0, 0, 0 if probes is not None else None, 0 if has_metric else None)
-    return jax.vmap(one, in_axes=in_axes)(data, grams, probes, to_ortho)
+    in_axes = (0, 0, 0 if has_metric else None)
+    return jax.vmap(one, in_axes=in_axes)(data, grams, to_ortho)
 
 
 def _fit_gaussian_arms_gpu(arms, grams, arm_rank, *, metrics, primal, seed):
@@ -530,8 +531,6 @@ def _fit_gaussian_arms_gpu(arms, grams, arm_rank, *, metrics, primal, seed):
         per_site_bytes = length * terms * width * dim * width * np.dtype(dtype).itemsize
         budget = 600_000_000 if isinstance(sample_0, jax.core.Tracer) else 2_000_000_000
         max_sites = max(1, int(budget // max(1, per_site_bytes)))
-        sketch_w = bt._sketch_width(terms * width, dim * arm_rank, arm_rank, None)
-        exact = not sketch_w
         has_metric = mkey is not None
         for start, stop in balanced_ranges(len(site_ids), max_sites):
             chunk = site_ids[start:stop]
@@ -556,11 +555,9 @@ def _fit_gaussian_arms_gpu(arms, grams, arm_rank, *, metrics, primal, seed):
                     jnp.stack([bt.pad_chain(c, width) for c in arms[i]], axis=1) for i in chunk
                 ])
                 gram_arr = jnp.stack([jnp.stack(grams[i]) for i in chunk])
-            probes = (jnp.stack([bt._normal_probe(jax.random.key(seed + i), (length, dim * arm_rank, sketch_w), dtype)
-                                 for i in chunk]) if sketch_w else None)
             to_ortho = jnp.stack([metrics[i].to_ortho for i in chunk]) if has_metric else None
             b_tensors, b_heads, b_overlaps = _compress_gaussian_arm_group(
-                data, gram_arr, probes, to_ortho, arm_rank, exact, primal, has_metric)
+                data, gram_arr, to_ortho, arm_rank, primal, has_metric)
             for k, i in enumerate(chunk):
                 arms[i].clear()
                 grams[i].clear()

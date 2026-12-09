@@ -43,7 +43,10 @@
 \date{\today}
 
 \begin{abstract}
-\todo{Abstract pending finalization of Sections~I--III.}
+Open-system tensor networks truncate bonds by unweighted singular value decomposition (SVD), minimizing instantaneous error even though dissipation and bath tracing decouple present norm from future system error.
+Inspired by control theory, we introduce \emph{tensor-network balanced truncation} (TNBT), a general solver-agnostic principle that truncates each bond by balancing the current state against a future-observability metric.
+Across distinct architectures---both a simple operator comb and path-integral CCTEMPO---replacing SVD with TNBT systematically cuts compute by $10\text{--}100\times$, reaching up to $10^4\times$ lower cost than state-of-the-art solvers on seven-site FMO ($217$ modes, $77\ \mathrm{K}$) and $370\text{--}900\times$ on $N = 12$ quantum dots while extending exact many-body superradiance to $N = 40$ emitters ($2^{40}$ Hilbert space, $4\ \mathrm{K}$).
+Finally, TNBT achieves direct non-perturbative room-temperature ($293\ \mathrm{K}$) two-dimensional electronic spectroscopy of the full $27$-site LH2 complex ($2{,}592$ modes, $351$ two-exciton states), quantitatively reproducing experiment over $2\ \mathrm{ps}$ without fitting.
 \end{abstract}
 
 \maketitle
@@ -63,7 +66,7 @@ The data and code supporting the findings of this study will be made publicly av
 \FloatBarrier
 \appendix
 \input{sections/app_details}
-\input{sections/app_extended}
+\input{sections/app_models}
 
 \bibliography{references}
 

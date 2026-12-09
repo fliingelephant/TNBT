@@ -21,12 +21,19 @@ Addressing the truncation criterion directly enables even simple algorithms to a
 
 Here we introduce \emph{tensor-network balanced truncation} (TNBT), a general compression framework inspired by balanced truncation in control theory~\cite{moore_1981_principal,gugercin_2004_survey,antoulas_2005_approximation}.
 Instead of minimizing the current 2-norm error, TNBT weights each bond truncation by how strongly an error affects future reduced system states.
-We obtain this observability weight offline by evolving system observables backward under the adjoint dynamics, using the same solver as in the forward evolution.
-In principle, this truncation scheme applies to any TN topology, time-evolution algorithm, and linear open-system equation of motion.
+This future-observability principle applies broadly across TN topologies, time-evolution algorithms, and open-system representations.
+We develop and demonstrate it here in density-matrix and process-tensor formalisms, where system observables are linear functionals of the state and the observability metric follows directly from backward adjoint evolution using the same forward solver.
 
-To demonstrate TNBT, we apply it to a simple comb tensor network.
-\todo{pending results brief}
-Replacing standard SVD with TNBT greatly reduces computational cost and extends reachable simulation times.
-It also outperforms state-of-the-art methods at much lower cost and reaches previously inaccessible regimes, enabling direct comparison with experiments.
-Section~\ref{sec:method} presents the general TNBT framework (Sec.~\ref{sec:universal_bt}) and its comb-network implementation (Sec.~\ref{sec:instantiation}).
-% TODO: Add Sections III--IV to the roadmap once drafted.
+To demonstrate TNBT, we replace standard SVD with TNBT inside two distinct architectures: a simple Bargmann operator comb and path-integral CCTEMPO.
+Holding the solver fixed, TNBT systematically lowers computational cost by one to two orders of magnitude and eliminates SVD error plateaus.
+Combined with these representations, TNBT cuts total compute by up to $10^4\times$ below state-of-the-art solvers on seven-site FMO ($217$ modes, $77\ \mathrm{K}$) and by $370\text{--}900\times$ on $N = 12$ waveguide-coupled quantum dots, while extending exact many-body superradiance from $N = 20$ to $N = 40$ emitters ($2^{40}$ Hilbert space).
+Pushing to a previously inaccessible regime, the same framework simulates room-temperature ($293\ \mathrm{K}$) two-dimensional electronic spectroscopy of the $27$-site LH2 complex ($2{,}592$ modes, $351$ two-exciton states) directly from a published microscopic model without fitting to 2DES data, reproducing experimental spectra and polarization dynamics across $2\ \mathrm{ps}$.
+Section~\ref{sec:method} develops the general TNBT framework (Sec.~\ref{sec:universal_bt}) and its comb-network implementation (Sec.~\ref{sec:instantiation}); Sec.~\ref{sec:results} presents the three benchmarks and applications.
+
+% Placed at end of Sec. I so twocolumn figure* lands at top of Page 2 above Sec. II.
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_tnbt.pdf}
+  \caption{Tensor-network balanced truncation (TNBT) across a generic bipartition cut $A|B$ (independent of specific TN topology or time-evolution algorithm, including combs, trees, and process tensors). (a)~Unweighted truncation ($Q = I$): contracting outer mixed-canonical isometries (triangles) around the local center collapses the four-leg environment to identity arcs, reducing global error minimization to direct local SVD of $M$. (b)~Future-observability metric: backward evolution under the adjoint propagator $(T^\dagger)^\tau$ (executed by any time-evolution solver) of target or random system probes $O_j$ and bath traces $I_B$ produces snapshots $Z_i$ sharing the physical legs of $\rho$; their weighted outer-product sum $Q$ is compressed along an auxiliary sample leg ($i \to b \ll N$) into a single-layer factor $W$ with $W^\dagger W \approx Q \succeq 0$. (c)~Metric-weighted truncation: sandwiching $W^\dagger W$ into the truncation norm couples both sides of the cut into a four-layer quadratic (variational) objective; tracing out the $B$-side complement of $W^\dagger W$ restores the right identity environment and leaves a local side-$A$ metric $Q_A = Q_A^{1/2\dagger}Q_A^{1/2}$, yielding exact one-step weighted SVD ($Q_A^{1/2}M = U\Sigma V^\dagger$, $\widetilde{M} = M V_r V_r^\dagger$) with no matrix inversion.}
+  \label{fig:tnbt}
+\end{figure*}

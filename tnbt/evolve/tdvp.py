@@ -222,35 +222,13 @@ def fill_trial(padded, addition, active, capacity):
 
 @partial(jax.jit, static_argnames=('capacity', 'count', 'samples'))
 def _grow_cbe(frame, direct, left, right, free, any_free, streams, capacity, count, samples, *, extent=None):
-    """Sketch C = [D, L₁R₁, ...] and score each retained vector against that exact C."""
-    if count == 0:
+    """Select leading Q-orthogonal directions of C = [D, L₁R₁, ...] via left-probed Block-Krylov."""
+    if count == 0 or (direct.shape[-1] == 0 and left.shape[1] * right.shape[-1] == 0):
         return frame
 
     def admit(q, d, ls, rs, stream):
         groups, rows, _ = ls.shape
         cols = rs.shape[-1]
-        full = d.shape[1] + groups * cols
-        live = jnp.concatenate((jnp.any(d != 0, axis=0),
-                                (jnp.any(rs != 0, axis=1) & jnp.any(ls != 0, axis=(1, 2))[:, None]).ravel()))
-        # Disjoint columns of the Gaussian stream give each channel its own test
-        # block. Storage-only zeros consume no physical random coordinate.
-        indices = jnp.maximum(jnp.cumsum(live) - 1, 0)
-        if extent is None:
-            omega = sketch_from(stream, (full, samples), q.dtype, indices)
-        else:
-            # The packed storage has a fixed sketch shape. The physical cut
-            # still addresses its Gaussian stream with its own logical stride.
-            columns = jnp.arange(samples)
-            omega = jnp.where(columns < extent[1], stream[indices[:, None] * extent[1] + columns], 0).astype(q.dtype)
-        def apply_right(probe):
-            hop = probe[d.shape[1]:].reshape(groups, cols, probe.shape[1])
-            out = d @ probe[:d.shape[1]] + jnp.einsum('gmi,gik->mk', ls, rs @ hop)
-            for _ in range(2):
-                out -= q @ (q.conj().T @ out)
-            basis, _ = bt.qr(out)
-            if extent is not None:
-                basis *= jnp.arange(basis.shape[1]) < extent[1]
-            return basis
 
         def apply_left(basis):
             dual = basis.conj().T
@@ -259,21 +237,58 @@ def _grow_cbe(frame, direct, left, right, free, any_free, streams, capacity, cou
             reduced = jnp.einsum('kgi,gin->kgn', jnp.einsum('km,gmi->kgi', dual, ls), rs)
             return jnp.concatenate((dual @ d, reduced.reshape(dual.shape[0], groups * cols)), axis=1)
 
-        u = apply_right(omega)
-        small = apply_left(u)
-        if samples < min(rows, full):
-            for _ in range(_CBE_POWER_ITERS):
-                v, _ = bt.qr(small.conj().T)
-                if extent is not None:
-                    v *= jnp.arange(v.shape[1]) < extent[1]
-                u = apply_right(v)
-                small = apply_left(u)
-        vectors, singular = bt.leading_left(small, count)
-        extra = u @ vectors
-        extra -= q @ (q.conj().T @ extra)
-        extra, _ = bt.qr(extra)
+        def apply_right(v_cols):
+            hop = v_cols[d.shape[1]:].reshape(groups, cols, v_cols.shape[1])
+            out = d @ v_cols[:d.shape[1]] + jnp.einsum('gmi,gik->mk', ls, rs @ hop)
+            for _ in range(2):
+                out -= q @ (q.conj().T @ out)
+            return out
+
         active_rows = jnp.any(d != 0, axis=1) | jnp.any(ls != 0, axis=(0, 2)) | jnp.any(q != 0, axis=1)
-        dimension = jnp.maximum(active_rows.sum(), live.sum())
+        s_w = min(samples, rows)
+        if rows <= _CBE_POWER_ITERS * s_w:
+            basis_u = None
+            small = apply_left(jnp.eye(rows, dtype=q.dtype))
+        else:
+            if extent is None:
+                omega = sketch_from(stream, (rows, s_w), q.dtype)
+            else:
+                columns = jnp.arange(s_w)
+                omega = jnp.where(columns < extent[1], stream[jnp.arange(rows)[:, None] * extent[1] + columns], 0).astype(q.dtype)
+            u0 = jnp.where(active_rows[:, None], omega, 0)
+            for _ in range(2):
+                u0 -= q @ (q.conj().T @ u0)
+            cur, _ = bt.qr(u0)
+            if extent is not None:
+                cur *= jnp.arange(s_w) < extent[1]
+            blocks = []
+            for _ in range(_CBE_POWER_ITERS):
+                y = apply_left(cur)
+                nxt = apply_right(y.conj().T)
+                for _ in range(2):
+                    for b_prev in blocks:
+                        nxt -= b_prev @ (b_prev.conj().T @ nxt)
+                cur, _ = bt.qr(nxt)
+                if extent is not None:
+                    cur *= jnp.arange(s_w) < extent[1]
+                blocks.append(cur)
+            raw = jnp.concatenate(blocks, axis=1)
+            for _ in range(2):
+                raw -= q @ (q.conj().T @ raw)
+            basis_u, _ = bt.qr(raw)
+            small = apply_left(basis_u)
+
+        k_max = min(count + 1, *small.shape)
+        v_all, s_all = bt.leading_left(small, k_max)
+        vectors = v_all[:, :count]
+        extra = vectors if basis_u is None else basis_u @ vectors
+        for _ in range(2):
+            extra -= q @ (q.conj().T @ extra)
+        extra, _ = bt.qr(extra)
+
+        live_cols = (jnp.count_nonzero(jnp.any(d != 0, axis=0))
+                     + jnp.count_nonzero(jnp.any(rs != 0, axis=1) & jnp.any(ls != 0, axis=(1, 2))[:, None]))
+        dimension = jnp.maximum(active_rows.sum(), live_cols)
         if groups:
             # A rounding perturbation in L R also accumulates over its shared
             # index. Rows/columns inserted solely for storage contribute no terms.
@@ -285,11 +300,13 @@ def _grow_cbe(frame, direct, left, right, free, any_free, streams, capacity, cou
         bounds = (eps * lnorm) * rnorm
         if d.shape[1]:
             bounds = jnp.append(bounds, eps * bt.unit_norm(d.ravel())[1])
-        extra *= singular > bt.unit_norm(bounds)[1]
-        if extent is not None:
-            extra *= jnp.arange(extra.shape[1]) < extent[0]
+        thresh = jnp.maximum(bt.unit_norm(bounds)[1], jnp.sqrt(jnp.finfo(q.dtype).eps) * s_all[0])
         rank = jnp.count_nonzero(jnp.any(q != 0, axis=0))
-        return fill_trial(q, extra, rank, capacity)
+        k_slot = jnp.minimum(count, jnp.maximum(capacity - rank, 0))
+        if extent is not None:
+            k_slot = jnp.minimum(k_slot, extent[0])
+        keep = bt.wedin_keep(s_all, k_slot, thresh, allow_empty=True)[:count]
+        return fill_trial(q, extra * keep, rank, capacity)
 
     def enrich():
         filled = jax.vmap(admit)(frame, direct, left, right, streams)

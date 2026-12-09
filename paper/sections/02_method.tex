@@ -13,13 +13,6 @@ Here $\rho_S(t_k)$ is the reduced density matrix of an $N$-level system, and $\o
 For clarity we use the notation of a density operator, but every equation below applies identically to any linear open-system TN representation with linear readout of $\rho_S$, including auxiliary operator hierarchies (HEOM) and path-integral contractions.
 We first take $T$ to be time-independent. For a sequence of propagators and pulses, the adjoint of each operation enters in reverse order.
 
-\begin{figure*}[t]
-  \centering
-  \includegraphics[width=\textwidth]{figures/fig_tnbt.pdf}
-  \caption{Tensor-network balanced truncation (TNBT). (a)~Forward evolution $T^k$ from $|\rho_0\rangle\!\rangle$ and backward adjoint evolution $(T^\dagger)^\tau$ from target or random system observables $O$ and bath traces $\operatorname{Tr}_B$ meet across a bipartition cut $A|B$ at time $t_k$, defining the observability factor $Q_A^{1/2}$. (b)~Applicable across topologies (e.g., comb and CCTEMPO), each local cut pins the conserved trace $m_0$ and compresses the residual $M_\perp$ under $Q_A^{1/2}$ to rank~$r$. (c)~Unlike unweighted SVD ($G = I$), TNBT ($G = Q_A$) discards large unobservable modes and retains small modes that govern future reduced system dynamics.}
-  \label{fig:tnbt}
-\end{figure*}
-
 Suppose a bond truncation at step $k$ introduces an error $\delta\rho$.
 After $\tau$ subsequent steps, this error shifts the reduced system state by $\delta\rho_S(t_{k+\tau}) = \operatorname{Tr}_B[T^\tau \delta\rho]$.
 Choose a finite set of measured lags $\mathcal T$ and nonnegative quadrature weights $w_\tau$. Include zero when scoring the immediate readout. The cumulative squared Frobenius error of the reduced state is
@@ -80,5 +73,13 @@ The minimum of this local objective is $\sum_{j>r}\sigma_j^2$. Its spectrum depe
 A comb stores the electronic operator on its backbone and independent oscillator chains on its arms. Each step uses symmetric electronic and bath evolution. A declared local coordinate map $S$ gives the primal norm $\|Sx\|$ and pairs a physical dual vector with $Sx$. A passive change of coordinates transports gates, initial states, covectors and conjugation together. Changing the norm at fixed physical inputs can change finite-rank results. The Bargmann, Wigner--Hermite and Fock realizations also impose different finite oscillator cutoffs. Their convergence must be tested separately.
 
 Forward pilots sample the states accessible from the declared preparation to estimate an empirical reachability covariance $P$. Backward pilots sample the adjoints of the declared outputs to estimate $Q$. The minimal guide uses one backward pass. Each alternating iteration runs a forward pass and a backward pass. Each consumes the preceding opposite-direction guide when available. Their finite sampling times and positive quadrature weights define the training objective. Projection of a representable global identity removes its contribution to both arm and backbone samples in the density solvers. An optional heuristic compares successive portions of a pilot memory signal. Its early termination has no tail guarantee for an oscillatory bath.
+
+% Placed here (read on Page 3) so twocolumn figure* lands at top of Page 4 above Sec. III.A.
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig_fmo.pdf}
+    \caption{Exciton dynamics of the 7-site FMO complex ($T = 77\ \mathrm{K}$, laser-excited initial state, $1\ \mathrm{ps}$). (a) Accuracy--cost Pareto frontiers against the published DAMPF reference ($\chi = 35$, $\Delta t = 0.5\ \mathrm{fs}$). Each curve traces the lower-left envelope over time-step and bond-dimension (or threshold) sweeps, with total cost counting offline guides plus online propagation. Replacing standard SVD (dashed) with TNBT (solid) cuts compute by over an order of magnitude in both the Bargmann comb and our JAX fixed-rank single-excitation CCTEMPO solver, using $\sim 10^4\times$ fewer FLOPs than official C++ CCTEMPO and DAMPF near $1\%$ error. The shaded band marks the $\approx 0.5\%$ reference uncertainty. (b) Site populations $\rho_{ii}(t)$ over $1\ \mathrm{ps}$, comparing JAX CCTEMPO (TNBT) against the DAMPF reference.}
+    \label{fig:fmo}
+\end{figure*}
 
 For third-order spectroscopy the physical evolution has pump, waiting and detection intervals. Apply the pulse maps to the correlated pilot at the interface. Fit a separate guide per interval and electronic charge sector. A ground-state waiting interval uses direct free-bath maps without a tensor cut. The final detector is propagated backward at production rank and contracted with the forward prefix. Intermediate passes fit its trajectories to guide a subsequent forward detection interval. The optimization gives each requested pathway its own squared loss. The signed, orientationally averaged and pulse-convolved observable is evaluated after propagation. Its convergence provides an independent test of the fitted guides.

@@ -152,13 +152,12 @@ def test_diagonal_sector_bond_probes_cover_pinned_sweep_capacity(ar, br, extra, 
     spaces = comb.physical_sides(widths, None, sector, br)
     identities = [(jnp.ones(ar), jnp.ones(ar))] * n
     sw = sector_layout.layout(shapes, mpo, probes, spaces, identities, sector, br, extra, center)
-    orbitals = 2 ** sum(bool(k) for k in sector)
-    channels = sum(1 + min(2, k) * orbitals * ar for k in sector if k)
+    pdeg = sector_cut._cut_indices(sector, True)[0].shape[1]
     max_samples = max(
         getattr(sc, ph).extent[1]
         for sc in sw.sites for ph in ('pre', 'forward', 'back')
         if getattr(sc, ph) is not None and getattr(sc, ph).extent != (0, 0)
     )
     min_alloc = min(v.size for pair in probes for side in pair for v in side.values())
-    assert min_alloc >= sw.capacity * channels * max_samples
+    assert min_alloc >= pdeg * sw.capacity * ar * max_samples
 

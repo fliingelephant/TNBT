@@ -33,13 +33,10 @@ def bond_probes(shapes, arms, cap, extra, dtype, *, arm_rank=1):
         pinned = int(sector[0] == sector[1])
         # Diagonal sectors pin one trace direction per uncapped sweep (move, pre, forward).
         rank = max(cap + extra + pinned, init_rank + 3 * pinned)
-        # One bond for each local channel; a hopping channel can address every
-        # opposite-root occupation, bath coordinate, and incoming bond slot.
-        orbitals = 2 ** sum(bool(k) for k in sector)
-        width = orbitals * max(widths)
-        channels = sum(1 + min(2, k) * width for k in sector if k)
+        # Left-probed CBE addresses each parent edge, arm coordinate, and incoming bond slot.
+        rows = cut._cut_indices(sector, True)[0].shape[1] * rank * max(widths)
         seeds = jnp.asarray([101 * i + 17 * q[0] + 3 * q[1] for i, q in addresses], dtype=jnp.uint32)
-        values = tdvp.gaussian_probes(seeds, rank * channels, cap + extra, dtype)
+        values = tdvp.gaussian_probes(seeds, rows, cap + extra, dtype)
         bank = dict(zip(addresses, values))
     return tuple(tuple({q: bank[i, q] for q in side} for side in sides) for i, sides in enumerate(requests))
 

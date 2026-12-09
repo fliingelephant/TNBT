@@ -91,7 +91,7 @@ def _cut_frame(matrix, mask, trace, pinned, weight, weight_rows, height, width, 
                 # column equilibration (guided). Its decision uses logical shape.
                 def split(rank):
                     c, q, live = bt._supported_split(m, rank, sensor, tolerance, extent=extent,
-                                                      weight_rows=weight_rows)
+                                                      weight_rows=weight_rows, wedin=True)
                     c, q = c[:, :k], q[:k]
                     if sensor is not None:
                         # A fully supported short column frame is the coordinate
@@ -268,7 +268,7 @@ def cbe_extent(left_shapes, right_shapes, wl_shapes, wr_shapes, el_shapes, er_sh
     rows = max(sum(l*d for (p, r), (l, d, _) in left_shapes.items() if r == q) for q in charges)
     columns = max(direct.values()) + max(groups.values()) * max_columns
     rank = min(capacity, rows, columns)
-    return rank, min(columns, rank + tdvp._CBE_OVERSAMPLE)
+    return rank, min(rows, columns, rank + tdvp._CBE_OVERSAMPLE)
 
 
 def _factors(left, right, wl, wr, el, er, plan, parents, children):
@@ -343,7 +343,7 @@ def expand(iso, bond, left, right, wl, wr, el, er, side, probes, extent, *,
         local_left = absorb_left(bond, iso_raw, plan)[plan.mirror].swapaxes(1, 3) if rebuild_return else left
         direct, lhs, rhs = _factors(local_left, right, wl, wr, el, er, plan, parents, children)
         count = min(capacity, frame.shape[1], direct.shape[-1] + lhs.shape[1]*rhs.shape[-1])
-        samples = min(count + tdvp._CBE_OVERSAMPLE, direct.shape[-1] + lhs.shape[1]*rhs.shape[-1])
+        samples = min(count + tdvp._CBE_OVERSAMPLE, frame.shape[1], direct.shape[-1] + lhs.shape[1]*rhs.shape[-1])
         return tdvp._grow_cbe(frame, direct * mask[:, :, None], lhs * mask[:, None, :, None], rhs,
                          free, True, probes, capacity, count, samples, extent=extent)
 

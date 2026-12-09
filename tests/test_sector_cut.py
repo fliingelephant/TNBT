@@ -238,15 +238,22 @@ def test_packed_ragged_cbe_preserves_generator_and_trial(reverse):
             live = np.any(l != 0) & np.any(r != 0, axis=0)
             produced.append(l @ r[:, live])
         np.testing.assert_allclose(np.concatenate(produced, axis=1), generator, rtol=3e-13, atol=1e-13)
-        # The compact physical columns consume consecutive rows of this charge's Gaussian stream.
-        omega = np.asarray(streams[qi, :generator.shape[1]*samples]).reshape(-1, samples)
-        basis = np.linalg.qr(generator @ omega, mode='reduced')[0]
-        if samples < min(generator.shape):
-            for _ in range(tdvp._CBE_POWER_ITERS):
-                right_q = np.linalg.qr((basis.conj().T @ generator).conj().T, mode='reduced')[0]
-                basis = np.linalg.qr(generator @ right_q, mode='reduced')[0]
+        # Left-probed Block-Krylov consumes rows of this charge's Gaussian stream
+        # and is invariant to any right-gauge unitary on the generator columns.
+        omega = np.asarray(streams[qi, :row_count * samples]).reshape(row_count, samples)
+        cur = np.linalg.qr(omega, mode='reduced')[0]
+        blocks = []
+        for _ in range(tdvp._CBE_POWER_ITERS):
+            nxt = generator @ (generator.conj().T @ cur)
+            for _ in range(2):
+                for prev in blocks:
+                    nxt = nxt - prev @ (prev.conj().T @ nxt)
+            cur = np.linalg.qr(nxt, mode='reduced')[0]
+            blocks.append(cur)
+        basis = np.linalg.qr(np.concatenate(blocks, axis=1), mode='reduced')[0]
         u, singular, _ = np.linalg.svd(basis.conj().T @ generator, full_matrices=False)
-        count = min(cap, np.count_nonzero(singular > max(generator.shape)*np.finfo(float).eps*singular.max(initial=0)))
+        gap_tol = max(max(generator.shape) * np.finfo(float).eps, np.sqrt(np.finfo(float).eps)) * singular[0]
+        count = int(bt.wedin_keep(jnp.asarray(singular), cap, gap_tol, allow_empty=True).sum())
         expected = basis @ u[:, :count]
         actual = np.concatenate([np.asarray(grown[e, :, :, :cap]).reshape(b*a, cap) for e, _ in rows])
         np.testing.assert_allclose(actual@actual.conj().T, expected@expected.conj().T, atol=1e-11)

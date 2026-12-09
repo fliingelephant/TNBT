@@ -9,6 +9,9 @@ __pycache__/
 .DS_Store
 
 # Large binary data, raw datasets & HPC logs
+output/
+notes/
+.runs/
 benchmarks/external_data/
 benchmarks/fmo7_2des/data/
 *.npz
@@ -32,6 +35,7 @@ benchmarks/fmo7_2des/data/
 
 # LaTeX build artifacts
 paper/*.aux
+paper/figures/*.aux
 paper/*.bbl
 paper/*.blg
 paper/*.fdb_latexmk

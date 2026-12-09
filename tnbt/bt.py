@@ -324,25 +324,44 @@ class TraceFrame(NamedTuple):
         return phase * (cols - change)
 
 
+def wedin_keep(singular, limit, gap_tol, *, allow_empty=False):
+    """Retain the largest prefix <= limit separated from the tail by a gap > gap_tol."""
+    n = len(singular)
+    gaps = singular - jnp.pad(singular[1:], (0, 1))
+    idx = jnp.arange(n)
+    rank = jnp.max(jnp.where((idx < limit) & (gaps > gap_tol), idx + 1, 0))
+    if not allow_empty:
+        rank = jnp.where((rank == 0) & (singular[0] > gap_tol), limit, rank)
+    return idx < rank
+
+
 def _supported_split(matrix, cap, weight, threshold, *, measured_state=None, column_scale=None, extent=None,
-                     weight_rows=None):
+                     weight_rows=None, wedin=False):
     """Return state factors on numerical row support and its physical rank."""
     k = min(*matrix.shape, cap)
     if k == 0:
         return matrix[:, :0], matrix[:0], 0
     truncated = k < min(matrix.shape)
+    gap_tol = jnp.maximum(threshold, jnp.sqrt(jnp.finfo(matrix.dtype).eps) * unit_norm(matrix.ravel())[1]) if wedin else threshold
     if weight is None:
-        if truncated:
-            left, right = svd_right(matrix, k)
-            strength = unit_norm(left.T)[1]
-        elif jax.default_backend() == 'cpu':
-            q, r, pivot = lax.linalg.qr(matrix.conj().T, pivoting=True, full_matrices=False)
-            left = jnp.zeros_like(r.conj().T).at[pivot].set(r.conj().T)
-            right, strength = q.conj().T, jnp.abs(jnp.diag(r))
-        else:
-            right, strength = _thin_right_svd(matrix, k)
+        if wedin:
+            k_need = min(k + 1, *matrix.shape)
+            right_all, sv_all = _thin_right_svd(matrix, k_need)
+            keep = wedin_keep(sv_all, k, gap_tol)[:k]
+            right = right_all[:k]
             left = matrix @ right.conj().T
-        keep = strength > threshold
+        else:
+            if truncated:
+                left, right = svd_right(matrix, k)
+                strength = unit_norm(left.T)[1]
+            elif jax.default_backend() == 'cpu':
+                q, r, pivot = lax.linalg.qr(matrix.conj().T, pivoting=True, full_matrices=False)
+                left = jnp.zeros_like(r.conj().T).at[pivot].set(r.conj().T)
+                right, strength = q.conj().T, jnp.abs(jnp.diag(r))
+            else:
+                right, strength = _thin_right_svd(matrix, k)
+                left = matrix @ right.conj().T
+            keep = strength > threshold
     else:
         source = matrix if measured_state is None else measured_state
         action_tol = _action_tolerance(source, weight, extent, weight_rows=weight_rows)
@@ -353,14 +372,23 @@ def _supported_split(matrix, cap, weight, threshold, *, measured_state=None, col
             # capacity it tests each state column at its own backward-error
             # scale, including the original scale of a projected residual.
             scales = unit_norm(matrix.T)[1] if column_scale is None else column_scale
-            balanced = matrix / jnp.where(scales > 0, scales, 1)
+            if wedin:
+                live_col = (scales > gap_tol) | jnp.any(jnp.abs(weight) * scales > action_tol[:, None], axis=0)
+                balanced = jnp.where(live_col, matrix / jnp.where(live_col, scales, 1), 0)
+            else:
+                balanced = matrix / jnp.where(scales > 0, scales, 1)
             frame, singular = leading_left(balanced, k)
             frame = jnp.where(jnp.all(jnp.isfinite(singular)), frame, jnp.nan)
         # Factor the selected state directly. There is no second support SVD.
         q, r = qr((frame.conj().T @ matrix).conj().T)
         right, left = q.conj().T, frame @ r.conj().T
-        keep = (jnp.abs(jnp.diag(r)) > threshold if truncated else
-                singular > (max(matrix.shape) if extent is None else extent) * jnp.finfo(matrix.dtype).eps * jnp.maximum(singular[0], 1.))
+        if wedin:
+            keep = jnp.abs(jnp.diag(r)) > gap_tol
+            if not truncated:
+                keep &= singular > (max(matrix.shape) if extent is None else extent) * jnp.finfo(matrix.dtype).eps * jnp.maximum(singular[0], 1.)
+        else:
+            keep = (jnp.abs(jnp.diag(r)) > threshold if truncated else
+                    singular > (max(matrix.shape) if extent is None else extent) * jnp.finfo(matrix.dtype).eps * jnp.maximum(singular[0], 1.))
         # Each retained component contributes L[:,i] (Q[i,:] Wᴴ).
         coefficients = left if measured_state is None else measured_state @ right.conj().T
         response = unit_norm(coefficients.T)[1][:, None] * jnp.abs(right @ weight.conj().T)

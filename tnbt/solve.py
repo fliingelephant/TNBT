@@ -26,6 +26,19 @@ def _promote(tree, precision):
 def _guide(run_pass, mode, iterations, cached, targets, arms, backbone, frame, model, prep):
     """Resolve one source of cut weights before allocating pilot trajectories."""
     if cached is not None:
+        if isinstance(cached, (list, tuple)):
+            if not cached:
+                raise ValueError('Per-step future_metric sequence must be non-empty.')
+            validated = [
+                _guide(run_pass, mode, iterations, item, targets, arms, backbone, frame, model, prep)
+                for item in cached
+            ]
+            first = validated[0]
+            return dict(
+                first,
+                step_guides=validated,
+                info=dict(first['info'], guide_schedule='per_step', n_step_guides=len(validated)),
+            )
         if mode != 'full':
             raise ValueError("future_metric requires observability='full'.")
         if targets is not None:
@@ -203,6 +216,7 @@ def solve(
                  (hamiltonian, bath_spec, custom_gates), rho0)
 
     bundles, back_bundle = fut['bundles'], fut['back_bundle']
+    step_guides = fut.get('step_guides')
     schedule = output_schedule(t_max, dt_out, step_fs)
     offsets = tuple(sorted({offset for _, _, offset in schedule if offset > 0.0}))
 
@@ -248,6 +262,10 @@ def solve(
     for time_fs, target, offset in schedule:
         advanced = coarse < target
         while coarse < target:
+            if step_guides is not None:
+                g = step_guides[min(coarse, len(step_guides) - 1)]
+                bundles, back_bundle = g['bundles'], g['back_bundle']
+                arm_transfers = comb.initial_overlaps(g, arms)
             duration = step_fs / 2 if coarse == 0 else step_fs
             roots = step_backbone(
                 roots, arms, duration, center, back_rank,
@@ -281,6 +299,60 @@ def solve(
         'back_rank': back_rank, 'shared_bath': shared_bath, 'basis': basis,
     }
     return info if emit is not None else (np.asarray(times), np.stack(rhos), info)
+
+
+def solve_adjoint(
+    case,
+    observable,
+    *,
+    step_fs=8.0,
+    degree=6,
+    dual_arm_rank=6,
+    dual_back_rank=6,
+    bundle_rank=16,
+    backbone_bt=True,
+    backbone_bundle_rank=16,
+    propagator=None,
+    k_exp=2,
+    krylov_dim=6,
+    expander=comb_1ex.expand_bond_cbe,
+    seed=0,
+    basis='bargmann',
+    custom_gates=None,
+    custom_metric=None,
+    build_step_guides=False,
+):
+    """Run direct backward evolution (and optional per-step guides) on `comb_1ex`."""
+    n_sites, hamiltonian, rho0, bath_spec, _, t_max = _unpack_case(case)
+    raw_baths, shared_bath = bath_mod.normalize_bath(bath_spec, n_sites)
+    site_params = [bath_mod.bath_parameters(raw) for raw in raw_baths]
+    precision = _state_precision(hamiltonian, rho0, site_params, custom_gates, custom_metric, observable)
+    hamiltonian = _promote(hamiltonian, precision)
+    rho0 = rho0.astype(jnp.result_type(precision, 0j))
+    obs = jnp.asarray(observable, dtype=jnp.result_type(precision, 0j))
+    leg_metrics = bath_mod.metric(
+        basis, site_params, shared_bath, degree, n_sites=n_sites, custom_metric=custom_metric,
+        dtype=hamiltonian.real.dtype,
+    )
+    custom_gates, leg_metrics = bath_mod.prepare_hermitian_gates(custom_gates, leg_metrics, n_sites)
+    if propagator is None:
+        propagator = comb_1ex.make_tdvp_propagator(
+            hamiltonian, k_exp=k_exp, krylov_dim=krylov_dim, expander=expander,
+        )
+    step_backbone = comb_1ex.bind_backbone(propagator)
+    raw_gates_adj = bath_mod.step_gates(
+        basis, site_params, shared_bath, step_fs, degree,
+        n_sites=n_sites, adjoint=True, metrics=leg_metrics, custom_gates=custom_gates,
+    )
+    rot_half_adj = spectral_maps(hamiltonian, jnp.asarray([-0.5 * step_fs], dtype=hamiltonian.real.dtype))[0]
+    n_steps = int(round(t_max / step_fs))
+    return comb_1ex.evolve_adjoint(
+        raw_gates_adj, leg_metrics, step_backbone, step_fs, n_steps, obs, rot_half_adj,
+        rho0=rho0, dual_arm_rank=dual_arm_rank, dual_back_rank=dual_back_rank,
+        bundle_rank=bundle_rank, backbone_bt=backbone_bt,
+        backbone_bundle_rank=backbone_bundle_rank, seed=seed, basis=basis,
+        build_step_guides=build_step_guides,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -461,6 +533,7 @@ def solve_manybody(
     wall_bt = time.perf_counter() - t_bt_s
     bundles, back_bundle = fut['bundles'], fut['back_bundle']
     back_arm_bases = fut.get('back_arm_bases')
+    step_guides = fut.get('step_guides')
     n_steps = int(round(t_max / step))
     sub_half, sub_full = comb_pauli.strang_substeps(n_substeps, has_bath=has_bath)
     times, traces, obs_hist, max_bonds = [], [], [], []
@@ -524,8 +597,7 @@ def solve_manybody(
         log_taus = (0.,) * n_sites
         advance = partial(
             _manybody_step_jit, mpo_fwd=mpo_fwd, half_step=half_step, full_step=full_step,
-            gates=gates, bundles=bundles, back_tensors=back_tensors, back_heads=back_heads,
-            back_arm_bases=back_arm_bases, arm_exact_vecs=arm_exact_vecs, trace_vecs=trace_vecs,
+            gates=gates, arm_exact_vecs=arm_exact_vecs, trace_vecs=trace_vecs,
             leg_metrics=leg_metrics, has_bath=has_bath, back_rank=back_rank, arm_rank=arm_rank,
             k_exp=k_exp, krylov_dim=krylov_dim, sub_half=sub_half, n_substeps=sub_full,
             back_exact=back_exact, arm_exact_modes=arm_exact_modes, gamma=gamma, to_storage=to_storage,
@@ -535,7 +607,22 @@ def solve_manybody(
                                      to_storage=to_storage)
     for index in range(n_steps + 1):
         if index:
-            roots, arms, arm_transfers, frame = advance(roots, arms, arm_transfers, right_trial=index > 1)
+            if is_coupled:
+                roots, arms, arm_transfers, frame = advance(roots, arms, arm_transfers, right_trial=index > 1)
+            else:
+                if step_guides is not None:
+                    g = step_guides[min(index - 1, len(step_guides) - 1)]
+                    bundles = g['bundles']
+                    back_tensors, back_heads = g['back_bundle'] if g['back_bundle'] is not None else (None, None)
+                    back_arm_bases = g.get('back_arm_bases')
+                    if has_bath:
+                        ov = comb.initial_overlaps(g, arms)
+                        arm_transfers = tuple(ov) if ov is not None else None
+                roots, arms, arm_transfers, frame = advance(
+                    roots, arms, arm_transfers,
+                    bundles=bundles, back_tensors=back_tensors, back_heads=back_heads,
+                    back_arm_bases=back_arm_bases, right_trial=index > 1,
+                )
         t = index * step
         tr, values = jax.device_get((comb_pauli.trace_frame(frame), observe(frame)))
         tr = float(tr)

@@ -1624,3 +1624,95 @@ def build_future(
                          bundle_terms_per_site=guide['sample_count'], pilot_ranks=[dual_arm_rank, dual_back_rank],
                          **sampling_info(sampled, measure, step_fs, stop_tol))
     return guide
+
+
+def evolve_adjoint(
+    raw_gates_adj, leg_metrics, step, step_fs, n_steps, observable, rot_half_adj, *,
+    rho0=None, dual_arm_rank=6, dual_back_rank=6, bundle_rank=16, backbone_bt=True,
+    backbone_bundle_rank=16, seed=0, basis='bargmann', build_step_guides=False,
+):
+    """Evolve one single-exciton observable backward for `0..n_steps` on the exact Strang grid.
+
+    Returns direct backward expectation values `<Z(t_k) | rho0>`, electronic identity-collapse
+    fraction at each coarse step, and (when `build_step_guides=True`) one single-lag guide per
+    staggered cut lag `0..n_steps-1` for dynamic single-endpoint TNBT.
+    """
+    n_sites = len(raw_gates_adj)
+    init_vecs = [lm.dual_init_vec for lm in leg_metrics]
+    trace_vecs = [lm.dual_trace_vec for lm in leg_metrics]
+    arm_exacts = ['e0' if tv is None else tv for tv in trace_vecs]
+    step_gates = [tuple(g[k] for k in range(g.shape[0])) for g in raw_gates_adj]
+    mode_counts = [int(g.shape[0]) for g in raw_gates_adj]
+    site_dims = tuple((g.shape[-1],) * g.shape[0] for g in raw_gates_adj)
+    has_bath = any(m > 0 for m in mode_counts)
+    with_backbone = backbone_bt and n_sites > 1
+    frame_meta = ('single-exciton', basis, site_dims, tuple(leg_metrics))
+
+    obs_mat = jnp.asarray(observable)
+    rho0_mat = jnp.asarray(rho0) if rho0 is not None else None
+    arms = [
+        arm_ops.product_arm(site_dims[s], init_vecs[s], dual_arm_rank, dtype=raw_gates_adj[s].real.dtype)
+        for s in range(n_sites)
+    ]
+    arm_dims = [a[0].shape[0] if len(a) > 0 else 1 for a in arms]
+    roots = canonicalize(matrix_network(obs_mat), cap=dual_back_rank, exact='e0', arm_dims=arm_dims)
+
+    def _diag_from_mat(z_mat):
+        c_s = jnp.trace(z_mat) / float(n_sites)
+        n2 = float(jnp.vdot(z_mat, z_mat).real)
+        id2 = float(n_sites * (jnp.abs(c_s) ** 2))
+        frac = (id2 / n2) if n2 > 0.0 else 0.0
+        dyn = math.sqrt(max(0.0, n2 - id2) / float(n_sites))
+        val = float(jnp.vdot(z_mat, rho0_mat).real) if rho0_mat is not None else None
+        return val, frac, dyn
+
+    def _fit_one(cur_roots, cur_arms):
+        centers = strip_global_identity(cur_roots, cur_arms, init_vecs)
+        grams = root_grams(centers, dual_arm_rank)
+        g = comb.fit_samples(
+            [((centers, cur_arms), grams, 1.0)], n_sites, bundle_rank,
+            lambda r_list, ov: compress_backbone(comb.project_sectors(r_list, ov), backbone_bundle_rank, seed),
+            arm_bt=has_bath, backbone_bt=with_backbone, metrics=leg_metrics, primal=False, seed=seed,
+        )
+        g['frame'] = frame_meta
+        g['info'] = dict(
+            basis=basis, observables=1, lags_used=[1], step_fs=step_fs,
+            arm_bt=has_bath, bundle_rank=g['bundle_rank'], backbone_bt=with_backbone,
+            backbone_bundle_rank=backbone_bundle_rank if with_backbone else None,
+            pilot_ranks=[dual_arm_rank, dual_back_rank],
+        )
+        return g
+
+    times, values, id_fracs, dyn_norms, step_guides = [0.0], [], [], [], ([] if build_step_guides else None)
+    v0, f0, d0 = _diag_from_mat(obs_mat)
+    if rho0_mat is not None:
+        values.append(v0)
+    id_fracs.append(f0)
+    dyn_norms.append(d0)
+
+    if has_bath:
+        roots = step(roots, arms, -0.5 * step_fs, 0, dual_back_rank, exact='e0')
+    if build_step_guides and n_steps > 0:
+        step_guides.append(_fit_one(roots, arms))
+
+    for k in range(1, n_steps + 1):
+        log_taus = sweep_arms(roots, arms, step_gates, None, None, dual_arm_rank, 'e0', arm_exacts, None)
+        z_mat = observe(output_frame(roots, log_taus=log_taus), rot_half_adj)
+        vk, fk, dk = _diag_from_mat(z_mat)
+        times.append(k * step_fs)
+        if rho0_mat is not None:
+            values.append(vk)
+        id_fracs.append(fk)
+        dyn_norms.append(dk)
+        if k < n_steps:
+            roots = step(roots, arms, -step_fs, n_sites - 1, dual_back_rank, exact='e0')
+            if build_step_guides:
+                step_guides.append(_fit_one(roots, arms))
+
+    return dict(
+        times=np.asarray(times, dtype=float),
+        values=np.asarray(values, dtype=float) if rho0_mat is not None else None,
+        id_fraction=np.asarray(id_fracs, dtype=float),
+        norm_dyn=np.asarray(dyn_norms, dtype=float),
+        step_guides=step_guides,
+    )

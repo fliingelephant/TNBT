@@ -89,6 +89,7 @@ def _single_site_building_blocks():
     sm = np.array([[0.0, 0.0], [1.0, 0.0]], dtype=np.complex128)
     sp = sm.T
     ne = sp @ sm
+    ne_dn = sm @ sp
     px = superop_matrix(lambda r: -0.5j * (sx @ r - r @ sx))
     py = superop_matrix(lambda r: -0.5j * (sy @ r - r @ sy))
     pz = superop_matrix(lambda r: -0.5j * (sz @ r - r @ sz))
@@ -96,8 +97,9 @@ def _single_site_building_blocks():
     qy = superop_matrix(lambda r: 0.5 * (sy @ r + r @ sy))
     qz = superop_matrix(lambda r: 0.5 * (sz @ r + r @ sz))
     diss = superop_matrix(lambda r: sm @ r @ sp - 0.5 * (ne @ r + r @ ne))
+    pump = superop_matrix(lambda r: sp @ r @ sm - 0.5 * (ne_dn @ r + r @ ne_dn))
     deph = superop_matrix(lambda r: 0.5 * (sz @ r @ sz - r))
-    return dict(eye=np.eye(4, dtype=np.float64), px=px, py=py, pz=pz, qx=qx, qy=qy, qz=qz, diss=diss, deph=deph)
+    return dict(eye=np.eye(4, dtype=np.float64), px=px, py=py, pz=pz, qx=qx, qy=qy, qz=qz, diss=diss, pump=pump, deph=deph)
 
 
 _OPS = _single_site_building_blocks()
@@ -158,6 +160,70 @@ def build_ising_mpo(n_sites, j_zz, delta_x, *, h_z=0.0, gamma_deph=0.0, adjoint=
             w = np.zeros((4, 4, 4, 4), dtype=dtype)
             w[0, 0], w[0, 1], w[0, 2], w[0, 3] = eye, qz, pz, m_loc
             w[1, 3], w[2, 3], w[3, 3] = -2.0 * js[s - 1] * pz, -2.0 * js[s - 1] * qz, eye
+        w = np.swapaxes(w, 2, 3) if adjoint else _apply_pauli_scale(w, alpha)
+        sites.append(jnp.asarray(w))
+    return tuple(sites)
+
+
+def build_xyz_mpo(
+    n_sites,
+    *,
+    j_x=0.0,
+    j_y=0.0,
+    j_z=0.0,
+    h_x=0.0,
+    h_y=0.0,
+    h_z=0.0,
+    gamma_down=0.0,
+    gamma_up=0.0,
+    gamma_deph=0.0,
+    adjoint=False,
+):
+    """Exact Pauli-MPO Liouvillian for 1D XYZ spin chain with fields and local Lindblad channels.
+
+    H = sum_{j=1}^{N-1} (J_{x,j} X_j X_{j+1} + J_{y,j} Y_j Y_{j+1} + J_{z,j} Z_j Z_{j+1})
+        + sum_{j=1}^N (h_{x,j} X_j + h_{y,j} Y_j + h_{z,j} Z_j),
+    D(rho) = sum_j [gamma_down_j D_{sigma^-_j} + gamma_up_j D_{sigma^+_j} + gamma_deph_j D_{Z_j/sqrt(2)}].
+    """
+    dtype = _real_dtype(j_x, j_y, j_z, h_x, h_y, h_z, gamma_down, gamma_up, gamma_deph)
+    eye, px, py, pz, qx, qy, qz, diss, pump, deph = (
+        _OPS[k].astype(dtype, copy=False)
+        for k in ('eye', 'px', 'py', 'pz', 'qx', 'qy', 'qz', 'diss', 'pump', 'deph')
+    )
+    nb = max(0, n_sites - 1)
+    jx, jy, jz = (np.broadcast_to(np.asarray(v, dtype=dtype), (nb,)) for v in (j_x, j_y, j_z))
+    hx, hy, hz, gd, gu, gp = (
+        np.broadcast_to(np.asarray(v, dtype=dtype), (n_sites,))
+        for v in (h_x, h_y, h_z, gamma_down, gamma_up, gamma_deph)
+    )
+    active = [(arr, q_op, p_op) for arr, q_op, p_op in ((jx, qx, px), (jy, qy, py), (jz, qz, pz)) if np.any(arr != 0.0)]
+    d_mpo = 2 + 2 * len(active)
+    alpha = pauli_alpha(n_sites)
+    sites = []
+    for s in range(n_sites):
+        m_loc = (
+            2.0 * (hx[s] * px + hy[s] * py + hz[s] * pz)
+            + gd[s] * diss + gu[s] * pump + gp[s] * deph
+        )
+        if n_sites == 1:
+            w = m_loc[None, None, :, :]
+        elif s == 0:
+            w = np.zeros((1, d_mpo, 4, 4), dtype=dtype)
+            w[0, 0], w[0, d_mpo - 1] = eye, m_loc
+            for a, (_, q_op, p_op) in enumerate(active):
+                w[0, 1 + 2 * a], w[0, 2 + 2 * a] = q_op, p_op
+        elif s == n_sites - 1:
+            w = np.zeros((d_mpo, 1, 4, 4), dtype=dtype)
+            w[0, 0], w[d_mpo - 1, 0] = m_loc, eye
+            for a, (arr, q_op, p_op) in enumerate(active):
+                w[1 + 2 * a, 0], w[2 + 2 * a, 0] = 2.0 * arr[s - 1] * p_op, 2.0 * arr[s - 1] * q_op
+        else:
+            w = np.zeros((d_mpo, d_mpo, 4, 4), dtype=dtype)
+            w[0, 0], w[0, d_mpo - 1], w[d_mpo - 1, d_mpo - 1] = eye, m_loc, eye
+            for a, (arr, q_op, p_op) in enumerate(active):
+                w[0, 1 + 2 * a], w[0, 2 + 2 * a] = q_op, p_op
+                w[1 + 2 * a, d_mpo - 1] = 2.0 * arr[s - 1] * p_op
+                w[2 + 2 * a, d_mpo - 1] = 2.0 * arr[s - 1] * q_op
         w = np.swapaxes(w, 2, 3) if adjoint else _apply_pauli_scale(w, alpha)
         sites.append(jnp.asarray(w))
     return tuple(sites)
@@ -310,6 +376,32 @@ def all_polarized_roots(n_sites, axis='z', sign=+1, *, dtype=float):
     vec[0] = 1.
     vec[component] = pauli_alpha(n_sites) * (1. if sign >= 0 else -1.)
     return [jnp.asarray(vec).reshape(1, 4, 1, 1)] * n_sites
+
+
+def all_infinite_temp_roots(n_sites, *, dtype=float):
+    vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=dtype)
+    return [jnp.asarray(vec).reshape(1, 4, 1, 1)] * n_sites
+
+
+def local_pauli_roots(n_sites, site, axis='z', *, dtype=float):
+    """Exact bond-dim-1 local Pauli observable `sigma^axis_site` in physical dual coordinates."""
+    component = ('i', 'x', 'y', 'z').index(axis)
+    v_id = jnp.asarray([1.0, 0.0, 0.0, 0.0], dtype=dtype).reshape(1, 4, 1, 1)
+    v_op = jnp.zeros((4,), dtype=dtype).at[component].set(1.0).reshape(1, 4, 1, 1)
+    return [v_op if s == site else v_id for s in range(n_sites)]
+
+
+def spin_current_roots(n_sites, bond, *, dtype=float):
+    """Exact bond-dim-2 spin current observable `2 (X_b Y_{b+1} - Y_b X_{b+1})` in dual coordinates."""
+    v_id = jnp.asarray([1.0, 0.0, 0.0, 0.0], dtype=dtype).reshape(1, 4, 1, 1)
+    left = np.zeros((1, 4, 1, 2), dtype=dtype)
+    left[0, 1, 0, 0], left[0, 2, 0, 1] = 2.0, -2.0
+    right = np.zeros((2, 4, 1, 1), dtype=dtype)
+    right[0, 2, 0, 0], right[1, 1, 0, 0] = 1.0, 1.0
+    out = [v_id] * n_sites
+    out[bond] = jnp.asarray(left)
+    out[bond + 1] = jnp.asarray(right)
+    return out
 
 
 def sum_local_observable_roots(n_sites, local_op, weights=None):
@@ -488,6 +580,26 @@ def observe_ising(frame):
     _, first = lax.scan(before, z_right[c], (identity[:c], z_left[:c]), reverse=True)
     _, last = lax.scan(after, z_left[c], (identity[c + 1:], z_right[c + 1:]))
     return trace, sz, sx, sz.mean(), zz_nn, jnp.concatenate((first, trace[None], last))
+
+
+@jax.jit
+def observe_xyz(frame):
+    identity, x, y, z, left, right, trace = _readout_channels(frame)
+    x_left = jnp.einsum('si,sij->sj', left, x)
+    y_left = jnp.einsum('si,sij->sj', left, y)
+    z_left = jnp.einsum('si,sij->sj', left, z)
+    x_right = jnp.einsum('sij,sj->si', x, right)
+    y_right = jnp.einsum('sij,sj->si', y, right)
+    z_right = jnp.einsum('sij,sj->si', z, right)
+    sx = jnp.einsum('si,si->s', x_left, right)
+    sy = jnp.einsum('si,si->s', y_left, right)
+    sz = jnp.einsum('si,si->s', z_left, right)
+    xx_nn = jnp.einsum('si,si->s', x_left[:-1], x_right[1:])
+    spin_current = 2.0 * (
+        jnp.einsum('si,si->s', x_left[:-1], y_right[1:])
+        - jnp.einsum('si,si->s', y_left[:-1], x_right[1:])
+    )
+    return trace, sx, sy, sz, xx_nn, spin_current
 
 
 # ---------------------------------------------------------------------------
@@ -1160,6 +1272,107 @@ def build_future(
                         basis=basis, metrics=leg_metrics, compress_arm=comb.compress_gaussian_arm, gamma=gamma,
                         lag_weights=lag_weights, step=step_fs, vac_frames=vac_frames, pilot_ranks=(dual_arm_rank, dual_back_rank),
                         frame=('pauli', basis, site_dims or ((),) * n_sites, tuple(leg_metrics) if has_bath else (), gamma))
+
+
+def pad_back_bundle(back_bundle, bond_widths, head_widths):
+    """Zero-pad a backbone bundle `(tensors, heads)` to uniform widths without altering Q = W^H W."""
+    tensors, heads = back_bundle
+    padded_t, padded_h = [], []
+    for s, (t, h) in enumerate(zip(tensors, heads)):
+        if t is None:
+            padded_t.append(None)
+            padded_h.append(None)
+            continue
+        rl, _, _, rr = t.shape
+        hr, hl = h.shape
+        padded_t.append(jnp.pad(t, ((0, bond_widths[s] - rl), (0, 0), (0, 0), (0, bond_widths[s + 1] - rr))))
+        padded_h.append(jnp.pad(h, ((0, head_widths[s] - hr), (0, bond_widths[s] - hl))))
+    return tuple(padded_t), tuple(padded_h)
+
+
+def evolve_adjoint(
+    mpo_adj,
+    observable,
+    step,
+    n_steps,
+    *,
+    init_roots=None,
+    back_rank=16,
+    k_exp=4,
+    krylov_dim=10,
+    n_substeps=1,
+    gamma=None,
+    build_step_guides=False,
+    backbone_bundle_rank=16,
+    seed=0,
+):
+    """Evolve one bath-free Pauli observable backward for `0..n_steps`, measuring direct readout and identity collapse.
+
+    When `build_step_guides=True`, fits one padded single-lag backbone guide per lag `0..n_steps-1`
+    so `solve_manybody(..., future_metric=list(reversed(guides)))` runs dynamic single-endpoint TNBT
+    without JAX shape recompilation.
+    """
+    n_sites = len(mpo_adj)
+    gamma = evolution_gamma(n_sites, gamma)
+    roots = canonicalize(observable, cap=back_rank, exact='e0')
+    f0_init = vacuum_frame(init_roots) if init_roots is not None else None
+    frame_meta = ('pauli', 'bargmann', ((),) * n_sites, (), gamma)
+    times, values, id_fracs, dyn_norms, raw_guides, max_bonds = [], [], [], [], [], []
+    arm_ov = [None] * n_sites
+
+    for lag in range(n_steps + 1):
+        if lag:
+            roots = apply_tdvp(
+                roots, mpo_adj, step, 0, back_rank,
+                k_exp=k_exp, krylov_dim=krylov_dim, n_substeps=n_substeps,
+                exact='e0', right_trial=lag > 1, conserve_trace=False,
+            )
+        f_cur = vacuum_frame(roots)
+        id_coeff = float(jax.device_get(trace_frame(f_cur)))
+        norm2 = float(jax.device_get(inner_product_frames(f_cur, f_cur, alpha=1.0)))
+        dyn2 = max(0.0, norm2 - id_coeff * id_coeff)
+        times.append(lag * step)
+        id_fracs.append((id_coeff * id_coeff / norm2) if norm2 > 0.0 else 0.0)
+        dyn_norms.append(math.sqrt(dyn2))
+        max_bonds.append(max(r.shape[-1] for r in roots))
+        if f0_init is not None:
+            values.append(float(jax.device_get(inner_product_frames(f0_init, f_cur))))
+        if build_step_guides and lag < n_steps:
+            stripped = strip_global_identity(roots)
+            if dyn2 > 0.0:
+                stripped = [stripped[0] / math.sqrt(dyn2), *stripped[1:]]
+            bb = _project_and_compress_backbone(
+                [[r] for r in stripped], arm_ov, backbone_bundle_rank, n_sites, seed, False, gamma=gamma,
+            )
+            raw_guides.append(bb)
+
+    step_guides = None
+    if build_step_guides and raw_guides:
+        bond_widths = [1] + [max(bb[0][s].shape[0] for bb in raw_guides) for s in range(1, n_sites)] + [1]
+        head_widths = [0] + [max(bb[1][s].shape[0] for bb in raw_guides) for s in range(1, n_sites)]
+        step_guides = [
+            dict(
+                bundles=None,
+                back_arm_bases=[None] * n_sites,
+                back_bundle=pad_back_bundle(bb, bond_widths, head_widths),
+                frame=frame_meta,
+                info=dict(
+                    arm_bt=False, backbone_bt=n_sites > 1, step_fs=step,
+                    backbone_bundle_rank=backbone_bundle_rank if n_sites > 1 else None,
+                    bundle_rank=None, pilot_ranks=[0, back_rank],
+                ),
+            )
+            for bb in raw_guides
+        ]
+
+    return dict(
+        times=np.asarray(times, dtype=float),
+        values=np.asarray(values, dtype=float) if f0_init is not None else None,
+        id_fraction=np.asarray(id_fracs, dtype=float),
+        norm_dyn=np.asarray(dyn_norms, dtype=float),
+        step_guides=step_guides,
+        max_bond_reached=max(max_bonds),
+    )
 
 
 def sweep_coupled_arms(roots, arms, transfers, branch_step, trace_vecs, *, arm_rank,

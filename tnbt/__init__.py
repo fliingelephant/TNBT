@@ -8,7 +8,7 @@ from tnbt.bath import RationalBath
 from tnbt.basis import LocalMetric, dual_map, pullback_leg
 from tnbt.bt import cut, compress_chain, sketch_basis
 from tnbt.observability import build_observability
-from tnbt.solve import solve, solve_manybody, spectral_maps
+from tnbt.solve import solve, solve_adjoint, solve_manybody, spectral_maps
 from tnbt.material import FrenkelMaterial
 from tnbt.optical import linear_response, response_2des, stream_measurements
 from tnbt.polarization import Pump, Readout, polarization_plan, stratified_frames
@@ -16,7 +16,7 @@ from tnbt.spectroscopy import isotropic_2des, isotropic_linear, linear_absorptio
 
 __all__ = [
     'bath', 'bath_design', 'bt', 'evolve', 'tn', 'RationalBath', 'LocalMetric', 'cut', 'compress_chain',
-    'sketch_basis', 'dual_map', 'pullback_leg', 'build_observability', 'solve', 'solve_manybody',
+    'sketch_basis', 'dual_map', 'pullback_leg', 'build_observability', 'solve', 'solve_adjoint', 'solve_manybody',
     'FrenkelMaterial', 'Pump', 'Readout', 'polarization_plan', 'stratified_frames', 'response_2des',
     'linear_response', 'stream_measurements', 'spectral_maps', 'solve_2des', 'linear_absorption', 'isotropic_linear', 'isotropic_2des', 'spectrum_2des',
 ]

@@ -1,266 +1,92 @@
-"""Generate PRX Quantum QD Superradiance figures (Helvetica, 600 dpi PDF):
-  1. fig_qd_pareto.pdf  — Standalone N=12 FLOPs-vs-error Pareto frontier
-  2. fig_qd_physics.pdf — Two-panel scaling (a) + inhomogeneous broadening (b)
-"""
-import glob
-import json
-import os
-from pathlib import Path
+"""Plot QD cost and peak scaling together, with C++ convergence in the appendix."""
+import csv
 
-import matplotlib
-matplotlib.use('Agg')
+import matplotlib as mpl
+mpl.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.lines import Line2D
+from matplotlib.ticker import FuncFormatter, NullFormatter
 import numpy as np
 
-REPO = Path(__file__).resolve().parents[2]
-ROOT = REPO / 'benchmarks' / 'qd_superradiance'
-FIG_DIR = REPO / 'output' / 'figures'
-ART_DIR = Path('/Users/zhou/.gemini/antigravity-cli/brain/1816127c-6e4c-4064-9feb-386434ddd672')
-FIG_DIR.mkdir(parents=True, exist_ok=True)
+from plot_qd_physics_v2 import BLUE, DATA, FIG_DIR, GREEN, RED, STYLE, draw_peaks
 
 
-def load_jsons(pattern):
-    out = {}
-    for p in sorted(glob.glob(str(pattern))):
-        d = json.loads(Path(p).read_text())
-        out[d.get('tag', Path(p).stem)] = d
-    return out
+@mpl.rc_context(STYLE)
+def plot_qd():
+    with (DATA / "qd12_cost.tsv").open() as f:
+        costs = list(csv.DictReader(f, delimiter="\t"))
+    t, comb, published, reference, tight = np.genfromtxt(
+        DATA / "qd12_waveform.tsv", delimiter="\t", skip_header=1, unpack=True
+    )
+    # All four signals already use the same ideal Dicke peak as their scale.
+    residuals = 100 * (np.array([published, reference, tight]) - comb)
+    uncertainty = np.max(np.abs(residuals[1]))
 
+    fig, (cost, peaks) = plt.subplots(1, 2, figsize=(7.17, 2.85))
+    fig.subplots_adjust(left=.072, right=.986, top=.88, bottom=.165, wspace=.25)
+    cost.set_title(r"(a)  Waveform accuracy at $N=12$", fontsize=9.1, loc="left", pad=6.2)
+    peaks.set_title("(b)  Peak emission", fontsize=9.1, loc="left", pad=6.2)
+    cost.grid(which="major", color="#e0e6ec", lw=.46)
+    cost.set_axisbelow(True)
+    legend = dict(frameon=True, edgecolor="none", facecolor="white", framealpha=.92,
+                  handlelength=2.25, handletextpad=.5, labelspacing=.25, borderpad=.42)
 
-def pareto_front(pts):
-    """Return lower-left non-dominated Pareto frontier sorted by increasing x."""
-    pts = sorted(pts, key=lambda p: (p[0], p[1]))
-    front = []
-    best_y = float('inf')
-    for p in pts:
-        if p[1] < best_y:
-            front.append(p)
-            best_y = p[1]
-    return front
-
-
-plt.rcParams.update({
-    'font.family': 'sans-serif',
-    'font.sans-serif': ['Helvetica', 'Arial', 'DejaVu Sans'],
-    'mathtext.fontset': 'stixsans',
-    'axes.linewidth': 0.85,
-    'xtick.major.width': 0.8,
-    'ytick.major.width': 0.8,
-    'xtick.minor.width': 0.5,
-    'ytick.minor.width': 0.5,
-    'xtick.direction': 'in',
-    'ytick.direction': 'in',
-    'xtick.top': True,
-    'ytick.right': True,
-    'axes.labelsize': 9.8,
-    'xtick.labelsize': 8.6,
-    'ytick.labelsize': 8.6,
-    'legend.fontsize': 8.0,
-    'pdf.fonttype': 42,
-    'ps.fonttype': 42,
-})
-
-w1 = load_jsons(ROOT / 'results_wave1/*.json')
-n64 = load_jsons(ROOT / 'results_wave1_n64fix/*.json')
-ace = load_jsons(ROOT / 'results_ace/*.json')
-ace_pin = load_jsons(ROOT / 'results_ace_pin/*.json')
-
-# ==============================================================================
-# Figure 1: Standalone N=12 Pareto Frontier
-# ==============================================================================
-ref_val = ace['ace_pareto_g50_n12_thr1e-06']['i_ratio_over_dicke']
-ref_flops = ace['ace_pareto_g50_n12_thr1e-06']['flops_T']
-
-fig, ax = plt.subplots(figsize=(5.1, 3.7))
-fig.subplots_adjust(left=0.155, right=0.965, top=0.955, bottom=0.15)
-
-series = [
-    (
-        'CCTEMPO (SVD)', '#7b52ab', 'X', 6.8, '--',
-        [(ace[f'ace_pareto_g50_n12_thr{t}']['flops_T'],
-          abs(ace[f'ace_pareto_g50_n12_thr{t}']['i_ratio_over_dicke'] - ref_val))
-         for t in ('1e-03', '3e-04', '1e-04', '3e-05', '1e-05', '3e-06')
-         if f'ace_pareto_g50_n12_thr{t}' in ace],
-    ),
-    (
-        'CCTEMPO (SVD, trace-pinned)', '#2a9d8f', 'D', 5.5, '-.',
-        [(ace_pin[f'ace_pareto_g50_n12_thr{t}_pin']['flops_T'],
-          abs(ace_pin[f'ace_pareto_g50_n12_thr{t}_pin']['i_ratio_over_dicke'] - ref_val))
-         for t in ('1e-03', '3e-04', '1e-04', '3e-05')
-         if f'ace_pareto_g50_n12_thr{t}_pin' in ace_pin],
-    ),
-    (
-        'Comb (SVD, trace-pinned)', '#e76f51', 's', 5.5, ':',
-        [(w1[f'ablat_g50_n12_plain_pin_b{b}']['flops_T'],
-          abs(w1[f'ablat_g50_n12_plain_pin_b{b}']['i_ratio_over_dicke'] - ref_val))
-         for b in (8, 12, 16, 24, 36)
-         if f'ablat_g50_n12_plain_pin_b{b}' in w1],
-    ),
-    (
-        'Comb (TNBT)', '#1d4e89', 'o', 6.2, '-',
-        [(w1[f'ablat_g50_n12_full_noW_b{b}']['flops_T'],
-          abs(w1[f'ablat_g50_n12_full_noW_b{b}']['i_ratio_over_dicke'] - ref_val))
-         for b in (8, 12, 16, 24, 36)
-         if f'ablat_g50_n12_full_noW_b{b}' in w1],
-    ),
-]
-
-for label, color, mk, ms, ls, pts in series:
-    front = pareto_front(pts)
-    front_set = set(front)
-    dom = [p for p in pts if p not in front_set]
-    # Show dominated points subtly as hollow markers (honest, zero clutter)
-    if dom:
-        ax.loglog([p[0] for p in dom], [p[1] for p in dom], linestyle='none',
-                  marker=mk, ms=ms * 0.85, mfc='white', mec=color, mew=0.9, alpha=0.55, zorder=3)
-    # Bold Pareto frontier line + solid markers
-    ax.loglog([p[0] for p in front], [p[1] for p in front], linestyle=ls, marker=mk,
-              color=color, lw=2.0 if 'TNBT' in label else 1.6, ms=ms, label=label, zorder=5 if 'TNBT' in label else 4)
-
-# Reference vertical line
-ax.axvline(ref_flops, color='#7b52ab', ls=':', lw=1.1, alpha=0.75)
-ax.text(ref_flops * 0.86, 0.0014, f'CCTEMPO ref.\n({ref_flops:.0f} TFLOPs)',
-        ha='right', va='bottom', fontsize=7.6, color='#5e3c87')
-
-# Clean horizontal 1% error guide + speedup callout
-ax.axhline(1e-2, color='#666666', ls=':', lw=0.95, alpha=0.8)
-ax.text(0.155, 1.18e-2, r'$10^{-2}$ (1%)', ha='left', va='bottom', fontsize=7.2, color='#555555')
-ax.annotate('', xy=(0.72, 0.0085), xytext=(37.0, 0.0085),
-            arrowprops=dict(arrowstyle='<->', color='#1d4e89', lw=1.2))
-ax.text(11.5, 0.0050, r'$\sim 56\times$ fewer FLOPs',
-        ha='center', va='top', fontsize=8.2, color='#1d4e89', fontweight='bold')
-
-ax.set_xlim(0.13, 520)
-ax.set_ylim(4.5e-4, 12.0)
-ax.set_xlabel('Compute cost (TFLOPs)')
-ax.set_ylabel(r'Peak intensity error $|\Delta (I^* / I_D)|$')
-ax.grid(True, which='major', alpha=0.22, lw=0.6)
-ax.legend(loc='upper right', frameon=True, facecolor='white', edgecolor='#cccccc', framealpha=0.95)
-
-fig.savefig(FIG_DIR / 'fig_qd_pareto.pdf', dpi=600)
-fig.savefig(FIG_DIR / 'fig_qd_pareto.png', dpi=600)
-fig.savefig(ART_DIR / 'fig_qd_pareto_draft.png', dpi=300)
-plt.close(fig)
-
-# ==============================================================================
-# Figure 2: Two-Panel Superradiance Scaling & Inhomogeneous Broadening
-# ==============================================================================
-fig, axes = plt.subplots(1, 2, figsize=(8.6, 3.65))
-fig.subplots_adjust(left=0.085, right=0.98, top=0.94, bottom=0.155, wspace=0.24)
-
-# --- Panel (a): Scaling with number of emitters N ---
-ax = axes[0]
-for g, col, mk, lbl in [
-    (5,   '#2a9d8f', '^', r'$1/\gamma = 5$ ps'),
-    (50,  '#c1121f', 's', r'$1/\gamma = 50$ ps'),
-    (500, '#1d4e89', 'o', r'$1/\gamma = 500$ ps'),
-]:
-    xs, ys = [], []
-    for n, tag in [
-        (4,  f'fig4_g{g}_n4_full_noW_b16'),
-        (8,  f'fig4_g{g}_n8_full_noW_b24'),
-        (12, f'fig4_g{g}_n12_full_noW_b24'),
-        (16, f'fig4_g{g}_n16_full_noW_b32'),
-        (20, f'fig4_g{g}_n20_full_noW_b36'),
-        (24, f'beyond_g{g}_n24_full_noW_b36'),
-        (30, f'beyond_g{g}_n30_full_noW_b48'),
-        (40, f'beyond_g{g}_n40_full_noW_b48'),
+    cost.set(xscale="log", yscale="log", xlim=(.12, 8100), ylim=(.075, 900),
+             xlabel="Total compute (TFLOPs)", ylabel="Max. waveform error (%)")
+    cost.set_xticks([1, 10, 100, 1000])
+    cost.set_yticks([.1, 1, 10, 100])
+    cost.yaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x:g}"))
+    cost.yaxis.set_minor_formatter(NullFormatter())
+    cost.axhspan(.01, uncertainty, fc="#eef0f3", lw=0, zorder=.5)
+    cost.axhline(1., ls=(0, (3, 2)), lw=.82, color="#727c89")
+    crossings = {}
+    for name, label, color, marker, style in [
+        ("Official C++", "Official C++ CCTEMPO", GREEN, "D", "-."),
+        ("Comb (SVD)", "Comb (SVD)", "#548bd2", "o", "--"),
+        ("Comb (TNBT)", "Comb (TNBT)", BLUE, "o", "-"),
     ]:
-        if tag in w1:
-            xs.append(n)
-            ys.append(w1[tag]['i_ratio_over_dicke'])
-    ax.plot(xs, ys, f'-{mk}', color=col, lw=1.7, ms=5.2, label=lbl)
+        points = sorted((float(r["tf"]), 100 * float(r["error"])) for r in costs if r["method"] == name)
+        x, y = np.array(points).T
+        keep = y < np.r_[np.inf, np.minimum.accumulate(y[:-1])]
+        hollow = style == "--"
+        cost.plot(x[keep], y[keep], color=color, ls=style, lw=1.4, marker=marker, ms=4.35,
+                  mfc="white" if hollow else color, mec=color if hollow else "white",
+                  mew=1.05 if hollow else .44, label=label)
+        if np.any(y <= 1):
+            crossings[name] = x[y <= 1][0]
+    cost.legend(loc="upper right", **legend)
+    low, high = crossings["Comb (TNBT)"], crossings["Official C++"]
+    cost.annotate("", xy=(high, .785), xytext=(low, .785),
+                  arrowprops=dict(arrowstyle="<->", lw=.95, color=BLUE, mutation_scale=8))
+    cost.text(np.sqrt(low*high), .57, f"{high/low:.0f}×", color=BLUE, ha="center", va="top", fontsize=8.5)
+    draw_peaks(peaks)
+    FIG_DIR.mkdir(parents=True, exist_ok=True)
+    fig.savefig(FIG_DIR / "fig_qd_pareto.pdf", metadata={"CreationDate": None})
+    fig.savefig(FIG_DIR / "fig_qd_pareto.png", dpi=300)
+    plt.close(fig)
 
-# No-phonon exact Dicke limit check
-noph_pts = []
-for n, src, tag in [
-    (8,  w1,  'fig4_g50_n8_noph_b24'),
-    (20, w1,  'fig4_g50_n20_noph_b36'),
-    (40, w1,  'beyond_g50_n40_noph_b48'),
-    (48, n64, 'beyond_g50_n48_noph_b64_dt0p25'),
-]:
-    if tag in src:
-        noph_pts.append((n, src[tag]['i_ratio_over_dicke']))
-ax.plot([p[0] for p in noph_pts], [p[1] for p in noph_pts], '--D', color='#222222', lw=1.3, ms=4.6,
-        label='No phonons (exact limit)')
+    fig, diff = plt.subplots(figsize=(3.5, 2.32))
+    fig.subplots_adjust(left=.163, right=.972, top=.973, bottom=.192)
+    diff.set_axisbelow(True)
+    diff.grid(which="major", color="#e0e6ec", lw=.46)
+    diff.set(xlim=(0, 28), ylim=(-.65, 1.96), xlabel="Time (ps)",
+             ylabel=r"$(I_{\mathrm{C++}}-I_{\mathrm{Comb}})/I_D$ (%)")
+    diff.set_xticks(np.arange(0, 29, 4))
+    diff.set_yticks([-.5, 0, .5, 1, 1.5])
+    diff.axhline(0, color="#838d9d", lw=.7)
+    diff.plot(t, residuals[0], color=RED, lw=1.55, label=r"$0.01$ ps, $10^{-7}$ (SI)")
+    diff.plot(t, residuals[1], color=GREEN, lw=1.55, label=r"$0.025$ ps, $10^{-8}$")
+    diff.plot(t, residuals[2], color=BLUE, lw=1.1, ls="--", marker=".", ms=3.1,
+              markevery=2, label=r"$0.01$ ps, $10^{-9}$")
+    diff.legend(loc="upper left", title=r"$\Delta t$, threshold", title_fontsize=7.2,
+                alignment="left", **legend)
+    peak = np.argmax(residuals[0])
+    diff.scatter(t[peak], residuals[0, peak], s=14, color=RED, zorder=4, ec="white", lw=.4)
+    diff.text(t[peak] + .8, 1.712, f"{residuals[0, peak]:+.2f}%", ha="right", color=RED, fontsize=8)
+    diff.text(26.5, .242, f"{residuals[1].max():+.2f}%", color=GREEN, ha="right", fontsize=8)
+    fig.savefig(FIG_DIR / "fig_qd_convergence.pdf", metadata={"CreationDate": None})
+    fig.savefig(FIG_DIR / "fig_qd_convergence.png", dpi=300)
+    plt.close(fig)
 
-# ACE reference markers
-ace_n, ace_y = [], []
-if 'ace_fig4_g500_n4_thr1e-7' in ace:
-    ace_n.append(4); ace_y.append(ace['ace_fig4_g500_n4_thr1e-7']['i_ratio_over_dicke'])
-if 'ace_pareto_g50_n12_thr1e-06' in ace:
-    ace_n.append(12); ace_y.append(ace['ace_pareto_g50_n12_thr1e-06']['i_ratio_over_dicke'])
-ax.scatter(ace_n, ace_y, marker='x', s=65, lw=1.6, color='#7b52ab', zorder=6, label='CCTEMPO reference')
 
-ax.axvline(20, color='#888888', ls=':', lw=1.0)
-ax.text(21.2, 0.925, 'Previous CCTEMPO\nlimit ($N=20$)', fontsize=7.5, color='#666666', va='center')
-
-ax.text(0.04, 0.95, '(a)', transform=ax.transAxes, fontsize=9.8, fontweight='bold', va='top')
-ax.set_xlabel('Number of emitters $N$')
-ax.set_ylabel(r'Normalized peak intensity $I^* / I_D$')
-ax.set_xlim(2, 51)
-ax.set_ylim(0.805, 1.022)
-ax.grid(True, alpha=0.2, lw=0.6)
-ax.legend(loc='lower right', ncol=2, frameon=True, facecolor='white', edgecolor='#cccccc',
-          framealpha=0.95, fontsize=7.1, columnspacing=0.8, handlelength=1.7)
-
-# --- Panel (b): Inhomogeneous broadening ---
-ax = axes[1]
-colors_n = [(8, '#1d4e89', 'o'), (16, '#c1121f', 's'), (30, '#2a9d8f', '^')]
-for n, col, mk in colors_n:
-    for ph, ls in (('4K', '-'), ('noph', '--')):
-        xs, ys = [], []
-        for s_val, s_tag in ((0.0, None), (0.05, 's05'), (0.10, 's10'), (0.20, 's20'), (0.40, 's40')):
-            if s_tag is None:
-                if ph == '4K':
-                    k = (f'fig4_g50_n{n}_full_noW_b{24 if n == 8 else 32}' if n <= 16
-                         else 'beyond_g50_n30_full_noW_b48')
-                else:
-                    k = 'fig4_g50_n8_noph_b24' if n == 8 else None
-            else:
-                k = f'det_g50_n{n}_{s_tag}_{ph}'
-            if k and k in w1:
-                xs.append(s_val); ys.append(w1[k]['i_ratio_over_dicke'])
-        if xs:
-            ax.plot(xs, ys, ls + mk, color=col, lw=1.6, ms=4.8,
-                    mfc=col if ph == '4K' else 'white', mew=1.2)
-
-# ACE N=8 exact benchmarks (both no-phonon AND 4K with phonons!)
-ace_noph = [(s, ace[k]['i_ratio_over_dicke']) for s, k in [
-    (0.05, 'ace_det_g50_n8_s05_noph'),
-    (0.10, 'ace_det_g50_n8_s10_noph'),
-    (0.20, 'ace_det_g50_n8_s20_noph'),
-] if k in ace]
-ax.scatter([p[0] for p in ace_noph], [p[1] for p in ace_noph], marker='x', s=65, lw=1.6, color='#7b52ab', zorder=7)
-if 'ace_det_g50_n8_s05_4K' in ace:
-    y_4k = ace['ace_det_g50_n8_s05_4K']['i_ratio_over_dicke']
-    ax.scatter([0.05], [y_4k], marker='x', s=78, lw=1.8, color='#7b52ab', zorder=8)
-    ax.annotate('CCTEMPO 4 K match (0.09%)\n3014 vs 1.17 TFLOPs',
-                xy=(0.05, y_4k), xytext=(0.155, 0.92),
-                fontsize=7.1, color='#5e3c87', ha='left', va='center',
-                arrowprops=dict(arrowstyle='->', color='#7b52ab', lw=0.9, shrinkA=1, shrinkB=3))
-
-# Compact structured legend (color = N, style = bath)
-handles = [
-    Line2D([0], [0], color='#1d4e89', marker='o', lw=1.6, ms=4.8, label=r'$N = 8$'),
-    Line2D([0], [0], color='#c1121f', marker='s', lw=1.6, ms=4.8, label=r'$N = 16$'),
-    Line2D([0], [0], color='#2a9d8f', marker='^', lw=1.6, ms=4.8, label=r'$N = 30$'),
-    Line2D([0], [0], color='#333333', ls='-', lw=1.5, label='With phonons (4 K)'),
-    Line2D([0], [0], color='#333333', ls='--', lw=1.5, label='No phonons'),
-    Line2D([0], [0], color='#7b52ab', marker='x', ls='none', ms=6.2, mew=1.6, label=r'CCTEMPO ($N=8$)'),
-]
-ax.text(0.96, 0.95, '(b)', transform=ax.transAxes, fontsize=9.8, fontweight='bold', va='top', ha='right')
-ax.set_xlabel(r'Inhomogeneous broadening $\sigma_\omega$ (meV)')
-ax.set_ylabel(r'Normalized peak intensity $I^* / I_D$')
-ax.set_xlim(-0.02, 0.42)
-ax.set_ylim(0.37, 1.055)
-ax.grid(True, alpha=0.2, lw=0.6)
-ax.legend(handles=handles, loc='lower left', ncol=2, frameon=True, facecolor='white',
-          edgecolor='#cccccc', framealpha=0.95, fontsize=7.4, columnspacing=0.9, handlelength=1.8)
-
-fig.savefig(FIG_DIR / 'fig_qd_physics.pdf', dpi=600)
-fig.savefig(FIG_DIR / 'fig_qd_physics.png', dpi=600)
-fig.savefig(ART_DIR / 'fig_qd_physics_draft.png', dpi=300)
-plt.close(fig)
-print('SAVED fig_qd_pareto & fig_qd_physics')
+if __name__ == "__main__":
+    plot_qd()

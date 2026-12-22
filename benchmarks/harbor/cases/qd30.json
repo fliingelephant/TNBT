@@ -1,0 +1,31 @@
+{
+  "id": "qd30",
+  "task": "qd-superradiance",
+  "title": "GaAs, 30 emitters at 4 K",
+  "ranked": false,
+  "n_sites": 30,
+  "temp_k": 4.0,
+  "lifetime_ps": 50.0,
+  "gaas": {
+    "a_e_m": 4e-09,
+    "a_h_m": 3.478260869565218e-09,
+    "rho_m": 5370.0,
+    "c_s": 5110.0,
+    "D_e_eV": 7.0,
+    "D_h_eV": -3.5,
+    "temp_k": 4.0
+  },
+  "cutoff_rad_ps": 10.0,
+  "dt_out": 0.25,
+  "t_max": 23.25,
+  "unit": "ps",
+  "first_index": 1,
+  "shape": [],
+  "dicke_peak_per_ps": 3.662061207560693,
+  "eps": 0.05,
+  "tolerances": [
+    0.05
+  ],
+  "budget": 50000000000000,
+  "error_scale": 3.662061207560693
+}

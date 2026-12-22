@@ -14,6 +14,8 @@ notes/
 .runs/
 benchmarks/external_data/
 benchmarks/fmo7_2des/data/
+benchmarks/sum_vs_endpoint/results/
+benchmarks/sum_vs_endpoint/*.sbatch
 *.npz
 !tests/data/lh2_gpu_svd_inputs.npz
 *.npy

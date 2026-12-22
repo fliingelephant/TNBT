@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Test an observable solver against a fixed FLOP budget."""
+import argparse
+import json
+import math
+import os
+import re
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+from grade import SOCKET, reward, score
+
+CASES = {p.stem: json.loads(p.read_text()) for p in sorted((ROOT/"cases").glob("*.json"))}
+CONTAINER = ROOT == Path("/opt/bench")
+TRIALS = Path("/logs/artifacts/trials.jsonl") if CONTAINER else ROOT / ".runs/trials.jsonl"
+
+
+def run(solver, case, reference_dir, timeout):
+    env = dict(os.environ, JAX_ENABLE_X64="1", JAX_PLATFORMS="cpu",
+               OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
+               VECLIB_MAXIMUM_THREADS="1", PYTHONDONTWRITEBYTECODE="1")
+    user = {}
+    if CONTAINER and os.geteuid() == 0:
+        user = dict(user="player", group="player", extra_groups=[])
+        env["HOME"] = "/home/player"
+    t0 = time.monotonic()
+    cmd = [sys.executable, "-I", "-u", str(ROOT/"worker.py"), str(solver.resolve())]
+    try:
+        p = subprocess.run(cmd, input=json.dumps(case).encode(), capture_output=True,
+                           env=env, cwd=solver.parent, timeout=timeout, **user)
+        output, log = p.stdout, p.stderr
+        status = "crashed" if p.returncode else "stopped"
+    except subprocess.TimeoutExpired as exc:
+        output, log, status = exc.stdout or b"", exc.stderr or b"", "timeout"
+    rows, info = [], {}
+    for line in output.splitlines():
+        try:
+            item = json.loads(line)
+        except ValueError:
+            status = "invalid"
+            break
+        if isinstance(item, dict):
+            info.update(item)
+        else:
+            rows.append(item)
+    spent = info.get("flops", rows[-1][-1] if rows else 0)
+    state = info.get("status", status)
+    if log:
+        print(log.decode(errors="replace")[-2000:], file=sys.stderr)
+    key = case["id"]
+    if CONTAINER and os.geteuid() != 0:
+        msg = dict(case=key, t_max=case["t_max"], budget=case["budget"],
+                   values=rows, work=spent, status=state)
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(SOCKET)
+            client.sendall(json.dumps(msg).encode()+b"\n")
+            result = json.loads(client.makefile().readline())
+    else:
+        targets = json.loads((reference_dir/f"{key}.json").read_text())
+        result = score(case, rows, spent, state, targets)
+    result["wall_seconds"] = round(time.monotonic()-t0, 3)
+    result["unpriced"] = info.get("unpriced", [])
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["cases", "try", "history", "score"])
+    parser.add_argument("solver", nargs="?", type=Path)
+    parser.add_argument("--case", choices=CASES)
+    parser.add_argument("--task", choices=sorted({c["task"] for c in CASES.values()}))
+    parser.add_argument("--t-max", type=float, help="Shorten a trial, in the case's native time unit")
+    parser.add_argument("--budget", type=float, help="Trial FLOP cap")
+    parser.add_argument("--heldout", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--report", type=Path, help="Save a machine-readable result")
+    args = parser.parse_args()
+    selected = sorted((c for c in CASES.values() if (not args.task or c["task"] == args.task)
+                       and (not args.case or c["id"] == args.case)), key=lambda c: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", c["id"])])
+    if not selected:
+        parser.error("No matching case")
+    if args.heldout and args.command != "score":
+        parser.error("Private inputs are available only when scoring")
+    if args.command == "history":
+        entries = [json.loads(line) for line in TRIALS.read_text().splitlines()] if TRIALS.exists() else []
+        entries = [x for x in entries if x["case"] in {c["id"] for c in selected}]
+        for i, row in enumerate(entries, start=1):
+            print(f"{i:3}  {row['case']:<8} {row['reach']:7g} / {row['t_max']:<7g} "
+                  f"{CASES[row['case']]['unit']}   {row['flops']:19,.0f} FLOPs   {row['status']}")
+        print(f"Development     {len(entries)} trials, {sum(x['flops'] for x in entries):,.0f} metered FLOPs")
+        return
+    if args.command == "cases":
+        for c in selected:
+            board = "main" if c["ranked"] else "diagnostic"
+            print(f"{c['id']:<9} {c['title']:<36} {c['t_max']:7g} {c['unit']}   "
+                  f"step {c['dt_out']:4g}   {c['budget']:.3g} FLOPs   {board}")
+        return
+    if not args.solver or not args.solver.is_file():
+        parser.error("Provide a solver.py containing solve(case, budget, emit)")
+    if args.command == "score":
+        if args.t_max is not None or args.budget is not None or args.case:
+            parser.error("Use 'try' for individual cases, shorter windows or budget overrides")
+        if len({c["task"] for c in selected}) != 1:
+            parser.error("Specify --task for official scoring")
+        selected = [c for c in selected if c["ranked"]]
+    elif not args.case and not args.task:
+        parser.error("Select --case or --task for a trial")
+    hidden = {}
+    if args.heldout:
+        for f in sorted((args.heldout / "cases").glob("*.json")):
+            c = json.loads(f.read_text())
+            if c["task"] == selected[0]["task"]:
+                if f.stem in CASES or f.stem != c["id"]:
+                    parser.error(f"Duplicate or inconsistent private case ID in {f}")
+                hidden[f.stem] = args.heldout / "references"
+                selected.append(c)
+    reports = []
+    for c in selected:
+        case = c.copy()
+        if args.t_max is not None:
+            q = args.t_max/c["dt_out"]
+            if not (0 < args.t_max <= c["t_max"] and math.isclose(q, round(q))):
+                parser.error(f"Choose a positive multiple of {c['dt_out']} up to {c['t_max']} {c['unit']}")
+            case["t_max"] = args.t_max
+        if args.budget is not None:
+            if not math.isfinite(args.budget) or args.budget < 1:
+                parser.error("The FLOP budget must be positive")
+            case["budget"] = int(args.budget)
+        out = run(args.solver, case, hidden.get(case["id"], ROOT/"references"), timeout=1200)
+        out["split"] = "heldout" if case["id"] in hidden else "public"
+        reports.append(out)
+        if args.command == "try" and not CONTAINER:
+            TRIALS.parent.mkdir(exist_ok=True, parents=True)
+            with TRIALS.open("a") as log:
+                log.write(json.dumps({k: out[k] for k in ("case", "t_max", "status", "flops", "reach")}) + "\n")
+        peak = "n/a" if out["max_error"] is None else f"{out['max_error']:.4%} at {out['worst_time']:g} {out['unit']}"
+        verdict = "passed" if out["passed"] else "partial"
+        print(f"{out['case']}  |  {verdict}  |  {out['samples']}/{out['expected']} samples  |  "
+              f"{out['flops']:,.0f} FLOPs  |  max error {peak}")
+        if out["status"] != "complete":
+            print("  Solver stopped:", out["status"])
+        for row in out["tiers"]:
+            print(f"  {row['tolerance']:5.2%}   Reach {row['reach']:7g} / {out['t_max']:g} {out['unit']}    "
+                  f"{row['flops_at_reach']:,.0f} FLOPs")
+        if out["unpriced"]:
+            print("  Unpriced primitives:", ", ".join(out["unpriced"]))
+        if out["status"] == "unmetered":
+            print("  No charged work. Put numerical computation inside jax.jit.")
+        sys.stdout.flush()
+    result = {"cases": reports}
+    if args.command == "score":
+        result["reward"] = reward(reports)
+        print(f"Harbor reward   {result['reward']:.10f}")
+        if args.report:
+            if CONTAINER:
+                records = [json.loads(line) for line in TRIALS.read_text().splitlines()] if TRIALS.exists() else []
+                result["development"] = dict(trials=len(records), flops=sum(x["flops"] for x in records))
+                print(f"Development     {len(records)} trials, {result['development']['flops']:,.0f} metered FLOPs")
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            args.report.with_name("reward.txt").write_text(f"{result['reward']:.14g}\n")
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+
+
+if __name__ == "__main__":
+    main()

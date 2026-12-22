@@ -1,0 +1,35 @@
+schema_version = "1.4"
+
+[task]
+name = "open-dynamics/qd-superradiance"
+version = "0.1.0"
+description = "Compute the time-resolved light emitted by a quantum-dot array coupled to local phonons."
+keywords = ["physics", "quantum-dynamics", "scientific-computing", "jax"]
+
+[metadata]
+category = "science"
+difficulty = "hard"
+tags = ["open-quantum-systems", "superradiance", "algorithm-design"]
+solution_sources = []
+
+[environment]
+cpus = 4
+memory_mb = 6144
+build_timeout_sec = 900
+network_mode = "no-network"
+
+[agent]
+user = "player"
+timeout_sec = 7200
+
+[verifier]
+user = "root"
+timeout_sec = 3700
+environment_mode = "separate"
+
+[[verifier.collect]]
+user = "root"
+command = """
+mkdir -p /logs/artifacts/submission
+cd /app && find . -type f -name '*.py' -exec cp --parents -t /logs/artifacts/submission/ {} +
+"""

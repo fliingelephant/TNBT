@@ -1,0 +1,192 @@
+{
+  "fmo77": {
+    "source": "cct_dt1_trace_only_r32_1fs.npz",
+    "description": "CCTEMPO at 1 fs, rank 32",
+    "checks": {
+      "DAMPF BD35": {
+        "max_error": 0.003995266944797127,
+        "grid": 1.0,
+        "time": 491.0
+      },
+      "CCTEMPO dt2 r32": {
+        "max_error": 0.0008240768219305306,
+        "grid": 2.0,
+        "time": 584.0
+      },
+      "CCTEMPO dt2 r40": {
+        "max_error": 0.0008895641083256356,
+        "grid": 2.0,
+        "time": 452.0
+      },
+      "Bargmann dt4 r24": {
+        "max_error": 0.001581776822366876,
+        "grid": 1.0,
+        "time": 440.0
+      }
+    }
+  },
+  "fmo300": {
+    "source": "anchor_300K_laser_full_noW_r24_dt4.npz",
+    "description": "Bargmann comb at 4 fs, 1 fs readout, rank 24",
+    "checks": {
+      "DAMPF BD28": {
+        "max_error": 0.010890199650796753,
+        "grid": 1.0,
+        "time": 1000.0
+      },
+      "Bargmann dt4 r20": {
+        "max_error": 0.0009424761240105495,
+        "grid": 1.0,
+        "time": 785.0
+      },
+      "Bargmann dt1 r16": {
+        "max_error": 0.0014757603036037598,
+        "grid": 1.0,
+        "time": 434.0
+      },
+      "CCTEMPO dt4 r20": {
+        "max_error": 0.0012976595379314698,
+        "grid": 4.0,
+        "time": 396.0
+      }
+    }
+  },
+  "qd4": {
+    "source": "g50_n4_b24.npz",
+    "description": "Bargmann comb, backbone rank 24",
+    "checks": {
+      "g50_n4_b24_gdef.npz": {
+        "max_error": 5.444257409634782e-05,
+        "grid": 0.5,
+        "time": 28.0
+      },
+      "phys_g50_n4_b16.npz": {
+        "max_error": 0.0019499696694036317,
+        "grid": 0.5,
+        "time": 28.0
+      }
+    }
+  },
+  "qd8": {
+    "source": "g50_n8_b24.npz",
+    "description": "Bargmann comb, backbone rank 24",
+    "checks": {
+      "g50_n8_b24_gdef.npz": {
+        "max_error": 0.0012835293406611309,
+        "grid": 0.5,
+        "time": 10.0
+      },
+      "phys_g50_n8_b24.npz": {
+        "max_error": 0.0004037694310901907,
+        "grid": 0.5,
+        "time": 11.0
+      }
+    }
+  },
+  "qd12": {
+    "source": "ACE C++ CCTEMPO dt0.025 eps1e-8, all sites, no renormalization",
+    "description": "C++ ACE at 0.025 ps, threshold 10\u207b\u2078",
+    "checks": {
+      "qd12_hs_full_b36_dt0p1.npz": {
+        "max_error": 0.001570496017916851,
+        "grid": 0.5,
+        "time": 23.5
+      },
+      "g50_n12_b36.npz": {
+        "max_error": 0.003538736443094751,
+        "grid": 0.5,
+        "time": 5.5
+      }
+    }
+  },
+  "qd16": {
+    "source": "g50_n16_b36.npz",
+    "description": "Bargmann comb, backbone rank 36",
+    "checks": {
+      "g50_n16_b36_gdef.npz": {
+        "max_error": 0.0027536968081691253,
+        "grid": 0.2,
+        "time": 8.6
+      }
+    }
+  },
+  "qd20": {
+    "source": "g50_n20_b64.npz",
+    "description": "Bargmann comb, backbone rank 64",
+    "checks": {
+      "g50_n20_b48_gdef.npz": {
+        "max_error": 0.005724534192136918,
+        "grid": 0.2,
+        "time": 16.6
+      },
+      "g50_n20_b48.npz": {
+        "max_error": 0.004422055656988603,
+        "grid": 0.2,
+        "time": 5.8
+      }
+    }
+  },
+  "qd24": {
+    "source": "g50_n24_b64.npz",
+    "description": "Bargmann comb, backbone rank 64",
+    "checks": {
+      "g50_n24_b48_gdef.npz": {
+        "max_error": 0.006841973973615919,
+        "grid": 0.2,
+        "time": 14.2
+      },
+      "g50_n24_b48.npz": {
+        "max_error": 0.004367511798743933,
+        "grid": 0.2,
+        "time": 4.8
+      }
+    }
+  },
+  "qd30": {
+    "source": "phys_g50_n30_b48.npz",
+    "description": "Bargmann comb, backbone rank 48",
+    "checks": {}
+  },
+  "qd32": {
+    "source": "g50_n32_b64.npz",
+    "description": "Bargmann comb, backbone rank 64",
+    "checks": {
+      "g50_n32_b48_gdef.npz": {
+        "max_error": 0.007416051662921646,
+        "grid": 0.15,
+        "time": 10.8
+      },
+      "g50_n32_b48.npz": {
+        "max_error": 0.018276805176707336,
+        "grid": 0.15,
+        "time": 4.5
+      }
+    }
+  },
+  "qd40": {
+    "source": "g50_n40_b80.npz",
+    "description": "Bargmann comb, backbone rank 80",
+    "checks": {
+      "g50_n40_b64_gdef.npz": {
+        "max_error": 0.005050444328895436,
+        "grid": 0.15,
+        "time": 7.5
+      },
+      "g50_n40_b64.npz": {
+        "max_error": 0.008365047160861002,
+        "grid": 0.15,
+        "time": 4.5
+      },
+      "g50_n40_b48_gdef_dt0075.npz": {
+        "max_error": 0.006428678713700404,
+        "grid": 0.15,
+        "time": 13.35
+      },
+      "g50_n40_b48_deg6_gdef.npz": {
+        "max_error": 0.006457285847653849,
+        "grid": 0.15,
+        "time": 13.65
+      }
+    }
+  }
+}

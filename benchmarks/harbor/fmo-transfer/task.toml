@@ -1,0 +1,35 @@
+schema_version = "1.4"
+
+[task]
+name = "open-dynamics/fmo-transfer"
+version = "0.1.0"
+description = "Predict seven electronic populations in the FMO complex at 77 K and 300 K under a fixed computational budget."
+keywords = ["physics", "quantum-dynamics", "scientific-computing", "jax"]
+
+[metadata]
+category = "science"
+difficulty = "hard"
+tags = ["open-quantum-systems", "energy-transfer", "algorithm-design"]
+solution_sources = ["tnbt"]
+
+[environment]
+cpus = 4
+memory_mb = 6144
+build_timeout_sec = 900
+network_mode = "no-network"
+
+[agent]
+user = "player"
+timeout_sec = 7200
+
+[verifier]
+user = "root"
+timeout_sec = 2500
+environment_mode = "separate"
+
+[[verifier.collect]]
+user = "root"
+command = """
+mkdir -p /logs/artifacts/submission
+cd /app && find . -type f -name '*.py' -exec cp --parents -t /logs/artifacts/submission/ {} +
+"""

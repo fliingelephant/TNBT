@@ -12,7 +12,7 @@ if [[ ! -d "$DST" ]]; then
 fi
 
 copied=0
-for f in fig_tnbt.pdf fig_fmo.pdf fig_qd_pareto.pdf fig_qd_convergence.pdf fig_lh2_dynamics.pdf fig_lh2_2des.pdf; do
+for f in fig_tnbt.pdf fig_fmo.pdf fig_qd_pareto.pdf fig_qd_convergence.pdf fig_lh2_dynamics.pdf fig_lh2_2des.pdf fig_cumulative_vs_terminal.pdf; do
   if [[ -f "$SRC/$f" ]]; then
     cp -a "$SRC/$f" "$DST/$f"
     echo "synced $f -> $DST/$f"

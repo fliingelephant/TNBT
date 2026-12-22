@@ -25,8 +25,8 @@ STYLE = {
 GREEN, RED, BLUE = "#287d70", "#b81126", "#174d89"
 
 
-def draw_peaks(ax):
-    data = np.genfromtxt(DATA / "qd_peak_ratios.tsv", delimiter="\t", skip_header=1,
+def draw_peaks(ax, data_dir: Path = DATA):
+    data = np.genfromtxt(data_dir / "qd_peak_ratios.tsv", delimiter="\t", skip_header=1,
                          usecols=(0, 1, 4, 5, 6))
     ax.set(xlim=(2, 42), ylim=(.842, 1.015), xlabel=r"Number of emitters  $N$",
            ylabel=r"Peak intensity  $I^*/I_D$")

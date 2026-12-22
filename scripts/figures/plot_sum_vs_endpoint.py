@@ -1,7 +1,10 @@
-"""Analyze and plot matched-FLOPs Pareto frontiers for time-summed vs terminal-time TNBT."""
+"""Analyze and plot matched-FLOPs Pareto frontiers for time-summed vs terminal-time TNBT (Fig. 6).
+
+Accepts ``--data-dir`` pointing to the unpacked Zenodo archive (``tnbt_paper_data/`` or its
+``cumulative_vs_terminal/`` subdirectory) or defaults to ``benchmarks/sum_vs_endpoint/results``.
+"""
 import argparse
 import json
-import os
 from pathlib import Path
 
 import matplotlib as mpl
@@ -10,8 +13,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-RESULTS_ROOT = REPO_ROOT / 'benchmarks' / 'sum_vs_endpoint' / 'results'
-FMO_REF_PATH = Path(os.environ.get('FMO_ROOT', REPO_ROOT.parent / 'FMO')) / 'refs' / 'bench' / 'fmo7_77K_1000fs.npz'
+DEFAULT_RESULTS = REPO_ROOT / 'benchmarks' / 'sum_vs_endpoint' / 'results'
+DAMPF_REF = REPO_ROOT / 'benchmarks' / 'fmo7' / 'reference_data' / 'dampf_site_density_77K.npz'
 
 INK = '#20252b'
 AXIS = '#272d36'
@@ -44,27 +47,12 @@ STYLE = {
     'legend.fontsize': 7.4,
 }
 
-CASE_META = {
-    'fmo7_77K': dict(
-        title=r'FMO-7 ($77\ \mathrm{K}$, Site 3)',
-        ref_path=FMO_REF_PATH,
-    ),
-    'xyz_jin_L32': dict(
-        title=r'Driven–dissipative XYZ ($L = 32$, $\sigma_{16}^z$)',
-        ref_path=RESULTS_ROOT / 'xyz_jin_L32' / 'ref.npz',
-    ),
-    'xxz_prosen_L32': dict(
-        title=r'Boundary-driven XXZ ($L = 32$, $\sigma_1^z$)',
-        ref_path=RESULTS_ROOT / 'xxz_prosen_L32' / 'ref.npz',
-    ),
-    'xxz_prosen_cur_L32': dict(
-        title=r'Boundary-driven XXZ ($L = 32$, $J_{1,2}$)',
-        ref_path=RESULTS_ROOT / 'xxz_prosen_cur_L32' / 'ref.npz',
-    ),
-    'ising_bch_L24': dict(
-        title=r'Unitary chaotic Ising ($L = 24$, $\sigma_{12}^z$)',
-        ref_path=RESULTS_ROOT / 'ising_bch_L24' / 'ref.npz',
-    ),
+CASE_TITLES = {
+    'fmo7_77K': r'FMO-7 ($77\ \mathrm{K}$, Site 3)',
+    'xyz_jin_L32': r'Driven–dissipative XYZ ($L = 32$, $\sigma_{16}^z$)',
+    'xxz_prosen_L32': r'Boundary-driven XXZ ($L = 32$, $\sigma_1^z$)',
+    'xxz_prosen_cur_L32': r'Boundary-driven XXZ ($L = 32$, $J_{1,2}$)',
+    'ising_bch_L24': r'Unitary chaotic Ising ($L = 24$, $\sigma_{12}^z$)',
 }
 
 STYLES = {
@@ -91,18 +79,48 @@ STYLES = {
 }
 
 
-def load_reference(case_name: str) -> np.ndarray:
-    meta = CASE_META[case_name]
-    data = np.load(meta['ref_path'])
-    if case_name == 'fmo7_77K':
-        return np.real(data['rho'][:, 2, 2])
-    return np.real(data['target'])
+def resolve_data_dir(data_dir: Path | None, cases: list[str]) -> Path:
+    candidates = []
+    if data_dir is not None:
+        candidates.extend([data_dir, data_dir / 'cumulative_vs_terminal'])
+    candidates.extend([
+        DEFAULT_RESULTS,
+        REPO_ROOT / 'output' / 'tnbt_paper_data' / 'cumulative_vs_terminal',
+    ])
+    for cand in candidates:
+        if all((cand / c / 'runs').is_dir() for c in cases):
+            return cand
+    searched = ', '.join(str(c) for c in candidates)
+    raise FileNotFoundError(
+        f'Could not find case runs for {cases} in [{searched}]. '
+        'Pass --data-dir pointing to the unpacked Zenodo archive (or cumulative_vs_terminal/).'
+    )
 
 
-def load_runs(case_name: str):
-    case_dir = RESULTS_ROOT / case_name
-    y_ref = load_reference(case_name)
+def load_reference(data_root: Path, case_name: str) -> np.ndarray | None:
+    local_ref = data_root / case_name / 'ref.npz'
+    if local_ref.is_file():
+        with np.load(local_ref) as data:
+            if 'target' in data:
+                return np.real(data['target'])
+            if 'rho' in data:
+                return np.real(data['rho'][:, 2, 2])
+    if case_name == 'fmo7_77K' and DAMPF_REF.is_file():
+        with np.load(DAMPF_REF) as data:
+            rho = data['rhotel_BD_35_dt_0.5_NB_10']
+            y = np.real(rho[:, 2, 2]).copy()
+            tr0 = float(np.trace(rho[0]).real)
+            if abs(tr0 - 1.0) > 1e-3:
+                y[0] /= tr0
+            return y
+    return None
+
+
+def load_runs(data_root: Path, case_name: str):
+    case_dir = data_root / case_name
+    y_ref = load_reference(data_root, case_name)
     runs = []
+    best_id_cb = -1
     id_end = None
     for p in sorted((case_dir / 'runs').glob('*.json')):
         try:
@@ -111,13 +129,13 @@ def load_runs(case_name: str):
             continue
         fl = float(d.get('flops_total_T', np.nan))
         pred = d.get('pred')
-        if pred is not None:
+        if pred is not None and y_ref is not None:
             pred = np.asarray(pred, dtype=float)
             if len(pred) == len(y_ref):
                 diff = np.abs(pred - y_ref)
                 err_end = float(diff[-1])
                 err_rmse = float(np.sqrt(np.mean(diff ** 2)))
-            elif case_name == 'fmo7_77K' and len(pred) > 1 and (len(y_ref) - 1) % (len(pred) - 1) == 0:
+            elif len(pred) > 1 and (len(y_ref) - 1) % (len(pred) - 1) == 0:
                 stride = (len(y_ref) - 1) // (len(pred) - 1)
                 diff = np.abs(pred - y_ref[::stride])
                 err_end = float(diff[-1])
@@ -134,8 +152,12 @@ def load_runs(case_name: str):
         m = 'sum' if raw_m in ('sum_full', 'sum_win') else raw_m
         rec = dict(d, group=m, err_end=err_end, err_rmse=err_rmse, flops_total_T=fl)
         runs.append(rec)
+        # Select identity collapse from the highest computed backward rank (not ASCII filename order).
         if raw_m == 'direct_bwd' and 'id_frac_end' in d:
-            id_end = float(d['id_frac_end'])
+            cb = int(d.get('chi_b', 0))
+            if cb >= best_id_cb:
+                best_id_cb = cb
+                id_end = float(d['id_frac_end'])
     return runs, id_end
 
 
@@ -152,7 +174,7 @@ def pareto_frontier(points):
 
 
 @mpl.rc_context(STYLE)
-def plot_combined(cases, out_pdf: Path, out_png: Path):
+def plot_combined(cases, data_root: Path, out_pdf: Path, out_png: Path):
     nrows = len(cases)
     fig, axes = plt.subplots(nrows, 2, figsize=(7.17, 2.15 * nrows + 0.45))
     if nrows == 1:
@@ -162,7 +184,7 @@ def plot_combined(cases, out_pdf: Path, out_png: Path):
     handles_all, labels_all = [], []
 
     for row_idx, case_name in enumerate(cases):
-        runs, id_end = load_runs(case_name)
+        runs, id_end = load_runs(data_root, case_name)
         by_m = {}
         for r in runs:
             by_m.setdefault(r['group'], []).append(r)
@@ -171,6 +193,8 @@ def plot_combined(cases, out_pdf: Path, out_png: Path):
             id_str = ''
         elif id_end < 1e-6:
             id_str = 'Identity collapse: 0%'
+        elif id_end >= 0.9999:
+            id_str = f'Identity collapse: {100.0 * id_end:.3f}%'
         elif id_end >= 0.999:
             id_str = f'Identity collapse: {100.0 * id_end:.2f}%'
         else:
@@ -207,7 +231,7 @@ def plot_combined(cases, out_pdf: Path, out_png: Path):
             lbl = letters[2 * row_idx + col_idx]
             ax.text(0.03, 0.07, f'({lbl})', transform=ax.transAxes, fontsize=8.5, color=INK)
             if col_idx == 0:
-                ax.set_title(CASE_META[case_name]['title'], fontsize=8.8, loc='left', pad=5.0, color=INK)
+                ax.set_title(CASE_TITLES[case_name], fontsize=8.8, loc='left', pad=5.0, color=INK)
             else:
                 ax.set_title(id_str, fontsize=7.8, loc='right', pad=5.0, color='#4b5563')
 
@@ -222,19 +246,19 @@ def plot_combined(cases, out_pdf: Path, out_png: Path):
     fig.savefig(out_pdf, metadata={'CreationDate': None})
     fig.savefig(out_png, dpi=300)
     plt.close(fig)
-    print(f'[plot] Saved {out_pdf} and {out_png}')
+    print(f'[plot_sum_vs_endpoint] Saved {out_pdf} and {out_png}')
 
 
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument(
-        '--cases', nargs='+',
-        default=['fmo7_77K', 'xyz_jin_L32'],
-    )
-    p.add_argument('--out-pdf', default=str(RESULTS_ROOT / 'figures' / 'fig_cumulative_vs_terminal.pdf'))
-    p.add_argument('--out-png', default=str(RESULTS_ROOT / 'figures' / 'fig_cumulative_vs_terminal.png'))
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--data-dir', type=Path, default=None,
+                   help='Path to unpacked Zenodo tnbt_paper_data/ or cumulative_vs_terminal/.')
+    p.add_argument('--cases', nargs='+', default=['fmo7_77K', 'xyz_jin_L32'])
+    p.add_argument('--out-pdf', type=Path, default=REPO_ROOT / 'output' / 'figures' / 'fig_cumulative_vs_terminal.pdf')
+    p.add_argument('--out-png', type=Path, default=REPO_ROOT / 'output' / 'figures' / 'fig_cumulative_vs_terminal.png')
     args = p.parse_args()
-    plot_combined(args.cases, Path(args.out_pdf), Path(args.out_png))
+    data_root = resolve_data_dir(args.data_dir, args.cases)
+    plot_combined(args.cases, data_root, args.out_pdf, args.out_png)
 
 
 if __name__ == '__main__':

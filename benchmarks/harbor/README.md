@@ -21,7 +21,7 @@ Python 3.12, CPU JAX and NumPy suffice for local trials. Run these commands in t
 ./bench score qd-superradiance/solver.py --task qd-superradiance --report .runs/qd/report.json
 ```
 
-Build the standalone Harbor packages from the project checkout. The script includes the TNBT library with the FMO example solution only. Competitors get the model and a small starter in the task image.
+Build the standalone Harbor packages from the project checkout. The script includes the TNBT library with the FMO example solution only. Competitors get the model and a small starter in the task image. Note that the bundled `qd-superradiance/solver.py` example uses a permutation-invariant polaron expansion (`~2.7e-7` TFLOPs on `qd12`) as a fast harness smoke baseline rather than the general $2^N$-space TNBT operator comb benchmarked in the paper.
 
 ```sh
 python3 build.py

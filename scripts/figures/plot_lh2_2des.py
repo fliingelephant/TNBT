@@ -1,151 +1,263 @@
-"""Generate PRX Quantum LH2 2DES figure (Experiment vs TNBT, Helvetica)."""
-import glob
-import os
+"""Plot LH2 293 K absorptive 2DES maps and linear absorption (Fig. 4).
+
+Reads the 48-configuration (108-trajectory) TNBT ensemble from the unpacked Zenodo archive
+(``lh2_2des/lh2_293K_2des_tnbt_ensemble.npz``, ``lh2_2des/linear/lh2-lin-d*.npz``, and
+``lh2_2des/fig_lh2_2des.json``) via ``--data-dir``.
+
+Linear absorption panels (c)--(e) overlay the CC-BY 4.0 Keil et al. (2026) spectrometer
+spectrum bundled in ``benchmarks/lh2_2des/data/keil_absorption_293K_spectrometer.csv``.
+For the experimental 2DES top row (panel a), pass ``--exp-npz`` containing ``exp_maps_4``
+derived from the raw Keil et al. deposit (Zenodo 17670923); when omitted, the script plots
+the TNBT 2DES maps together with panels (c)--(e).
+"""
+import argparse
+import json
 import sys
+from pathlib import Path
 
-import matplotlib
-matplotlib.use('Agg')
+import matplotlib as mpl
+mpl.use('Agg')
 import matplotlib.pyplot as plt
+from matplotlib.gridspec import GridSpec
+from matplotlib.ticker import MultipleLocator
 import numpy as np
-from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
-from scipy.interpolate import RegularGridInterpolator
 
-sys.path.insert(0, '/Users/zhou/autoresearch/tnbt')
-from benchmarks.lh2_2des import models
+REPO = Path(__file__).resolve().parents[2]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+from benchmarks.lh2_2des.instrument import linear_origin, linear_spectrum, measured_linear
 
-# 1. Load 15 clean disorder draws (raw FFT, gamma=0, zero taper)
-files = sorted(glob.glob(
-    '/Users/zhou/autoresearch/tnbt/benchmarks/lh2_2des/results_50mode/lh2_293k_50m_dis_s*.npz'
-))
-files = [f for f in files if 's06' not in f]
-s_avg = None
-for f in files:
-    d = np.load(f, allow_pickle=True)
-    if s_avg is None:
-        w1, w3, t2_sim = d['w1'], d['w3'], d['t2']
-        s_avg = d['s_abs'].astype(np.float64) / len(files)
-    else:
-        s_avg += d['s_abs'].astype(np.float64) / len(files)
+INK = '#1f2328'
+AXIS = '#2b2f36'
+TNBT_RED = '#b81424'
+QUIET = '#374151'
 
-# 2. Load Keil JPCL 2026 experiment at exact matching T2 = [0, 200, 500, 1000] fs
-t2_show = [0, 200, 500, 1000]
-exp = models.load_lh2_exp_2des(temp_k=293, pol='MA', t2_list=t2_show)
-sim_idx = [int(np.argmin(np.abs(t2_sim - t))) for t in t2_show]
-s_sim = s_avg[:, sim_idx, :]
-s_exp = exp['s_real']
-
-# 3. Rigid 1D linear-absorption origin shift (-110 cm^-1, zero 2DES fitting)
-shift_cm = -110.0
-w1_s = w1 + shift_cm
-w3_s = w3 + shift_cm
-
-s_exp_n = s_exp / np.max(np.abs(s_exp[:, 0, :]))
-s_sim_n = s_sim / np.max(np.abs(s_sim[:, 0, :]))
-
-g1 = np.linspace(11200.0, 12750.0, 160)
-g3 = np.linspace(11200.0, 12750.0, 160)
-G1, G3 = np.meshgrid(g1, g3, indexing='ij')
-pts = np.stack([G1.ravel(), G3.ravel()], axis=-1)
-
-exp_maps, sim_maps, r_vals = [], [], []
-for j in range(len(t2_show)):
-    fe = RegularGridInterpolator((exp['w1'], exp['w3']), s_exp_n[:, j, :], bounds_error=False, fill_value=0.0)
-    fs = RegularGridInterpolator((w1_s, w3_s), s_sim_n[:, j, :], bounds_error=False, fill_value=0.0)
-    me = fe(pts).reshape(G1.shape)
-    ms = fs(pts).reshape(G1.shape)
-    exp_maps.append(me)
-    sim_maps.append(ms)
-    r_vals.append(float(np.corrcoef(me.ravel(), ms.ravel())[0, 1]))
-
-r_glob = float(np.corrcoef(
-    np.concatenate([m.ravel() for m in exp_maps]),
-    np.concatenate([m.ravel() for m in sim_maps]),
-)[0, 1])
-print(f'T2={t2_show} fs: per-T2 r={[round(x, 3) for x in r_vals]}, global r={r_glob:.4f}')
-
-# 4. Crisp Helvetica PRX Quantum styling
-plt.rcParams.update({
+STYLE = {
     'font.family': 'sans-serif',
     'font.sans-serif': ['Helvetica', 'Arial', 'DejaVu Sans'],
     'mathtext.fontset': 'stixsans',
-    'axes.linewidth': 0.8,
-    'xtick.major.width': 0.8,
-    'ytick.major.width': 0.8,
-    'xtick.direction': 'in',
-    'ytick.direction': 'in',
-    'xtick.top': True,
-    'ytick.right': True,
     'pdf.fonttype': 42,
     'ps.fonttype': 42,
-})
+    'font.size': 7.6,
+    'axes.linewidth': 0.65,
+    'axes.edgecolor': AXIS,
+    'axes.labelcolor': INK,
+    'text.color': INK,
+    'axes.labelsize': 7.8,
+    'xtick.color': AXIS,
+    'ytick.color': AXIS,
+    'xtick.labelsize': 6.9,
+    'ytick.labelsize': 6.9,
+    'xtick.major.width': 0.6,
+    'ytick.major.width': 0.6,
+    'xtick.major.size': 2.5,
+    'ytick.major.size': 2.5,
+    'xtick.direction': 'out',
+    'ytick.direction': 'out',
+    'legend.fontsize': 6.8,
+}
 
-# Pure-white-centered RdBu_r colormap
-base = plt.get_cmap('RdBu_r')
-xs = np.linspace(0, 1, 256)
-cols = base(xs)
-mid = np.abs(xs - 0.5)
-w_blend = np.clip((0.035 - mid) / 0.035, 0.0, 1.0) ** 1.5
-cols[:, :3] = cols[:, :3] * (1.0 - w_blend[:, None]) + 1.0 * w_blend[:, None]
-cmap = LinearSegmentedColormap.from_list('white_RdBu_r', cols)
 
-vmin, vmax = -0.55, 1.0
-norm = TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
-fill_levels = np.concatenate([np.linspace(vmin, -0.04, 12), np.linspace(0.04, vmax, 20)])
-line_pos = np.linspace(0.08, 0.96, 10)
-line_neg = np.linspace(-0.50, -0.08, 7)
+def resolve_lh2_dir(data_dir: Path | None) -> Path:
+    candidates = []
+    if data_dir is not None:
+        candidates.extend([data_dir, data_dir / 'lh2_2des'])
+    candidates.append(REPO / 'output' / 'tnbt_paper_data' / 'lh2_2des')
+    for cand in candidates:
+        if (cand / 'lh2_293K_2des_tnbt_ensemble.npz').is_file():
+            return cand
+    searched = ', '.join(str(c) for c in candidates)
+    raise FileNotFoundError(
+        f'Could not find lh2_293K_2des_tnbt_ensemble.npz in [{searched}]. '
+        'Pass --data-dir pointing to the unpacked Zenodo archive (or its lh2_2des/ subdirectory).'
+    )
 
-fig, axes = plt.subplots(2, 4, figsize=(8.8, 4.45), sharex=True, sharey=True)
-fig.subplots_adjust(left=0.118, right=0.895, top=0.905, bottom=0.125, wspace=0.07, hspace=0.08)
 
-panel_tags = [['(a)', '(b)', '(c)', '(d)'], ['(e)', '(f)', '(g)', '(h)']]
-ticks = [11.5, 12.0, 12.5]
+def compute_linear_spectra(lh2_dir: Path):
+    lin_dir = lh2_dir / 'linear'
+    groups = [[] for _ in range(4)]
+    times = frame = None
+    for i in range(48):
+        with np.load(lin_dir / f'lh2-lin-d{i}.npz') as data:
+            meta = json.loads(str(data['meta']))
+            groups[meta['antithetic_block']].append(data['corr'])
+            times, frame = data['times'], float(data['w_ref'])
+    means = np.mean(groups, axis=1)
+    origin = linear_origin(times, means.mean(axis=0), frame, 293)
+    source, native, measurement = measured_linear(293)
+    baseline = measurement[native < 10000].mean()
+    qy = (native >= 11000) & (native <= 13000)
+    freq = native[qy]
+    experiment = measurement[qy] - baseline
+    pixel = np.gradient(native)[qy]
+    red = freq <= 12050
+    shifts = {b: origin[f'measured_{b}_cm'] - origin[f'predicted_{b}_cm'] for b in ('B850', 'B800')}
+    signals = {}
+    metrics = {
+        'source': source,
+        'baseline': float(baseline),
+        'shift_cm-1': {k: float(v) for k, v in shifts.items()},
+        'gap_cm-1': {'TNBT': float(origin['predicted_gap_cm']), 'experiment': float(origin['measured_gap_cm'])},
+        'gap_error_cm-1': float(origin['predicted_gap_cm'] - origin['measured_gap_cm']),
+        'pearson_r': {},
+        'sampled_half_height_span_cm-1': {},
+    }
+    for band, region in [('B850', red), ('B800', ~red)]:
+        blocks = np.array([linear_spectrum(times, g, frame + shifts[band], freq, pixel, 0.0) for g in means])
+        intensity = blocks.mean(axis=0)
+        norm = intensity[region].max()
+        prediction = intensity / norm
+        sem = blocks.std(axis=0, ddof=1) / (np.sqrt(len(blocks)) * norm)
+        measured = experiment / experiment[region].max()
+        signals[band] = (measured, prediction, sem)
+        metrics['sampled_half_height_span_cm-1'][band] = {
+            label: float(np.ptp(freq[region & (values >= 0.5)]))
+            for label, values in [('TNBT', prediction), ('experiment', measured)]
+        }
+        if band == 'B850':
+            metrics['B800_over_B850_peak_height'] = {
+                'TNBT': float(prediction[~red].max()),
+                'experiment': float(measured[~red].max()),
+            }
+    return freq, red, signals, metrics
 
-for row, maps in enumerate([exp_maps, sim_maps]):
-    for col, t2 in enumerate(t2_show):
-        ax = axes[row, col]
-        ax.set_facecolor('white')
-        Z = maps[col].T
-        cf = ax.contourf(g1 / 1e3, g3 / 1e3, Z, levels=fill_levels, cmap=cmap, norm=norm, extend='both')
-        ax.contour(g1 / 1e3, g3 / 1e3, Z, levels=line_pos, colors='#5a1a1a', linewidths=0.45, alpha=0.65)
-        ax.contour(g1 / 1e3, g3 / 1e3, Z, levels=line_neg, colors='#163a5f', linewidths=0.45, linestyles='--', alpha=0.65)
-        ax.plot([11.2, 12.75], [11.2, 12.75], color='#555555', ls='--', lw=0.7, alpha=0.75)
-        ax.set_xlim(11.2, 12.75)
-        ax.set_ylim(11.2, 12.75)
-        ax.set_aspect('equal')
+
+@mpl.rc_context(STYLE)
+def plot_lh2_2des(data_dir: Path | None = None, exp_npz: Path | None = None,
+                  out_dir: Path = REPO / 'output' / 'figures'):
+    lh2_dir = resolve_lh2_dir(data_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    with np.load(lh2_dir / 'lh2_293K_2des_tnbt_ensemble.npz') as z:
+        w1 = z['w1'] / 1000.0
+        w3 = z['w3'] / 1000.0
+        delays = [int(d) for d in z['delays_map']]
+        tnbt_maps = np.asarray(z['eq48_maps_4'], dtype=float)
+
+    exp_maps = None
+    if exp_npz is not None and exp_npz.is_file():
+        with np.load(exp_npz) as ze:
+            if 'exp_maps_4' in ze:
+                exp_maps = np.asarray(ze['exp_maps_4'], dtype=float)
+
+    freq, red, signals, metrics = compute_linear_spectra(lh2_dir)
+
+    W1, W3 = np.meshgrid(w1, w3, indexing='ij')
+    c_levels = np.linspace(-0.95, 0.95, 39)
+    line_levels = [-0.6, -0.4, -0.2, 0.2, 0.4, 0.6, 0.8]
+
+    rows = []
+    if exp_maps is not None:
+        rows.append(('(a)', 'Experiment', exp_maps))
+    rows.append(('(b)', 'Numerics', tnbt_maps))
+
+    nrows_map = len(rows)
+    fig_h = 3.60 if nrows_map == 2 else 3.25
+    fig = plt.figure(figsize=(10.2, fig_h))
+    gs_maps = GridSpec(
+        nrows_map, 4, figure=fig,
+        left=0.075, right=0.640, top=0.905 if nrows_map == 2 else 0.78,
+        bottom=0.145 if nrows_map == 2 else 0.24,
+        wspace=0.085, hspace=0.11,
+    )
+    gs_lin = GridSpec(
+        3, 1, figure=fig,
+        left=0.775, right=0.985, top=0.905, bottom=0.145,
+        hspace=0.68 if nrows_map == 2 else 0.78,
+    )
+
+    im_last = None
+    for ri, (tag, row_name, maps) in enumerate(rows):
+        for ci, tgt in enumerate(delays):
+            ax = fig.add_subplot(gs_maps[ri, ci])
+            for sp in ax.spines.values():
+                sp.set_visible(True)
+                sp.set_linewidth(0.58)
+                sp.set_color('#333333')
+            im_last = ax.contourf(W1, W3, maps[ci], levels=c_levels, cmap='RdBu_r', extend='both')
+            ax.contour(W1, W3, maps[ci], levels=line_levels, colors='#1f1f1f', linewidths=0.32, alpha=0.45)
+            ax.plot([11.2, 12.8], [11.2, 12.8], ls='--', color='#333333', lw=0.5, alpha=0.7)
+            ax.set_xlim(11.25, 12.75)
+            ax.set_ylim(11.25, 12.75)
+            ax.set_aspect('equal')
+            ax.xaxis.set_major_locator(MultipleLocator(0.4))
+            ax.yaxis.set_major_locator(MultipleLocator(0.4))
+            ax.set_xticks([11.4, 11.8, 12.2, 12.6])
+            ax.set_yticks([11.4, 11.8, 12.2, 12.6])
+
+            if ri == 0:
+                ax.set_title(f'$T_2 = {tgt}$ fs' if ci == 0 else f'{tgt} fs', pad=5.0, fontsize=8.0)
+            if ri < nrows_map - 1:
+                ax.set_xticklabels([])
+            else:
+                ax.set_xlabel(r'$\tilde{\nu}_1$ ($10^3$ cm$^{-1}$)', labelpad=3.0)
+
+            if ci == 0:
+                ax.set_ylabel(r'$\tilde{\nu}_3$ ($10^3$ cm$^{-1}$)', labelpad=3.0)
+                ax.text(-0.46, 0.50, row_name, transform=ax.transAxes, rotation=90,
+                        va='center', ha='center', fontsize=8.2, color=INK)
+                ax.text(-0.50, 1.07, tag, transform=ax.transAxes,
+                        va='bottom', ha='left', fontsize=8.8, color=INK)
+            else:
+                ax.set_yticklabels([])
+
+    cax = fig.add_axes([0.652, 0.145 if nrows_map == 2 else 0.24, 0.012, 0.755 if nrows_map == 2 else 0.54])
+    cb = fig.colorbar(im_last, cax=cax, ticks=[-0.8, -0.4, 0.0, 0.4, 0.8])
+    cb.outline.set_linewidth(0.55)
+    cb.ax.tick_params(labelsize=6.8, width=0.55, length=2.2)
+    cb.set_label('2DES signal (norm.)', fontsize=7.8, labelpad=4.0)
+
+    panels = [
+        ('(c) Both bands', 'B850', np.ones_like(red), 11.00, 13.00, 1.26, [11.0, 11.5, 12.0, 12.5, 13.0], 'both'),
+        ('(d) B850 aligned', 'B850', red, 11.05, 12.05, 1.13, [11.2, 11.4, 11.6, 11.8, 12.0], 'B850'),
+        ('(e) B800 aligned', 'B800', ~red, 12.10, 13.00, 1.13, [12.2, 12.4, 12.6, 12.8, 13.0], 'B800'),
+    ]
+    for row, (title, band, select, lo, hi, ymax, ticks, key) in enumerate(panels):
+        ax = fig.add_subplot(gs_lin[row, 0])
+        ax.spines['top'].set_visible(False)
+        ax.spines['right'].set_visible(False)
+        x = freq[select] / 1000.0
+        measured, pred, sem = [v[select] for v in signals[band]]
+        corr = float(np.corrcoef(measured, pred)[0, 1])
+        metrics['pearson_r'][key] = corr
+        ax.fill_between(x, 0.0, measured, color='#cbd5e1', alpha=0.35, lw=0)
+        if row > 0:
+            ax.fill_between(x, pred - 2.0 * sem, pred + 2.0 * sem, color=TNBT_RED, alpha=0.19, lw=0)
+        ax.plot(x, measured, color=INK, lw=1.25, label='Experiment')
+        ax.plot(x, pred, color=TNBT_RED, lw=1.25, ls='--', dashes=(4.6, 2.05), label='TNBT')
+        ax.set_xlim(lo, hi)
+        ax.set_ylim(-0.02, ymax)
         ax.set_xticks(ticks)
-        ax.set_yticks(ticks)
-        ax.tick_params(labelsize=8.5)
-
+        ax.set_yticks([0.0, 0.5, 1.0])
+        ax.set_title(title, loc='left', fontsize=8.4, pad=4.0, color=INK)
         if row == 0:
-            ax.set_title(rf'$T_2 = {t2}$ fs', fontsize=9.8, pad=6)
-        ax.text(0.05, 0.93, panel_tags[row][col], transform=ax.transAxes,
-                fontsize=9.2, va='top', ha='left', color='#111111')
-        if row == 1:
-            ax.text(0.95, 0.06, rf'$r = {r_vals[col]:.2f}$', transform=ax.transAxes,
-                    fontsize=8.6, va='bottom', ha='right', color='#222222', zorder=10)
+            ax.legend(loc='upper right', bbox_to_anchor=(1.02, 1.40), ncol=2, frameon=False,
+                      handlelength=1.4, columnspacing=0.8, handletextpad=0.35, fontsize=7.0)
+        else:
+            ax.text(1.0, 1.06, rf'$r = {corr:.3f}$', transform=ax.transAxes,
+                    ha='right', va='bottom', fontsize=7.2, color=QUIET)
+        if row == 2:
+            ax.set_xlabel(r'Wavenumber ($10^3$ cm$^{-1}$)', labelpad=3.0)
 
-        if row == 0 and col == 0:
-            ax.text(11.96, 11.31, 'B850', fontsize=8.2, ha='center', va='center', color='#7a1010', zorder=10)
-            ax.text(12.36, 12.64, 'B800', fontsize=8.2, ha='center', va='center', color='#7a1010', zorder=10)
-            ax.text(11.39, 12.24, 'ESA', fontsize=8.2, ha='center', va='center', color='#123d6b', zorder=10)
-        if row == 0 and col == 3:
-            ax.annotate(r'B800 $\to$ B850', xy=(12.46, 11.54), xytext=(12.26, 11.28),
-                        fontsize=7.6, ha='center', va='center', color='#6b1414', zorder=10,
-                        bbox=dict(facecolor='white', edgecolor='none', alpha=0.85, pad=0.8),
-                        arrowprops=dict(arrowstyle='->', color='#6b1414', lw=0.85, shrinkA=1, shrinkB=2))
+    fig.text(0.732, 0.525, 'Normalized absorption', rotation=90, va='center', ha='center', fontsize=8.0, color=INK)
 
-fig.text(0.506, 0.028, r'Excitation $\omega_1$ ($10^3\ \mathrm{cm}^{-1}$)', ha='center', va='center', fontsize=10)
-fig.text(0.052, 0.515, r'Detection $\omega_3$ ($10^3\ \mathrm{cm}^{-1}$)', ha='center', va='center', rotation='vertical', fontsize=10)
-fig.text(0.019, 0.715, 'Experiment', ha='center', va='center', rotation='vertical', fontsize=10.5, fontweight='bold', color='#111111')
-fig.text(0.019, 0.305, 'TNBT', ha='center', va='center', rotation='vertical', fontsize=10.5, fontweight='bold', color='#111111')
+    fig.savefig(out_dir / 'fig_lh2_2des.pdf', metadata={'CreationDate': None})
+    fig.savefig(out_dir / 'fig_lh2_2des.png', dpi=300)
+    plt.close(fig)
+    (out_dir / 'fig_lh2_2des.json').write_text(json.dumps(metrics, indent=2) + '\n')
+    print(f'[plot_lh2_2des] Saved {out_dir / "fig_lh2_2des.pdf"}')
 
-cax = fig.add_axes([0.912, 0.14, 0.015, 0.745])
-cb = fig.colorbar(cf, cax=cax, ticks=[-0.4, -0.2, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
-cb.ax.tick_params(labelsize=8.2)
-cb.set_label('Normalized absorptive 2DES', fontsize=9.2, labelpad=6)
 
-out_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'output', 'figures')
-os.makedirs(out_dir, exist_ok=True)
-fig.savefig(os.path.join(out_dir, 'fig_lh2_2des.pdf'), dpi=600)
-fig.savefig(os.path.join(out_dir, 'fig_lh2_2des.png'), dpi=600)
-print('SAVED fig_lh2_2des')
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--data-dir', type=Path, default=None,
+                   help='Path to unpacked Zenodo tnbt_paper_data/ or its lh2_2des/ subdirectory.')
+    p.add_argument('--exp-npz', type=Path, default=None,
+                   help='Optional NPZ containing Keil et al. (Zenodo 17670923) exp_maps_4 for panel (a).')
+    p.add_argument('--out-dir', type=Path, default=REPO / 'output' / 'figures')
+    args = p.parse_args()
+    plot_lh2_2des(args.data_dir, args.exp_npz, args.out_dir)
+
+
+if __name__ == '__main__':
+    main()

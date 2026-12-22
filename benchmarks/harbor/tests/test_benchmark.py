@@ -66,10 +66,16 @@ def test_private_case_and_online_budget(tmp_path):
     assert not list((task/"environment").rglob("*private-check*"))
     listing = subprocess.check_output([sys.executable, HOME/"bench", "cases"], text=True)
     assert case["id"] not in listing
-    # Estimate two emitted bins from a genuine submission. The next step is rejected before dispatch.
+    # Measure exact two-bin cost on the active JAX version, then verify the next step is rejected before dispatch.
+    probe = tmp_path/"probe.json"
+    subprocess.run([sys.executable, HOME/"bench", "try", HOME/"qd-superradiance/solver.py",
+                    "--case", "qd12", "--budget", "50000", "--report", probe], check=True)
+    c_flops = json.loads(probe.read_text())["cases"][0]["cumulative_flops"]
+    assert len(c_flops) >= 3 and c_flops[1] < c_flops[2]
+    budget2 = int(round(c_flops[1]))
     f = tmp_path/"report.json"
     subprocess.run([sys.executable, HOME/"bench", "try", HOME/"qd-superradiance/solver.py",
-                    "--case", "qd12", "--budget", "16324", "--report", f], check=True)
+                    "--case", "qd12", "--budget", str(budget2), "--report", f], check=True)
     r = json.loads(f.read_text())["cases"][0]
     assert (r["status"], r["samples"], r["reach"]) == ("budget", 2, 1.)
-    assert r["flops"] == r["flops_at_reach"] == 16324
+    assert r["flops"] == r["flops_at_reach"] == budget2

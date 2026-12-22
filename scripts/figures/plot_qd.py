@@ -1,5 +1,7 @@
-"""Plot QD cost and peak scaling together, with C++ convergence in the appendix."""
+"""Plot QD cost and peak scaling together, with C++ convergence in the appendix (Fig. 3, Fig. 7)."""
+import argparse
 import csv
+from pathlib import Path
 
 import matplotlib as mpl
 mpl.use("Agg")
@@ -10,12 +12,25 @@ import numpy as np
 from plot_qd_physics_v2 import BLUE, DATA, FIG_DIR, GREEN, RED, STYLE, draw_peaks
 
 
+def resolve_qd_dir(data_dir: Path | None) -> Path:
+    candidates = []
+    if data_dir is not None:
+        candidates.extend([data_dir, data_dir / "qd_superradiance"])
+    candidates.append(DATA)
+    for cand in candidates:
+        if (cand / "qd12_cost.tsv").is_file():
+            return cand
+    searched = ", ".join(str(c) for c in candidates)
+    raise FileNotFoundError(f"Could not find qd12_cost.tsv in [{searched}].")
+
+
 @mpl.rc_context(STYLE)
-def plot_qd():
-    with (DATA / "qd12_cost.tsv").open() as f:
+def plot_qd(data_dir: Path | None = None, out_dir: Path = FIG_DIR):
+    qd_dir = resolve_qd_dir(data_dir)
+    with (qd_dir / "qd12_cost.tsv").open() as f:
         costs = list(csv.DictReader(f, delimiter="\t"))
     t, comb, published, reference, tight = np.genfromtxt(
-        DATA / "qd12_waveform.tsv", delimiter="\t", skip_header=1, unpack=True
+        qd_dir / "qd12_waveform.tsv", delimiter="\t", skip_header=1, unpack=True
     )
     # All four signals already use the same ideal Dicke peak as their scale.
     residuals = 100 * (np.array([published, reference, tight]) - comb)
@@ -58,10 +73,10 @@ def plot_qd():
     cost.annotate("", xy=(high, .785), xytext=(low, .785),
                   arrowprops=dict(arrowstyle="<->", lw=.95, color=BLUE, mutation_scale=8))
     cost.text(np.sqrt(low*high), .57, f"{high/low:.0f}×", color=BLUE, ha="center", va="top", fontsize=8.5)
-    draw_peaks(peaks)
-    FIG_DIR.mkdir(parents=True, exist_ok=True)
-    fig.savefig(FIG_DIR / "fig_qd_pareto.pdf", metadata={"CreationDate": None})
-    fig.savefig(FIG_DIR / "fig_qd_pareto.png", dpi=300)
+    draw_peaks(peaks, qd_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_dir / "fig_qd_pareto.pdf", metadata={"CreationDate": None})
+    fig.savefig(out_dir / "fig_qd_pareto.png", dpi=300)
     plt.close(fig)
 
     fig, diff = plt.subplots(figsize=(3.5, 2.32))
@@ -83,10 +98,20 @@ def plot_qd():
     diff.scatter(t[peak], residuals[0, peak], s=14, color=RED, zorder=4, ec="white", lw=.4)
     diff.text(t[peak] + .8, 1.712, f"{residuals[0, peak]:+.2f}%", ha="right", color=RED, fontsize=8)
     diff.text(26.5, .242, f"{residuals[1].max():+.2f}%", color=GREEN, ha="right", fontsize=8)
-    fig.savefig(FIG_DIR / "fig_qd_convergence.pdf", metadata={"CreationDate": None})
-    fig.savefig(FIG_DIR / "fig_qd_convergence.png", dpi=300)
+    fig.savefig(out_dir / "fig_qd_convergence.pdf", metadata={"CreationDate": None})
+    fig.savefig(out_dir / "fig_qd_convergence.png", dpi=300)
     plt.close(fig)
+    print(f"[plot_qd] Saved {out_dir / 'fig_qd_pareto.pdf'} and {out_dir / 'fig_qd_convergence.pdf'}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--data-dir", type=Path, default=None,
+                   help="Path to unpacked Zenodo tnbt_paper_data/ or its qd_superradiance/ subdirectory.")
+    p.add_argument("--out-dir", type=Path, default=FIG_DIR)
+    args = p.parse_args()
+    plot_qd(args.data_dir, args.out_dir)
 
 
 if __name__ == "__main__":
-    plot_qd()
+    main()

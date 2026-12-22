@@ -13,7 +13,15 @@ output/
 notes/
 .runs/
 benchmarks/external_data/
-benchmarks/fmo7_2des/data/
+benchmarks/fmo7_2des/
+benchmarks/fmo8_411/
+benchmarks/psii/
+benchmarks/psii_ct/
+benchmarks/pyrazine_gas_xas/
+benchmarks/rubrene/
+benchmarks/holstein_mobility/
+benchmarks/lhc2_14/
+benchmarks/driven_fermi_polaron/
 benchmarks/sum_vs_endpoint/results/
 benchmarks/sum_vs_endpoint/*.sbatch
 *.npz

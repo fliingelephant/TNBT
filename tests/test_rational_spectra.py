@@ -1,12 +1,34 @@
 """Independent Gaussian influence and deposited FMO controls for rational optical baths."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
-from benchmarks.fmo7_2des.ren import DATA, ren_model
 from tnbt import bath, spectroscopy
 from tnbt.basis import LocalMetric, dual_map
 from tnbt.tn import comb_multi
+
+# Analytical 7-site FMO Drude-Lorentz benchmark parameters (T = 77 K, lambda = 35 cm^-1, gamma = 53.088376681854974 cm^-1).
+_FMO_DRUDE_LAM_CM = 35.0
+_FMO_DRUDE_GAMMA_CM = 53.088376681854974
+_FMO_DRUDE_TEMP_K = 77.0
+
+
+def _drude_model(pade_order, *, quadrature_bins=0, cutoff_cm=16000.0):
+    h = np.diag([12410.0, 12530.0, 12210.0, 12320.0, 12480.0, 12630.0, 12440.0]) + np.eye(7) * _FMO_DRUDE_LAM_CM
+    if quadrature_bins:
+        nu_edges = np.linspace(0.0, cutoff_cm, quadrature_bins + 1)
+        lam, gamma = _FMO_DRUDE_LAM_CM, _FMO_DRUDE_GAMMA_CM
+        cell_lambda = (2 * lam / np.pi) * np.diff(np.arctan(nu_edges / gamma))
+        cell_area = (lam * gamma / np.pi) * np.diff(np.log1p((nu_edges / gamma) ** 2))
+        w = cell_area / cell_lambda
+        sites = dict(freq=w, rate=np.zeros_like(w), hr=cell_area / w**2, temp=np.full_like(w, _FMO_DRUDE_TEMP_K))
+    else:
+        sites = bath.RationalBath.brownian_pade(
+            _FMO_DRUDE_TEMP_K, pade_order, drude=[(_FMO_DRUDE_LAM_CM, _FMO_DRUDE_GAMMA_CM)]
+        )
+    return h, sites
 
 
 def _gaussian_influence(exponents, ket_residues, bra_residues, history):
@@ -102,7 +124,7 @@ def test_rational_free_gates_metric_residual_and_mixed_site_classes():
 
 @pytest.mark.parametrize('order', [1, 2])
 def test_ren_bath_optical_histories_through_four_ps(order):
-    h, _, model, _, _ = ren_model(order)
+    h, model = _drude_model(order)
     prep = comb_multi.prepare_propagator(h, model, 4.0, degree=8)
     g = np.asarray(prep['gates_fwd'][0])
     assert g.shape == (order + 1, 4, 9, 9)
@@ -129,7 +151,7 @@ def test_pade_drude_influence_converges_to_independent_positive_thermal_quadratu
     history = ((2, 40), (3, 4000), (1, 40))
     refs = []
     for n, cutoff in [(16384, 32000.0), (32768, 64000.0)]:
-        _, _, modes, _, _ = ren_model(2, quadrature_bins=n, cutoff_cm=cutoff)
+        _, modes = _drude_model(2, quadrature_bins=n, cutoff_cm=cutoff)
         w = modes['freq']
         beta_w = w / (bath.KB_CM_PER_K * 77)
         occupation = np.exp(-beta_w) / -np.expm1(-beta_w)
@@ -182,8 +204,12 @@ def test_all_six_rational_pathways_match_native_physical_bath_with_nonzero_wait(
 
 
 def test_ren_clean_source_and_rotational_pairings():
+    ctrl = Path(__file__).resolve().parents[1] / 'benchmarks' / 'fmo7_2des' / 'reference_data' / 'ren_clean_time_controls.npz'
+    if not ctrl.is_file():
+        pytest.skip('Optional third-party fmo7_2des control archive not bundled in public release.')
+    from benchmarks.fmo7_2des.ren import ren_model
     h, mu, _, frame, label = ren_model(2)
-    with np.load(DATA / 'ren_clean_time_controls.npz') as data:
+    with np.load(ctrl) as data:
         raw = data['response_' + label][:, :, :, 0, 0, 0]
     # Independent t=0 contraction of the ground, single, and hard-core pair
     # dipole matrices. Mixed projector order matters for the weak DC channel.

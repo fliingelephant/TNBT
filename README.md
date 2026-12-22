@@ -3,7 +3,8 @@
 Code, benchmarks, and figure-reproduction scripts accompanying the paper:
 
 > **Tensor-Network Balanced Truncation for Open Quantum Dynamics**  
-> Huanhai Zhou, Bo-Rui Jin, and Jin-Guo Liu (2026)
+> Huanhai Zhou, Bo-Rui Jin, and Jin-Guo Liu (2026)  
+> Numerical data archive (Zenodo): https://doi.org/10.5281/zenodo.25513008
 
 TNBT replaces standard unweighted local SVD in open-system tensor-network solvers with observability-weighted truncation derived from backward adjoint evolution. Because it modifies only the local truncation metric without changing network topology, it plugs directly into time-local operator combs, hierarchical solvers, and path-integral tensor networks (such as CCTEMPO).
 

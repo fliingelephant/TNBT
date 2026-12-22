@@ -82,26 +82,28 @@ for label, rows, color, marker, size, ls, width in series:
             alpha={'--': .95, '-.': .88, '-': 1}[ls], zorder=5 if ls == '-' else 4)
 ax.legend(loc='upper right', framealpha=.94, edgecolor='#e2e8f0', handlelength=2.15,
           borderpad=.45, labelspacing=.23)
-# Only the outer guides are anchored to measurements on the log-cost axis.
-level = .00214
+# Anchor outer guides and middle divider tick to real Pareto points at <= 1.6% error.
+mid = min((p for p in cct.values() if p['tier'] == 'svd' and p['err_bd35'] <= .016),
+          key=lambda p: p['tot_tf'])
+level = .00215
+x0, x1, x2 = best['tot_tf'], mid['tot_tf'], baseline['tot_tf']
 for point, color in ((best, red), (baseline, green)):
     ax.vlines(point['tot_tf'], level, point['err_bd35'], color=color, ls=(0, (2.8, 2.3)),
               lw=.68, alpha=.72, zorder=1.8)
+ax.plot([x1, x1], [level * 0.86, level * 1.16], color='#8b949e', lw=0.95, zorder=3)
 
-x_lo, x_hi = np.log10([best['tot_tf'], baseline['tot_tf']])
-x0, x1, x2, x3 = 10**(x_lo + np.array([0., .445, .515, 1.]) * (x_hi-x_lo))
-ax.text(np.sqrt(x0*x3), .00249, r'$\sim 10^4\times$ fewer FLOPs overall',
+ax.text(np.sqrt(x0 * x2), .00278, r'$\sim 10^4\times$ overall',
         color=red, ha='center', va='bottom', fontsize=8.8, weight='bold')
-for start, end, name, detail in (
-    (x0, x1, 'TNBT', 'Lower bond dimension'),
-    (x2, x3, 'Single-excitation sector', 'Specialized contractions'),
-):
-    ax.annotate('', xy=(start, level), xytext=(end, level),
-                arrowprops=dict(arrowstyle='->', lw=1.1, color=red, mutation_scale=8,
-                                shrinkA=.4, shrinkB=.4))
-    center = np.sqrt(start*end)
-    ax.text(center, .00168, name, ha='center', va='center', fontsize=7.85, weight='bold')
-    ax.text(center, .00129, detail, ha='center', va='center', fontsize=7.55)
+ax.annotate('', xy=(x0, level), xytext=(x1, level),
+            arrowprops=dict(arrowstyle='->', lw=1.15, color=red, mutation_scale=8,
+                            shrinkA=2.0, shrinkB=1.0))
+ax.text(np.sqrt(x0 * x1), .00158, f'{x1/x0:.0f}' + r'$\times$ (TNBT)',
+        ha='center', va='center', fontsize=7.8, weight='bold', color=red)
+ax.annotate('', xy=(x1, level), xytext=(x2, level),
+            arrowprops=dict(arrowstyle='->', lw=1.1, color=green, mutation_scale=8,
+                            shrinkA=1.0, shrinkB=2.0))
+ax.text(np.sqrt(x1 * x2), .00158, f'{x2/x1:.0f}' + r'$\times$ (single-excitation sector)',
+        ha='center', va='center', fontsize=7.8, weight='bold', color=green)
 
 dampf=np.loadtxt(HERE/'dampf_populations.csv',delimiter=',',skiprows=1)
 with np.load(HERE / 'data/dt8_o2_h256_d53_B12_r6.npz') as f:
